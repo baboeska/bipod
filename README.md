@@ -11,11 +11,11 @@ Please read readme in release zip file.
 
 NVIDIA GPU: bipod-rtx — RF-DETR + TensorRT https://github.com/baboeska/bipod-rtx with Linux install script.
 
-Intel/AMD CPU (AVX2): bipod-yolo26s-openvino — YOLO26s + OpenVINO https://github.com/baboeska/bipod-yolo26s-openvino with Linux install script. For Windows, follow guide in power shell.
+Intel/AMD CPU (AVX2): bipod-yolo26s-openvino — YOLO26s + OpenVINO https://github.com/baboeska/bipod-ov with install script & batch file.
 
-Raspberry Pi 4/5: bipod-pi — YOLO26n + OpenVINO https://github.com/baboeska/bipod-pi
+Raspberry Pi 4/5: bipod-pi — YOLO26n + OpenVINO Please see zip in releases.
 
-Rockchip RK3568: bipod-yolo-rknn — YOLO11s + RKNN https://github.com/baboeska/bipod-yolo-rknn
+Rockchip RK3568: bipod-yolo-rknn — YOLO11s + RKNN Please see zip in releases.
 
 
 ## Performance
