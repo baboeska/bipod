@@ -2,7 +2,7 @@
 
 **Artificial Intelligence Bulk Image Processor for Object Detection**
 
-Batch-sort large image libraries into folders by detected object class.
+Batch-sort large image libraries into folders by detected object class, or batch sort large video libraries with csv and snapshot output of detected objects.
 
 Windows and Linux compatible.
 May take some tweaking for unique hardware.
