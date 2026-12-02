@@ -15,7 +15,7 @@ Intel/AMD CPU (AVX2): bipod-yolo26s-openvino — YOLO26s + OpenVINO https://gith
 
 Raspberry Pi 4/5: bipod-pi — YOLO26n + OpenVINO Please see zip in releases.
 
-Rockchip RK3568: bipod-yolo-rknn — YOLO11s + RKNN Please see zip in releases.
+Rockchip RK3568: bipod-yolo-rknn — YOLO11s, Yolo26s + RKNN Please see zip in releases. https://github.com/baboeska/bipod-rknn
 
 
 ## Performance
