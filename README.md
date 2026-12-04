@@ -1,8 +1,38 @@
-# AI BIPOD
+<img width="832" height="448" alt="bipodlogo" src="https://github.com/user-attachments/assets/70a2ecef-937e-4ef8-8e59-1202ae7df0f5" />
+
+# BIPOD
 
 **Artificial Intelligence Bulk Image & Video Processor with Object Detection**
 
-AI BIPOD is a cross-platform computer vision suite using object detection and ByteTrack to convert photos, archived videos, and live feeds into searchable events across NVIDIA GPUs, Rockchip NPUs, Intel/AMD CPUs, and Raspberry Pi hardware.
+Turn images, recorded video, and live camera streams into searchable security events.
+
+BIPOD is a cross-platform computer vision ecosystem for home security, homelabs, wildlife monitoring, and video forensics. Using modern object detection, object tracking, and event-based recording, BIPOD can process large image collections, analyze archived footage, or monitor live camera feeds across NVIDIA, Intel, AMD, Rockchip, and Raspberry Pi hardware.
+
+---
+
+## Example Use Cases
+
+- Home security camera monitoring
+- Vehicle arrival and departure tracking
+- Wildlife observation
+- Farm and rural property monitoring
+- Construction site surveillance
+- Evidence review of archived CCTV footage
+- Bulk image cataloging
+- Research and computer vision experimentation
+
+---
+
+## Getting Started
+
+Choose the implementation that matches your hardware:
+
+- NVIDIA GPU → bipod-rtx www.github.com/baboeska/bipod-rtx
+- Intel / AMD CPU → bipod-ov www.github.com/baboeska/bipod-ov
+- Rockchip NPU → bipod-rknn www.github.com/baboeska/bipod-rknn
+- Raspberry Pi → bipod-pi
+
+Each repository contains platform-specific installation instructions.
 
 ---
 
@@ -14,6 +44,21 @@ AI BIPOD is a cross-platform computer vision suite using object detection and By
 
 ---
 
+## Application Comparison
+
+| Feature | bipod-image | bipod-video | bipod-live |
+|----------|----------|----------|----------|
+| Bulk image analysis | ✅ | ❌ | ❌ |
+| Offline video analysis | ❌ | ✅ | ❌ |
+| Live camera monitoring | ❌ | ❌ | ✅ |
+| Object detection | ✅ | ✅ | ✅ |
+| Object tracking | ❌ | ✅ | ✅ |
+| SQLite indexing | ❌ | ✅ | ✅ |
+| Event recording | ❌ | ✅ | ✅ |
+| Snapshot generation | ✅ | ✅ | ✅ |
+
+---
+
 ## Hardware Editions (Repositories)
 
 | Edition / Repository | Target Hardware | Detection Stack | Included Tools | Status |
@@ -22,6 +67,36 @@ AI BIPOD is a cross-platform computer vision suite using object detection and By
 | **[bipod-ov](https://github.com/baboeska/bipod-ov)** | **Intel & AMD CPUs** (AVX2) / **iGPUs** | YOLO26s + OpenVINO | Image, video, and live tools | Active |
 | **[bipod-rknn](https://github.com/baboeska/bipod-rknn)** | **Rockchip NPUs** (RK3588, RK3588S, RK3568) | YOLO11 / YOLO26 + RKNN | Image, video, and live tools | Active |
 | **bipod-pi** | **Raspberry Pi 4 / 5** | YOLO26n + OpenVINO | *Code written — testing pending* | *Coming Soon* |
+
+---
+
+## Design Goals
+
+BIPOD was designed around a few principles:
+
+- Hardware flexibility over vendor lock-in
+- Event-based recording instead of continuous storage
+- Efficient operation on edge devices
+- Open and inspectable outputs
+- Local-first operation
+- No cloud dependency
+
+---
+
+## Hardware Support
+
+| Platform | Status |
+|-----------|--------|
+| Windows | ✅ Production Ready |
+| Linux | ✅ Production Ready |
+| NVIDIA RTX | ✅ Production Ready |
+| Intel CPU | ✅ Production Ready |
+| AMD CPU | ✅ Production Ready |
+| Intel iGPU | ✅ Production Ready |
+| RK3588 / RK3588S | ✅ Production Ready |
+| RK3568 | ✅ Supported | ✅ Production Ready |
+| Raspberry Pi 4 | 🚧 Testing |
+| Raspberry Pi 5 | 🚧 Testing |
 
 ---
 
