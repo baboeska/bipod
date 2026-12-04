@@ -1,62 +1,35 @@
 # AI BIPOD
 
-**Artificial Intelligence Bulk Image Processor for Object Detection**
+**Artificial Intelligence Bulk Image & Video Processor with Object Detection**
 
-Batch-sort large image libraries into folders by detected object class, or batch sort large video libraries with csv and snapshot output of detected objects.
+AI BIPOD is a cross-platform computer vision suite using object detection and ByteTrack to convert photos, archived videos, and live feeds into searchable events across NVIDIA GPUs, Rockchip NPUs, Intel/AMD CPUs, and Raspberry Pi hardware.
 
-Windows and Linux compatible.
-May take some tweaking for unique hardware.
+---
 
-Please read readme in release zip file.
+## Included Applications
 
-NVIDIA GPU: bipod-rtx — RF-DETR + TensorRT https://github.com/baboeska/bipod-rtx with Linux install script.
+* **`bipod-image`**: Bulk image analyzer that scans photo libraries, detects objects, and sorts files based on priority classes with features like tile/resize modes and dry-run previews.
+* **`bipod-video`**: Offline video extractor that samples archived footage, tracks objects over time, and generates CSV timelines with cropped peak-confidence snapshots.
+* **`bipod-live`**: Real-time multi-camera recorder monitoring RTSP, USB/OpenCV, or HTTP MJPEG streams, saving clips upon activity detection with ring buffers and SQLite WAL indexing.
 
-Intel/AMD CPU (AVX2): bipod-yolo26s-openvino — YOLO26s + OpenVINO https://github.com/baboeska/bipod-ov with install script & batch file.
+---
 
-Raspberry Pi 4/5: bipod-pi — YOLO26n + OpenVINO Please see zip in releases.
+## Hardware Editions (Repositories)
 
-Rockchip RK3568: bipod-yolo-rknn — YOLO11s, Yolo26s + RKNN Please see zip in releases. https://github.com/baboeska/bipod-rknn
+| Edition / Repository | Target Hardware | Detection Stack | Included Tools | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **[bipod-rtx](https://github.com/baboeska/bipod-rtx)** | **NVIDIA GPUs** (CUDA 12.x / RTX) | RF-DETR Large + TensorRT | Image, video, and live tools | Active |
+| **[bipod-ov](https://github.com/baboeska/bipod-ov)** | **Intel & AMD CPUs** (AVX2) / **iGPUs** | YOLO26s + OpenVINO | Image, video, and live tools | Active |
+| **[bipod-rknn](https://github.com/baboeska/bipod-rknn)** | **Rockchip NPUs** (RK3588, RK3588S, RK3568) | YOLO11 / YOLO26 + RKNN | Image, video, and live tools | Active |
+| **bipod-pi** | **Raspberry Pi 4 / 5** | YOLO26n + OpenVINO | *Code written — testing pending* | *Coming Soon* |
 
+---
 
-## Performance
+## License & Acknowledgements
 
-system / model / resize / tile
+* **Licenses:** Mixed licenses (**Apache 2.0**, **AGPL 3.0**, and **RKNN-Toolkit License**). See `LICENSE*` files in each repository.
+* **Acknowledgements:** Built with or inspired by Ultralytics, Roboflow, NVIDIA TensorRT, OpenVINO, Rockchip, ByteTrack, OpenCV, FFmpeg/PyAV, and AI assistants.
 
-| NVIDIA RTX 4060M 8GB| RF-DETR Large + TensorRT | **60–80 img/s** | 15-25 img/s |
+## Disclaimer
 
-| AMD Ryzen 4650U | YOLO26s + OpenVINO | ~6.5 img/s | 2-5 img/s |
-
-| Core i9 13900H | YOLO26s + OpenVINO | 10-13 img/s | 4-8 img/s |
-
-| Iris XE | Yolo26s + OpenVINO | ~30-40 img/s | ~10 img/s |
-
-| Raspberry Pi 4/5 Untested | YOLO26n + OpenVINO | ~10 FPS estimated | Soon |
-
-| Rockchip RK3568 (0.8 TOPS NPU) | YOLO11s + RKNN | ~6.5 img/s | ~1-1.5 img/s |
-
-
-## Usage
-
-    python bipod-*.py -i /your/images -o /sorted/images -m model
-
-
-
-Known pitfalls
-
-OpenVINO: point --model at the exported directory, not the .xml file. Export with nms=False to avoid the mask-shape error.
-
-TensorRT: rebuild the .engine on the machine that will run it — engines are GPU-specific.
-
-WSL2: keep your image library on the native Linux filesystem, not /mnt/. On a USB drive mounted through Windows, throughput can drop 10–16×.
-
-Requirements
-
-Python 3, plus tqdm, opencv-python, and backend-specific packages (see each sub-repo).
-
-If you get stuck, ask your AI buddy. DeepSeek, ChatGPT, Gemma4 and Google Search AI were all very helpful in making this.
-License
-
-Mixed licences: Apache 2.0, AGPL 3.0, RKNN-Toolkit License.
-Share and share alike, and do good things.
-
-AI BIPOD
+Provided as-is. Users are responsible for complying with local surveillance, privacy, and legal regulations.
