@@ -55,7 +55,7 @@ Each repository contains platform-specific installation instructions.
 | Object tracking | ❌ | ✅ | ✅ |
 | SQLite indexing | ❌ | ✅ | ✅ |
 | Event recording | ❌ | ✅ | ✅ |
-| Snapshot generation | ✅ | ✅ | ✅ |
+| Snapshot generation | ❌ | ✅ | ✅ |
 
 ---
 
