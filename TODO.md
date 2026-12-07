@@ -1,5 +1,18 @@
 To do:
 
+# Bipod Image
+
+Feature complete for now
+
+
+# Bipod Video
+
+Feature complete for now
+
+
+# Live
+
+
 Choice of jpg or video, OR jpg and video recording of tracked objects to folder
 
 fix timezone glitch - notify users it's probably UTC, and they need to convert for their time zone currently.
