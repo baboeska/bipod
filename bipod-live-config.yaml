@@ -1,6 +1,9 @@
 # Bipod Live v4.1 Configuration
 # Tuned for reliable multi-camera operation on resource-constrained systems
 # (e.g. AMD Ryzen 5 4650U, 8 GB RAM, OpenVINO CPU inference).
+# Note: Parse this config file with your favourite AI and state your hardwrae and desired model.
+#Un-# the bits next to the block for the model you want.
+#Copy paste this and logs and ask AI, this program requires unique fine tuning for your hardware and circumstance.
 
 cameras:
   cam_10:
@@ -49,7 +52,7 @@ detection:
   confidence_floor: 0.25
   backend: auto
 
-  
+  #Comment out the following block if not NVIDIA
   model: ./rfdetr_trt_model/rfdetr-large_fp16.trt
   confidence: 0.5
   interval: 0.1
@@ -62,7 +65,7 @@ detection:
   #model: "./yolo26s-rk3568-int8.rknn"
   #model: "./yolo26s_openvino_model"
   # Use "cpu" for AMD/Intel OpenVINO CPU inference, or null for Ultralytics default
-  device: "cpu"
+  #device: "cpu"
   #confidence: 0.40
   #interval: 1
   #imgsz: 640
