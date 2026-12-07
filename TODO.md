@@ -1,11 +1,11 @@
-## To do:
+# To do:
 
-# Bipod Image
+## Bipod Image
 
 Feature complete for now
 
 
-# Bipod Video
+## Bipod Video
 
 Feature complete for now
 
