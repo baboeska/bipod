@@ -7,3 +7,5 @@ fix timezone glitch - notify users it's probably UTC, and they need to convert f
 For evidentiary purposes I recommend taking a cellphone photo of the creation date of image on the computer prior to removing it, if reasonably possible, having said that, UTC is a globally understood variable and AI's have no trouble with conversion.
 
 frame rate matches camera received for recording video. Move zig move zig
+
+Update readme's and remove no longer as relevant repositories?
