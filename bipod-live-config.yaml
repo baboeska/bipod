@@ -1,6 +1,6 @@
 # Bipod Live v4.1 Configuration
-# Tuned for reliable multi-camera operation on resource-constrained systems
-# (e.g. AMD Ryzen 5 4650U, 8 GB RAM, OpenVINO CPU inference).
+# Tuned for reliable multi-camera operation
+
 # Note: Parse this config file with your favourite AI and state your hardwrae and desired model.
 #Un-# the bits next to the block for the model you want.
 #Copy paste this and logs and ask AI, this program requires unique fine tuning for your hardware and circumstance.
