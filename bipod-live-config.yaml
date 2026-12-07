@@ -48,15 +48,26 @@ detection:
     hold_seconds: 8.0
   confidence_floor: 0.25
   backend: auto
+
+  
+  model: ./rfdetr_trt_model/rfdetr-large_fp16.trt
+  confidence: 0.5
+  interval: 0.1
+  tile_size: 704
+  tile_overlap: 128
+  confidence_floor: 0.45
+
   # OpenVINO directory or .pt/.onnx model path
-  model: "./yolo26s_openvino_model"
+  #model: "yolo26n-rk3568-int8.rknn"  
+  #model: "./yolo26s-rk3568-int8.rknn"
+  #model: "./yolo26s_openvino_model"
   # Use "cpu" for AMD/Intel OpenVINO CPU inference, or null for Ultralytics default
   device: "cpu"
-  confidence: 0.40
-  interval: 1
-  imgsz: 640
-  tile_size: 640
-  tile_overlap: 128
+  #confidence: 0.40
+  #interval: 1
+  #imgsz: 640
+  #tile_size: 640
+  #tile_overlap: 128
   tile_nms_threshold: 0.50
   classes:
     - person
