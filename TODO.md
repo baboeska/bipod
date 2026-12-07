@@ -1,6 +1,9 @@
 To do:
 
 Choice of jpg or video, OR jpg and video recording of tracked objects to folder
+
 fix timezone glitch - notify users it's probably UTC, and they need to convert for their time zone currently.
+
 For evidentiary purposes I recommend taking a cellphone photo of the creation date of image on the computer prior to removing it, if reasonably possible.
-frame rate matches camera received for recording video
+
+frame rate matches camera received for recording video. Move zig move zig
