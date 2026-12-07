@@ -83,6 +83,39 @@ BIPOD was designed around a few principles:
 
 ---
 
+## Backend Architecture
+
+Recent releases of Bipod Image and Bipod Video share a common backend abstraction layer.
+
+Supported inference backends:
+
+- **RTX** → RF-DETR Large + TensorRT
+- **OpenVINO** → YOLO26s + OpenVINO
+- **RKNN** → YOLO11 / YOLO26 + Rockchip NPU
+
+This allows the same Bipod workflows to operate across NVIDIA GPUs, Intel/AMD systems, and Rockchip edge devices while producing a common detection format.
+
+Bipod Live currently maintains platform-specific implementations, with future backend unification planned.
+
+
+Bipod Image
+
+✅ RTX
+✅ OpenVINO
+✅ RKNN
+
+Bipod Video
+
+✅ RTX
+✅ OpenVINO
+✅ RKNN
+
+Bipod Live
+🚧 Currently backend-specific
+🚧 Future unification planned
+
+---
+
 ## Hardware Support
 
 | Platform | Status |
