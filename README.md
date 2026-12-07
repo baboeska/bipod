@@ -98,21 +98,15 @@ This allows the same Bipod workflows to operate across NVIDIA GPUs, Intel/AMD sy
 Bipod Live currently maintains platform-specific implementations, with future backend unification planned.
 
 
-Bipod Image
+## Backend Status
 
-✅ RTX
-✅ OpenVINO
-✅ RKNN
-
-Bipod Video
-
-✅ RTX
-✅ OpenVINO
-✅ RKNN
-
-Bipod Live
-🚧 Currently backend-specific
-🚧 Future unification planned
+| Application | RTX | OpenVINO | RKNN |
+|------------|-----|----------|------|
+| bipod-image | ✅ | ✅ | ✅ |
+| bipod-video | ✅ | ✅ | ✅ |
+| bipod-live | ✅ | ✅ | ✅ |
+| Unified backend architecture | ✅ | ✅ | ✅ |
+| Unified live implementation | 🚧 Planned | 🚧 Planned | 🚧 Planned |
 
 ---
 
@@ -133,9 +127,14 @@ Bipod Live
 
 ---
 
-## License & Acknowledgements
+License & Acknowledgements
 
-* **Licenses:** Mixed licenses (**Apache 2.0**, **AGPL 3.0**, and **RKNN-Toolkit License**). See `LICENSE*` files in each repository.
+BIPOD repositories may include components licensed under Apache 2.0, AGPL 3.0, RKNN Toolkit licensing terms, and other third-party licenses.
+
+Users are responsible for reviewing licensing requirements of individual repositories, models, and dependencies before commercial deployment.
+
+See LICENSE files within each repository for details.
+
 * **Acknowledgements:** Built with or inspired by Ultralytics, Roboflow, NVIDIA TensorRT, OpenVINO, Rockchip, ByteTrack, OpenCV, FFmpeg/PyAV, and AI assistants.
 
 ## Disclaimer
