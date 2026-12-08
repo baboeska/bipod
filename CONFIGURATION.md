@@ -146,7 +146,7 @@ detection:
   model: "./yolo26s_openvino_model"
 ```
 
-This section controls AI object detection. Probable values for model if you used the auto installers are "./yolo26s_openvino_model" "./rfdetr_trt_model/rfdetr-large_fp16.trt" "yolo26n-rk3568-int8.rknn" "./yolo26s-rk3568-int8.rknn",in that order.
+This section controls AI object detection.
 
 ## backend
 
@@ -174,15 +174,15 @@ Path to the AI model.
 Examples:
 
 ```yaml
-models/yolo26s_openvino_model
-```
-
-```yaml
-yolo26s-rk3568-int8.rknn
+.yolo26s_openvino_model
 ```
 
 ```yaml
 rfdetr-large_fp16.trt
+```
+
+```yaml
+yolo26s-rk3568-int8.rknn    yolo26n-rk3568-int8.rknn
 ```
 
 ---
