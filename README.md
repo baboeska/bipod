@@ -93,7 +93,7 @@ Features:
 - <img width="1343" height="153" alt="logs" src="https://github.com/user-attachments/assets/da059860-01d3-4733-a24b-34e771791ffd" />
 
 - Corruption handling and failure logging
-- Peak-confidence snapshots <img width="205" height="425" alt="cam_50_20261206_150756_7b7796646d25_9947bb4e23_track5_person" src="https://github.com/user-attachments/assets/e39610e2-ea44-41a7-8bce-7bf6d9175e7d" />
+- Peak-confidence snapshots
 
 
 
