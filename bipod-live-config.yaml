@@ -1,45 +1,18 @@
-# Bipod Live v4.1 Configuration
-# Tuned for reliable multi-camera operation on resource-constrained systems
-# (e.g. AMD Ryzen 5 4650U, 8 GB RAM, OpenVINO CPU inference).
+# ===========================================================================
+# Bipod Live v4.24 — Sample Configuration (Sanitized for GitHub)
+# Copy to `bipod-live-config.yaml` and replace placeholder sources/models.
+# ===========================================================================
 
-cameras:
-  laptop_webcam:
-    source_type: usb
-    source: 0
-    backend: dshow
-    width: 1280
-    height: 720
-    fps: 15
+# Single POSIX TZ string applied at startup for logs, event folders, and CSV.
+# SQLite (`bipod-index.sqlite3`) stores event start/end timestamps in UTC.
+timezone: "NZST-12NZDT,M9.5.0,M4.1.0/3"
 
-  external_webcam:
-    source_type: usb
-    source: 1
-    backend: dshow
-    width: 1280
-    height: 720
-    fps: 15
+logging:
+  level: INFO
+  max_bytes: 10000000
+  backup_count: 5
 
-  cam_10:
-    source: "http://192.168.50.10:81/stream"
-    # Optional per-camera overrides:
-    # confidence: 0.45
-    # interval: 1.5
-    # tile_size: 640
-    # classes: ["person", "car", "dog"]
-
-  cam_20:
-    source: "http://192.168.50.20:81/stream"
-
-  cam_30:
-    source: "http://192.168.50.30:81/stream"
-
-  cam_40:
-    source: "http://192.168.50.40:81/stream"
-    confidence: 0.5
-
-  cam_50:
-    source: "http://192.168.50.50:81/stream"
-
+# Capture & reconnection tuning for RTSP, MJPEG, or local USB/CSI feeds.
 capture:
   open_timeout_ms: 10000
   read_timeout_ms: 10000
@@ -50,117 +23,123 @@ reconnection:
   maximum_delay: 30.0
   backoff_multiplier: 2.0
   maximum_failed_reads: 5
-  frozen_frame_timeout: 20.0
+  frozen_frame_timeout: 0.0
   stable_connection_reset: 60.0
 
+# Pre-IPC junk filter: drops empty, tiny, extreme-aspect, black, uniform, or
+# blown-white frames before sending frames to inference. Disable per-camera
+# for intentionally dark/night or low-contrast scenes.
+junk_filter:
+  enabled: true
+  min_resolution: 120
+  log_interval_seconds: 60
+
+# Unified backend selection:
+#   backend: auto | ov | rtx | rknn
+#   - `ov`:   OpenVINO / Ultralytics (CPU / Intel GPU / NPU)
+#   - `rtx`:  RF-DETR / NVIDIA GPU
+#   - `rknn`: Rockchip RKNNLite NPU (e.g. RK3568 / RK3588)
+# confidence_floor prevents per-camera overrides from dipping below safe
+# model noise floors (0.25 suits YOLO/RKNN; raise if using RF-DETR).
 detection:
+  backend: auto
+  model: "models/yolo26s_openvino_model"   # or e.g. "yolo26n-rk3568-int8.rknn"
+  device: AUTO
+  confidence: 0.40
+  confidence_floor: 0.25
+  interval: 1.0
+  tile_size: 640
+  tile_overlap: 128
+  tile_nms_threshold: 0.5
+  # Global allow/exclude accept class names or numeric COCO IDs:
+  classes: ["person", "car", "truck", "bird"]
+  exclude: ["cat"]
+  # Suppresses repeat triggers from parked vehicles while still logging tracks.
   stationary_vehicles:
     enabled: true
     iou_threshold: 0.75
     min_move_ratio: 0.06
     anchor_ttl_seconds: 120.0
     hold_seconds: 8.0
-  confidence_floor: 0.25
-  backend: auto
-
-
-  model: ./rfdetr_trt_model/rfdetr-large_fp16.trt
-  confidence: 0.5
-  interval: 0.4
-  tile_size: 704
-  tile_overlap: 128
-  confidence_floor: 0.45
-
-  # OpenVINO directory or .pt/.onnx model path
-  #model: "yolo26n-rk3568-int8.rknn"  
-  #model: "./yolo26s-rk3568-int8.rknn"
-  #model: "./yolo26s_openvino_model"
-  # Use "cpu" for AMD/Intel OpenVINO CPU inference, or null for Ultralytics default
-  device: "cpu"
-  #confidence: 0.40
-  #interval: 1
-  #imgsz: 640
-  #tile_size: 640
-  #tile_overlap: 128
-
-
-  tile_nms_threshold: 0.50
-  classes:
-    - person
-    - dog
-    - cat
-    - bird
-    - horse
-    - sheep
-    - cow
-    - motorcycle
-    - bicycle
-    - car
-    - truck
-    - bus
 
 tracking:
-  reference_fps: 15
+  activation_threshold: 0.5
+  minimum_consecutive_frames: 2
+  minimum_iou_threshold: 0.1
   lost_track_buffer: 30
-  activation_threshold: 0.25
-  minimum_consecutive_frames: 1
-  minimum_iou_threshold: 0.10
-  high_conf_det_threshold: 0.50
+  reference_fps: 15
+  high_conf_det_threshold: 0.5
 
+tracks:
+  enabled: true
+  csv: "tracks.csv"
+  expiry_seconds: 15.0
+  min_duration_seconds: 0.0
+
+# `folder_order` controls subfolder nesting under `output_dir`.
+# Supported tokens: label, date, camera (default: ["label", "date", "camera"]).
+# Individual `exclude` overrides global `classes`;
+# individual `classes` overrides global `exclude`.
 recording:
   output_dir: "Bipod_Events"
+  folder_order: ["label", "date", "camera"]
   fourcc: "mp4v"
   fps: 15
-  prebuffer_seconds: 5.0
-  # Keep conservative (64-128 MB per camera) on 8 GB RAM systems
+  prebuffer_seconds: 8
   prebuffer_max_mb: 128
-  post_event_seconds: 10.0
+  post_event_seconds: 15
   max_event_seconds: 3600
 
+# Full-resolution JPEG snapshots saved under `<output_dir>/Bipod_Timelapse/<cam>/<YYYY-MM-DD>/`.
+timelapse:
+  enabled: true
+  interval_seconds: 60
+  jpeg_quality: 90
+  min_free_disk_gb: 5.0
+
+# Reserve & quota management: event starts pause below `minimum_free_disk_gb`
+# (logged at a 60s rate limit with exact shortfall) and cleanup prunes oldest
+# unprotected clips once triggered.
 storage:
   enabled: true
-  max_size_gb: 50
-  minimum_free_disk_gb: 10
+  max_size_gb: 100
+  minimum_free_disk_gb: 5.0
   cleanup_trigger_percent: 95
   cleanup_target_percent: 85
   retention_days: 30
   cleanup_interval_minutes: 10
 
-health:
-  interval_seconds: 20
-  model_load_timeout_seconds: 45
-  inference_timeout_seconds: 20
-  camera_frame_timeout_seconds: 10
-  camera_restart_delay_seconds: 5
-  inference_restart_delay_seconds: 5
-
-logging:
-  level: "INFO"
-  max_bytes: 10000000
-  backup_count: 5
-
+# Optional off-grid alerts over a connected Meshtastic node.
 meshtastic:
   enabled: false
-  port: ""
+  port: null
   channel_index: 0
   classes: ["person"]
   cooldown_seconds: 60
   prefix: "Bipod"
 
-# Single POSIX timezone for all display logs, folders, CSV, and filenames
-timezone: "NZST-12NZDT,M9.5.0,M4.1.0/3"
+health:
+  interval_seconds: 30
+  model_load_timeout_seconds: 180
+  inference_timeout_seconds: 90
+  camera_frame_timeout_seconds: 45
 
-# Junk-frame prefilter at capture (drops black, uniform, blown-white, or malformed frames).
-# Enabled by default; override per camera via cameras.<name>.junk_filter.enabled: false.
-junk_filter:
-  enabled: true
-  min_resolution: 120
-  log_interval_seconds: 60
+cameras:
+  cam_yard:
+    source: "rtsp://user:pass@192.0.2.10:554/stream1"
+    confidence: 0.35
+    interval: 1.0
+    # Overrides global `exclude: ["cat"]` so `cat` is allowed on this camera:
+    classes: ["bird", "cat", "person"]
+    timelapse:
+      interval_seconds: 30
 
-# Full-resolution JPEG timelapse scheduler (global interval; override per camera via
-# cameras.<name>.timelapse.interval_seconds).
-timelapse:
-  enabled: true
-  interval_seconds: 60
-  jpeg_quality: 50
-  min_free_disk_gb: 3.0
+  cam_driveway:
+    source: "rtsp://user:pass@192.0.2.11:554/stream1"
+    # Overrides global `classes` allowlist to drop `person` on this camera:
+    exclude: ["person"]
+
+  cam_shed_night:
+    source: "http://192.0.2.12:81/stream"
+    junk_filter:
+      enabled: false
