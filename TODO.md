@@ -23,6 +23,8 @@ For evidentiary purposes I recommend taking a cellphone photo of the creation da
 
 frame rate matches camera received for recording video. Move zig move zig
 
+Improve reliability, known glitch re changing camera resolution on the fly. Once a model starts churning just let it churn at that res. Unattended operation.
+
 Update readme's and remove no longer as relevant repositories?
 
 Sorting via date then camera then detected object / let user choose their preferred sorting
