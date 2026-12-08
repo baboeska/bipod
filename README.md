@@ -7,9 +7,11 @@
 
 Help humans spend less time watching footage and more time reviewing events.
 
-Bipod is built to work well on any computer that can competently run Windows 11, and less.
+Bipod is built to work well on any computer that can competently run Windows 11, and less. And with any camera you can connect to a PC.
 
-BIPOD is a cross-platform computer vision toolkit for home security, homelabs, wildlife monitoring, rural properties, small businesses, research, and video forensics. It can process large image collections, analyze archived recordings, and monitor live camera streams while running entirely on local hardware.
+BIPOD is a cross-platform computer vision toolkit for home security, homelabs, wildlife monitoring, rural properties, small businesses, research, and video forensics. 
+
+It can monitor live streams, analyze bulk video folders and take snapshots, and sort large image collections,while running entirely on local hardware.
 
 Whether you're sorting thousands of wildlife photographs, searching months of CCTV footage for a vehicle, or monitoring remote cameras in real time, BIPOD is designed to transform unstructured media into searchable information.
 
