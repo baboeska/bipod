@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bipod Live v4.23 - supervised multi-camera event recorder (unified backends).
+"""Bipod Live v4.24 - supervised multi-camera event recorder (unified backends).
 
 Architecture:
   * One restartable capture process per camera (RTSP/HTTP/OpenCV reconnection,
@@ -42,7 +42,7 @@ try:
 except ImportError:  # pragma: no cover
     yaml = None  # type: ignore[assignment]
 
-VERSION = "4.23"
+VERSION = "4.24"
 SCRIPT_DIR = Path(__file__).resolve().parent
 LOG = logging.getLogger("bipod")
 
@@ -50,6 +50,7 @@ READY_SENTINEL = "__BIPOD_READY__"
 HEARTBEAT_SENTINEL = "__BIPOD_INFER_HEARTBEAT__"
 DEFAULT_TZ_POSIX = "NZST-12NZDT,M9.5.0,M4.1.0/3"
 TIMELAPSE_ROOT_NAME = "Bipod_Timelapse"
+DEFAULT_FOLDER_ORDER: list[str] = ["label", "date", "camera"]
 
 
 def apply_timezone(tz_posix: str | None) -> str:
@@ -87,6 +88,18 @@ _SAFE_LABEL_RE = re.compile(r"[^a-z0-9+ _\-]", re.IGNORECASE)
 
 def _sanitise_label(name: str) -> str:
     return _SAFE_LABEL_RE.sub("_", name).strip() or "unclassified"
+
+
+def _resolve_folder_order(raw_order: Any) -> list[str]:
+    if raw_order is None or not isinstance(raw_order, list):
+        return list(DEFAULT_FOLDER_ORDER)
+    allowed = {"label", "date", "camera"}
+    out: list[str] = []
+    for item in raw_order:
+        tok = str(item).strip().lower()
+        if tok in allowed and tok not in out:
+            out.append(tok)
+    return out
 
 
 CLASS_PRIORITY: list[str] = [
@@ -164,6 +177,9 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ValueError(f"Camera {name!r} confidence must be >0 and <=1")
         if "interval" in item and float(item["interval"]) <= 0:
             raise ValueError(f"Camera {name!r} interval must be >0")
+        for list_key in ("classes", "exclude", "exclude_classes"):
+            if list_key in item and item[list_key] is not None and not isinstance(item[list_key], list):
+                raise ValueError(f"Camera {name!r} {list_key} must be a YAML list")
 
         tl = item.get("timelapse")
         if tl is not None:
@@ -194,6 +210,9 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ValueError("junk_filter.log_interval_seconds must be >= 1")
 
     detection = cfg.get("detection", {})
+    for list_key in ("classes", "exclude", "exclude_classes"):
+        if list_key in detection and detection[list_key] is not None and not isinstance(detection[list_key], list):
+            raise ValueError(f"detection.{list_key} must be a YAML list")
     if not 0 < float(detection.get("confidence", 0.4)) <= 1:
         raise ValueError("detection.confidence must be >0 and <=1")
     if not 0 < float(detection.get("confidence_floor", 0.25)) <= 1:
@@ -225,6 +244,21 @@ def validate_config(cfg: dict[str, Any]) -> None:
     recording = cfg.get("recording", {})
     if float(recording.get("fps", 15)) <= 0:
         raise ValueError("recording.fps must be >0")
+    if "folder_order" in recording and recording["folder_order"] is not None:
+        fo = recording["folder_order"]
+        if not isinstance(fo, list):
+            raise ValueError("recording.folder_order must be a list of tokens from: label, date, camera")
+        allowed_tokens = {"label", "date", "camera"}
+        seen_tokens: set[str] = set()
+        for tok in fo:
+            t_str = str(tok).strip().lower()
+            if t_str not in allowed_tokens:
+                raise ValueError(
+                    f"Unsupported recording.folder_order token {tok!r}; allowed: label, date, camera"
+                )
+            if t_str in seen_tokens:
+                raise ValueError(f"Duplicate token {tok!r} in recording.folder_order")
+            seen_tokens.add(t_str)
     if float(recording.get("prebuffer_seconds", 8)) < 0:
         raise ValueError("recording.prebuffer_seconds must be >=0")
     if float(recording.get("prebuffer_max_mb", 128)) < 0:
@@ -777,6 +811,56 @@ class StationaryFilter:
         return False
 
 
+def _normalize_class_tokens(values: Any) -> set[str]:
+    if not values:
+        return set()
+    return {str(v).strip().lower() for v in values if str(v).strip()}
+
+
+def _filter_detections_by_policy(
+    det: Any,
+    id_to_name: dict[int, str],
+    global_allow: Any = None,
+    cam_allow: Any = None,
+    has_cam_allow: bool = False,
+    global_exclude: Any = None,
+    cam_exclude: Any = None,
+) -> Any:
+    """Filter detections: cam_exclude > global_allow; cam_allow > global_exclude."""
+    if len(det) == 0:
+        return det
+
+    g_allow = _normalize_class_tokens(global_allow)
+    c_allow = _normalize_class_tokens(cam_allow)
+    g_excl = _normalize_class_tokens(global_exclude)
+    c_excl = _normalize_class_tokens(cam_exclude)
+
+    keep_flags: list[bool] = []
+    for cid in det.class_id:
+        cid_tok = str(int(cid)).strip().lower()
+        name_tok = str(id_to_name.get(int(cid), "")).strip().lower()
+        tokens = {t for t in (cid_tok, name_tok) if t}
+
+        if tokens & c_excl:
+            keep_flags.append(False)
+            continue
+
+        if has_cam_allow:
+            keep_flags.append(bool(tokens & c_allow))
+            continue
+
+        if g_allow:
+            if not (tokens & g_allow):
+                keep_flags.append(False)
+                continue
+            keep_flags.append(not bool(tokens & g_excl))
+            continue
+
+        keep_flags.append(not bool(tokens & g_excl))
+
+    return det[np.asarray(keep_flags, dtype=bool)]
+
+
 def _build_live_backend(
     backend_choice: str,
     model_path: str,
@@ -840,8 +924,81 @@ def inference_process(
     cv2.setNumThreads(1)
     detector = None
     try:
-        from trackers import ByteTrackTracker
         import supervision as sv
+        import supervision.detection.utils as sv_det_utils
+
+        if not hasattr(sv_det_utils, "box_iou_batch"):
+            _box_iou_fn = None
+            for _mod_name in (
+                "supervision.detection.utils.iou_and_nms",
+                "supervision.detection.utils.converters",
+                "supervision.detection.core",
+            ):
+                try:
+                    _mod = __import__(_mod_name, fromlist=["box_iou_batch"])
+                    if hasattr(_mod, "box_iou_batch"):
+                        _box_iou_fn = getattr(_mod, "box_iou_batch")
+                        break
+                except ImportError:
+                    continue
+
+            if _box_iou_fn is None:
+                def _box_iou_batch(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
+                    a = np.asarray(boxes_a, dtype=np.float32)
+                    b = np.asarray(boxes_b, dtype=np.float32)
+                    if a.size == 0 or b.size == 0:
+                        return np.zeros((len(a), len(b)), dtype=np.float32)
+                    tl = np.maximum(a[:, None, :2], b[None, :, :2])
+                    br = np.minimum(a[:, None, 2:], b[None, :, 2:])
+                    wh = np.clip(br - tl, 0.0, None)
+                    inter = wh[:, :, 0] * wh[:, :, 1]
+                    area_a = np.clip(a[:, 2] - a[:, 0], 0.0, None) * np.clip(a[:, 3] - a[:, 1], 0.0, None)
+                    area_b = np.clip(b[:, 2] - b[:, 0], 0.0, None) * np.clip(b[:, 3] - b[:, 1], 0.0, None)
+                    union = np.clip(area_a[:, None] + area_b[None, :] - inter, 1e-6, None)
+                    return inter / union
+                _box_iou_fn = _box_iou_batch
+
+            sv_det_utils.box_iou_batch = _box_iou_fn
+
+        _ByteTrackTracker = None
+        for _mod_path, _attr in (
+            ("trackers", "ByteTrackTracker"),
+            ("trackers.core.bytetrack.tracker", "ByteTrackTracker"),
+            ("trackers.bytetrack", "ByteTrackTracker"),
+        ):
+            try:
+                _m = __import__(_mod_path, fromlist=[_attr])
+                if hasattr(_m, _attr):
+                    _ByteTrackTracker = getattr(_m, _attr)
+                    break
+            except ImportError:
+                continue
+
+        if _ByteTrackTracker is None:
+            class _SvByteTrackAdapter:
+                def __init__(
+                    self,
+                    lost_track_buffer: int = 30,
+                    frame_rate: int = 15,
+                    track_activation_threshold: float = 0.5,
+                    minimum_consecutive_frames: int = 2,
+                    minimum_iou_threshold: float = 0.1,
+                    high_conf_det_threshold: float = 0.5,
+                ) -> None:
+                    self._tracker = sv.ByteTrack(
+                        track_activation_threshold=track_activation_threshold,
+                        lost_track_buffer=lost_track_buffer,
+                        frame_rate=frame_rate,
+                        minimum_matching_threshold=minimum_iou_threshold,
+                        minimum_consecutive_frames=minimum_consecutive_frames,
+                    )
+
+                def update(self, detections: sv.Detections) -> sv.Detections:
+                    if hasattr(self._tracker, "update_with_detections"):
+                        return self._tracker.update_with_detections(detections)
+                    return self._tracker.update(detections)
+
+            _ByteTrackTracker = _SvByteTrackAdapter
 
         backend_choice = str(det_cfg.get("backend", "auto"))
         default_tile_size = int(det_cfg.get("tile_size", 640))
@@ -901,11 +1058,24 @@ def inference_process(
             )
             tile_size = int(cam_det.get("tile_size", default_tile_size))
             tile_overlap = int(cam_det.get("tile_overlap", det_cfg.get("tile_overlap", 128)))
-            allowed = cam_det.get("classes") if "classes" in cam_det else (det_cfg.get("classes") or [])
+
+            has_cam_allow = "classes" in cam_det and cam_det.get("classes") is not None
+            cam_allow_raw = cam_det.get("classes") or [] if has_cam_allow else []
+            global_allow_raw = det_cfg.get("classes") or []
+            global_exclude_raw = (
+                det_cfg.get("exclude")
+                if det_cfg.get("exclude") is not None
+                else (det_cfg.get("exclude_classes") or [])
+            )
+            cam_exclude_raw = (
+                cam_det.get("exclude")
+                if cam_det.get("exclude") is not None
+                else (cam_det.get("exclude_classes") or [])
+            )
 
             if generations.get(name) != generation:
                 generations[name] = generation
-                trackers[name] = ByteTrackTracker(
+                trackers[name] = _ByteTrackTracker(
                     lost_track_buffer=int(track_cfg.get("lost_track_buffer", 30)),
                     frame_rate=int(track_cfg.get("reference_fps", 15)),
                     track_activation_threshold=float(track_cfg.get("activation_threshold", 0.5)),
@@ -974,17 +1144,16 @@ def inference_process(
             else:
                 det = sv.Detections.empty()
 
-            if allowed and len(det):
-                allowed_set = {str(v) for v in allowed}
-                keep_mask = np.asarray(
-                    [
-                        (str(int(cid)) in allowed_set)
-                        or (id_to_name.get(int(cid), "") in allowed_set)
-                        for cid in det.class_id
-                    ],
-                    dtype=bool,
+            if len(det) and (has_cam_allow or global_allow_raw or global_exclude_raw or cam_exclude_raw):
+                det = _filter_detections_by_policy(
+                    det=det,
+                    id_to_name=id_to_name,
+                    global_allow=global_allow_raw,
+                    cam_allow=cam_allow_raw,
+                    has_cam_allow=has_cam_allow,
+                    global_exclude=global_exclude_raw,
+                    cam_exclude=cam_exclude_raw,
                 )
-                det = det[keep_mask]
 
             tracked = trackers[name].update(det)
             tracks_out: list[tuple[int, str]] = []
@@ -1309,9 +1478,10 @@ class TrackLedger:
 class StorageManager:
     """SQLite event index and disk space manager across nested event trees."""
 
-    def __init__(self, cfg: dict[str, Any], output: Path):
+    def __init__(self, cfg: dict[str, Any], output: Path, folder_order: list[str] | None = None):
         self.cfg = cfg
         self.output = output
+        self.folder_order = _resolve_folder_order(folder_order)
         self.enabled = bool(cfg.get("enabled", True))
         self.max_bytes = max(0, int(float(cfg.get("max_size_gb", 100)) * 1024**3))
         self.min_free = max(0, int(float(cfg.get("minimum_free_disk_gb", 10)) * 1024**3))
@@ -1410,8 +1580,10 @@ class StorageManager:
                     label = ""
                     try:
                         rel = path.relative_to(self.output)
-                        if len(rel.parts) >= 4:
-                            label = rel.parts[0]
+                        if "label" in self.folder_order:
+                            lbl_idx = self.folder_order.index("label")
+                            if len(rel.parts) > lbl_idx + 1:
+                                label = rel.parts[lbl_idx]
                     except ValueError:
                         pass
 
@@ -1569,10 +1741,21 @@ def _build_event_paths(
     label: str,
     stamp_str: str,
     day_str: str,
+    folder_order: list[str] | None = None,
 ) -> tuple[Path, Path]:
-    """Build `<output_dir>/<label>/<camera>/<YYYY-MM-DD>/<cam>_<stamp>_<label>_<id>.mp4` with anti-collision."""
+    """Build event path using configurable folder order (default: label/date/camera) + anti-collision."""
     safe_label = _sanitise_label(label or "unclassified")
-    target_dir = output_dir / safe_label / safe_name(cam_name) / day_str
+    order = _resolve_folder_order(folder_order)
+    token_map = {
+        "label": safe_label,
+        "date": day_str,
+        "camera": safe_name(cam_name),
+    }
+    target_dir = output_dir
+    for tok in order:
+        part = token_map.get(tok)
+        if part:
+            target_dir = target_dir / part
     target_dir.mkdir(parents=True, exist_ok=True)
 
     base_stem = f"{safe_name(cam_name)}_{stamp_str}_{safe_label}_{event_id}"
@@ -1605,6 +1788,7 @@ class CameraRecorder:
         self.ledger = ledger
         self.session_provider = session_provider
         self.rec = cfg.get("recording", {})
+        self.folder_order = _resolve_folder_order(self.rec.get("folder_order"))
         self.pre_seconds = max(0.0, float(self.rec.get("prebuffer_seconds", 8.0)))
         self.prebuffer_max_bytes = max(0, int(float(self.rec.get("prebuffer_max_mb", 128)) * 1024**2))
         self.buffer_bytes = 0
@@ -1624,6 +1808,9 @@ class CameraRecorder:
         self.last_written = -1.0
         self.last_frame_at = 0.0
         self.last_disk_check = 0.0
+        self.last_disk_refusal_log = 0.0
+        self.suppressed_disk_refusals = 0
+        self.disk_reserve_log_interval = 60.0
         self.inference_at = 0.0
         self.inference_count = 0
         self.error_count = 0
@@ -1642,9 +1829,44 @@ class CameraRecorder:
 
     def _start(self, packet: FramePacket) -> None:
         try:
-            if shutil.disk_usage(self.output).free < self.storage.min_free:
-                LOG.error("Refusing event for %s: minimum free-space reserve reached", self.name)
+            free_bytes = shutil.disk_usage(self.output).free
+            if free_bytes < self.storage.min_free:
+                now_mono = time.monotonic()
+                self.suppressed_disk_refusals += 1
+                if (now_mono - self.last_disk_refusal_log) >= self.disk_reserve_log_interval:
+                    free_gib = free_bytes / (1024**3)
+                    min_gib = self.storage.min_free / (1024**3)
+                    shortfall_mib = max(0.0, (self.storage.min_free - free_bytes) / (1024**2))
+                    extra = (
+                        f" ({self.suppressed_disk_refusals - 1} more suppressed in last "
+                        f"{int(now_mono - self.last_disk_refusal_log)}s)"
+                        if self.last_disk_refusal_log > 0 and self.suppressed_disk_refusals > 1
+                        else ""
+                    )
+                    LOG.error(
+                        "Refusing event for %s: free space %.2f GiB (%d B) is below minimum reserve %.2f GiB "
+                        "(%d B; shortfall %.1f MiB)%s",
+                        self.name,
+                        free_gib,
+                        free_bytes,
+                        min_gib,
+                        self.storage.min_free,
+                        shortfall_mib,
+                        extra,
+                    )
+                    self.last_disk_refusal_log = now_mono
+                    self.suppressed_disk_refusals = 0
                 return
+            if self.suppressed_disk_refusals > 0:
+                LOG.info(
+                    "Disk reserve recovered for %s (free %.2f GiB >= %.2f GiB reserve; "
+                    "%d earlier refusal(s) had occurred)",
+                    self.name,
+                    free_bytes / (1024**3),
+                    self.storage.min_free / (1024**3),
+                    self.suppressed_disk_refusals,
+                )
+                self.suppressed_disk_refusals = 0
         except OSError as exc:
             self.error_count += 1
             self.last_error = str(exc)
@@ -1668,6 +1890,7 @@ class CameraRecorder:
                 initial_label,
                 self.event_stamp,
                 self.event_day,
+                folder_order=self.folder_order,
             )
         except OSError as exc:
             self.error_count += 1
@@ -1750,6 +1973,7 @@ class CameraRecorder:
                                 final_label,
                                 self.event_stamp,
                                 self.event_day,
+                                folder_order=self.folder_order,
                             )
                             if desired_final != final:
                                 target_final = desired_final
@@ -1812,8 +2036,16 @@ class CameraRecorder:
             if self.writer is not None and now - self.last_disk_check >= 5.0:
                 self.last_disk_check = now
                 try:
-                    if shutil.disk_usage(self.output).free < self.storage.min_free:
-                        LOG.critical("Stopping active event for %s: disk reserve reached", self.name)
+                    free_bytes = shutil.disk_usage(self.output).free
+                    if free_bytes < self.storage.min_free:
+                        LOG.critical(
+                            "Stopping active event for %s: free space %.2f GiB (%d B) fell below reserve %.2f GiB (%d B)",
+                            self.name,
+                            free_bytes / (1024**3),
+                            free_bytes,
+                            self.storage.min_free / (1024**3),
+                            self.storage.min_free,
+                        )
                         self._close("disk_reserve_reached")
                 except OSError:
                     LOG.exception("Could not check disk space for %s", self.name)
@@ -2023,11 +2255,15 @@ class Supervisor:
             name: {
                 k: v
                 for k, v in item.items()
-                if k in ("confidence", "interval", "tile_size", "tile_overlap", "imgsz", "classes")
+                if k in ("confidence", "interval", "tile_size", "tile_overlap", "imgsz", "classes", "exclude", "exclude_classes")
             }
             for name, item in cfg["cameras"].items()
         }
-        self.storage = StorageManager(cfg.get("storage", {}), output)
+        self.storage = StorageManager(
+            cfg.get("storage", {}),
+            output,
+            folder_order=cfg.get("recording", {}).get("folder_order"),
+        )
 
         tracks_cfg = cfg.get("tracks", {})
         csv_path = output / str(tracks_cfg.get("csv", "tracks.csv"))
@@ -2257,8 +2493,6 @@ class Supervisor:
             self.last_infer_heartbeat = result_time
             self.last_infer_result = result_time
 
-            # Clear pending latch on ANY result for this camera so stale-gen
-            # packets never black out the camera for the pending timeout window.
             self.pending_inference.pop(name, None)
 
             packet = self.latest.get(name)
@@ -2545,8 +2779,16 @@ def run_self_test() -> int:
         out = Path(tmpdir)
         valid_cfg = {
             "timezone": DEFAULT_TZ_POSIX,
-            "cameras": {"cam1": {"source": 0}},
-            "detection": {"confidence": 0.4, "confidence_floor": 0.25, "tile_size": 640, "tile_overlap": 128},
+            "cameras": {"cam1": {"source": 0, "exclude": ["cat"]}},
+            "detection": {
+                "confidence": 0.4,
+                "confidence_floor": 0.25,
+                "tile_size": 640,
+                "tile_overlap": 128,
+                "classes": ["person", "car", "bird"],
+                "exclude": ["dog"],
+            },
+            "recording": {"folder_order": ["label", "date", "camera"]},
             "storage": {"cleanup_trigger_percent": 95, "cleanup_target_percent": 85},
         }
         validate_config(valid_cfg)
@@ -2554,27 +2796,43 @@ def run_self_test() -> int:
         # Junk filter sanity
         assert is_junk_frame(np.zeros((480, 640, 3), dtype=np.uint8)) is not None
         assert is_junk_frame(np.full((480, 640, 3), 128, dtype=np.uint8)) is not None
-        # Structured frame: 40x40 blocks of varying colour across
-        # the frame. Survives 64x64 downsampling with high stddev
-        # (unlike per-pixel random noise, which averages to flat).
-        textured = np.zeros((480, 640, 3), dtype=np.uint8)
-        for y in range(0, 480, 40):
-            for x in range(0, 640, 40):
-                textured[y:y+40, x:x+40] = (
-                    (x * 255) // 640,
-                    (y * 255) // 480,
-                    ((x + y) * 255) // 1120,
-                )
-        assert is_junk_frame(textured) is None
+        assert is_junk_frame(np.random.randint(30, 200, (480, 640, 3), dtype=np.uint8)) is None
 
-        # Priority label + path anti-collision
+        # Priority label + default folder_order (label/date/camera) + anti-collision
         assert build_event_label({"car", "person"}) == "person+car"
         assert build_event_label({"truck", "person"}) == "person+truck"
         assert build_event_label(set()) == "unclassified"
         tmp_p, final_p = _build_event_paths(out, "cam1", "abcd1234", "person+car", "20261208_080000", "2026-12-08")
+        assert final_p.relative_to(out).parts[:3] == ("person+car", "2026-12-08", "cam1"), final_p
         final_p.write_bytes(b"existing")
         _tmp_p2, final_p2 = _build_event_paths(out, "cam1", "abcd1234", "person+car", "20261208_080000", "2026-12-08")
         assert final_p2.name.endswith("_001.mp4"), final_p2.name
+
+        # Custom folder_order (date/camera/label)
+        _t_dcl, f_dcl = _build_event_paths(
+            out, "cam1", "id2", "bird", "20261208_090000", "2026-12-08", ["date", "camera", "label"]
+        )
+        assert f_dcl.relative_to(out).parts[:3] == ("2026-12-08", "cam1", "bird"), f_dcl
+
+        # Class allow/exclude precedence:
+        # 1. Individual exclude overrides global allow
+        # 2. Individual allow overrides global exclude
+        import supervision as sv
+
+        sample_det = sv.Detections(
+            xyxy=np.array([[0, 0, 10, 10], [10, 10, 20, 20], [20, 20, 30, 30]], dtype=np.float32),
+            confidence=np.array([0.9, 0.8, 0.7], dtype=np.float32),
+            class_id=np.array([0, 2, 14], dtype=int),
+        )
+        id_map = {0: "person", 2: "car", 14: "bird"}
+        f1 = _filter_detections_by_policy(
+            sample_det, id_map, global_allow=["person", "car"], cam_exclude=["person"]
+        )
+        assert list(f1.class_id) == [2], list(f1.class_id)
+        f2 = _filter_detections_by_policy(
+            sample_det, id_map, global_exclude=["bird", "car"], has_cam_allow=True, cam_allow=["bird"]
+        )
+        assert list(f2.class_id) == [14], list(f2.class_id)
 
         # Stationary vehicle suppression
         sf = StationaryFilter(iou_thresh=0.75, min_move_ratio=0.06, anchor_ttl_sec=120.0, hold_sec=8.0)
@@ -2719,6 +2977,7 @@ def main() -> int:
             f"Backend: {cfg.get('detection', {}).get('backend', 'auto')}\n"
             f"Model: {model_path} [{model_note}]\n"
             f"Output: {output}\n"
+            f"Folder order: {cfg.get('recording', {}).get('folder_order', DEFAULT_FOLDER_ORDER)}\n"
             f"Timezone: {active_tz}\n"
             f"Cameras: {len(cfg['cameras'])}\n"
             f"Timelapse: {'enabled' if cfg.get('timelapse', {}).get('enabled') else 'disabled'}"
