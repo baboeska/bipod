@@ -137,7 +137,6 @@ Typical uses:
 |------------|---------|
 | **bipod-image.py** | Image analysis and automatic sorting |
 | **bipod-video.py** | Offline video event extraction |
-| **bipod-video-recovery.py** | Recovery of interrupted video recordings |
 | **bipod-live.py** | Real-time multi-camera monitoring |
 
 ---
