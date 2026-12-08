@@ -1,7 +1,11 @@
 # bipod-config.yaml
 model: ./rfdetr_trt_model/rfdetr-large_fp16.trt   # or yolo26s / rf-detr model path / or rknn
+#model: ./yolo26s_openvino_model
+#model: ./yolo26s-rk3568-int8.rknn
 backend: auto                                       # auto | rknn | ov | rtx
+#backend: ov
 device: AUTO                                        # AUTO | CPU | GPU | NPU
+
 
 forensic:
   watermark_enabled: true                           # toggleable: true | false
