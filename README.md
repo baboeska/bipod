@@ -136,6 +136,7 @@ Typical uses:
 ---
 
 # Supported Backends
+<img width="1536" height="1024" alt="Designer" src="https://github.com/user-attachments/assets/03c68fe6-af60-4901-9af7-83fbd1761b61" />
 
 | Backend | Hardware | Typical Use |
 |----------|----------|------------|
