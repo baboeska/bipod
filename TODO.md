@@ -23,4 +23,4 @@ frame rate matches camera received for recording video. Move zig move zig
 
 Update readme's and remove no longer as relevant repositories?
 
-Sorting via date then camera then detected object
+Sorting via date then camera then detected object / let user choose their preferred sorting
