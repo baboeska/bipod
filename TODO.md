@@ -22,3 +22,5 @@ For evidentiary purposes I recommend taking a cellphone photo of the creation da
 frame rate matches camera received for recording video. Move zig move zig
 
 Update readme's and remove no longer as relevant repositories?
+
+Sorting via date then camera then detected object
