@@ -1,60 +1,114 @@
 # ===========================================================================
-# Bipod Live v4.24 — Sample Configuration (Sanitized for GitHub)
-# Copy to `bipod-live-config.yaml` and replace placeholder sources/models.
+# Bipod Live Configuration
+#
+# Most users only need to edit:
+#   1. cameras
+#   2. detection.model
+#   3. detection.classes
+#   4. recording.output_dir
+#
+# Everything else can usually remain at default values.
 # ===========================================================================
 
-# Single POSIX TZ string applied at startup for logs, event folders, and CSV.
-# SQLite (`bipod-index.sqlite3`) stores event start/end timestamps in UTC.
+# Local timezone used for:
+#   • Log timestamps
+#   • Event folder names
+#   • CSV exports
+#
+# SQLite events are always stored internally in UTC.
 timezone: "NZST-12NZDT,M9.5.0,M4.1.0/3"
 
-logging:
-  level: INFO
-  max_bytes: 10000000
-  backup_count: 5
+# ===========================================================================
+# CAMERAS
+#
+# Give each camera a unique name under cameras:
+#
+# Supported sources:
+#
+# RTSP camera:
+#   rtsp://user:password@camera-ip:554/stream
+#
+# MJPEG stream:
+#   http://camera-ip:81/stream
+#
+# USB camera:
+#   0
+#   1
+#   2
+#
+# Per-camera settings override global settings.
+# ===========================================================================
 
-# Capture & reconnection tuning for RTSP, MJPEG, or local USB/CSI feeds.
-capture:
-  open_timeout_ms: 10000
-  read_timeout_ms: 10000
+cameras:
 
-reconnection:
-  enabled: true
-  initial_delay: 1.0
-  maximum_delay: 30.0
-  backoff_multiplier: 2.0
-  maximum_failed_reads: 5
-  frozen_frame_timeout: 0.0
-  stable_connection_reset: 60.0
+  driveway:
+    source: "rtsp://user:password@192.168.1.100:554/stream1"
 
-# Pre-IPC junk filter: drops empty, tiny, extreme-aspect, black, uniform, or
-# blown-white frames before sending frames to inference. Disable per-camera
-# for intentionally dark/night or low-contrast scenes.
-junk_filter:
-  enabled: true
-  min_resolution: 120
-  log_interval_seconds: 60
+  backyard:
+    source: "rtsp://user:password@192.168.1.101:554/stream1"
 
-# Unified backend selection:
-#   backend: auto | ov | rtx | rknn
-#   - `ov`:   OpenVINO / Ultralytics (CPU / Intel GPU / NPU)
-#   - `rtx`:  RF-DETR / NVIDIA GPU
-#   - `rknn`: Rockchip RKNNLite NPU (e.g. RK3568 / RK3588)
-# confidence_floor prevents per-camera overrides from dipping below safe
-# model noise floors (0.25 suits YOLO/RKNN; raise if using RF-DETR).
+    # Override global confidence for this camera only.
+    confidence: 0.35
+
+    # Only alert on these classes.
+    classes:
+      - person
+      - bird
+
+  shed_night:
+    source: "http://192.168.1.150:81/stream"
+
+    # Disable frame filtering for dark night scenes.
+    junk_filter:
+      enabled: false
+
+# ===========================================================================
+# DETECTION
+#
+# Controls AI object detection.
+#
+# backend:
+#   auto = automatically select best backend
+#   ov   = OpenVINO
+#   rtx  = NVIDIA RF-DETR
+#   rknn = Rockchip RKNN
+# ===========================================================================
+
 detection:
+
   backend: auto
-  model:  "./yolo26s_openvino_model"  # or e.g. "yolo26n-rk3568-int8.rknn" or "./rfdetr_trt_model/rfdetr-large_fp16.trt" "./yolo26s_openvino_model"
+
+  # Model path.
+  model: "models/yolo26s_openvino_model"
+
+  # Hardware device to use.
   device: AUTO
+
+  # Detection confidence.
   confidence: 0.40
+
+  # Lowest confidence any camera may use.
   confidence_floor: 0.25
+
+  # Detection interval in seconds.
   interval: 1.0
+
+  # Global allowlist.
+  classes:
+    - person
+    - car
+    - truck
+    - bird
+
+  # Global blocklist.
+  exclude:
+    - cat
+
+  # High-resolution image tiling.
   tile_size: 640
   tile_overlap: 128
   tile_nms_threshold: 0.5
-  # Global allow/exclude accept class names or numeric COCO IDs:
-  classes: ["person", "car", "truck", "bird"]
-  exclude: ["cat"]
-  # Suppresses repeat triggers from parked vehicles while still logging tracks.
+
   stationary_vehicles:
     enabled: true
     iou_threshold: 0.75
@@ -62,84 +116,4 @@ detection:
     anchor_ttl_seconds: 120.0
     hold_seconds: 8.0
 
-tracking:
-  activation_threshold: 0.5
-  minimum_consecutive_frames: 2
-  minimum_iou_threshold: 0.1
-  lost_track_buffer: 30
-  reference_fps: 15
-  high_conf_det_threshold: 0.5
-
-tracks:
-  enabled: true
-  csv: "tracks.csv"
-  expiry_seconds: 15.0
-  min_duration_seconds: 0.0
-
-# `folder_order` controls subfolder nesting under `output_dir`.
-# Supported tokens: label, date, camera (default: ["label", "date", "camera"]).
-# Individual `exclude` overrides global `classes`;
-# individual `classes` overrides global `exclude`.
-recording:
-  output_dir: "Bipod_Events"
-  folder_order: ["label", "date", "camera"]
-  fourcc: "mp4v"
-  fps: 15
-  prebuffer_seconds: 8
-  prebuffer_max_mb: 128
-  post_event_seconds: 15
-  max_event_seconds: 3600
-
-# Full-resolution JPEG snapshots saved under `<output_dir>/Bipod_Timelapse/<cam>/<YYYY-MM-DD>/`.
-timelapse:
-  enabled: true
-  interval_seconds: 60
-  jpeg_quality: 90
-  min_free_disk_gb: 5.0
-
-# Reserve & quota management: event starts pause below `minimum_free_disk_gb`
-# (logged at a 60s rate limit with exact shortfall) and cleanup prunes oldest
-# unprotected clips once triggered.
-storage:
-  enabled: true
-  max_size_gb: 100
-  minimum_free_disk_gb: 5.0
-  cleanup_trigger_percent: 95
-  cleanup_target_percent: 85
-  retention_days: 30
-  cleanup_interval_minutes: 10
-
-# Optional off-grid alerts over a connected Meshtastic node.
-meshtastic:
-  enabled: false
-  port: null
-  channel_index: 0
-  classes: ["person"]
-  cooldown_seconds: 60
-  prefix: "Bipod"
-
-health:
-  interval_seconds: 30
-  model_load_timeout_seconds: 180
-  inference_timeout_seconds: 90
-  camera_frame_timeout_seconds: 45
-
-cameras:
-  cam_yard:
-    source: "rtsp://user:pass@192.0.2.10:554/stream1"
-    confidence: 0.35
-    interval: 1.0
-    # Overrides global `exclude: ["cat"]` so `cat` is allowed on this camera:
-    classes: ["bird", "cat", "person"]
-    timelapse:
-      interval_seconds: 30
-
-  cam_driveway:
-    source: "rtsp://user:pass@192.0.2.11:554/stream1"
-    # Overrides global `classes` allowlist to drop `person` on this camera:
-    exclude: ["person"]
-
-  cam_shed_night:
-    source: "http://192.0.2.12:81/stream"
-    junk_filter:
-      enabled: false
+# ====================================================================
