@@ -32,6 +32,6 @@ frame rate matches camera received for recording video. Move zig move zig
 
 Improve reliability, known glitch re changing camera resolution on the fly. Once a model starts churning just let it churn at that res. Unattended operation.
 
-Update readme's and remove no longer as relevant repositories?
+Update readme's re model selection. Try pointing it at a directory with model inside, if that doesn't work, a file.
 
 Sorting via date then camera then detected object / let user choose their preferred sorting
