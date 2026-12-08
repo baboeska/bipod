@@ -1,348 +1,454 @@
-BIPOD
+# BIPOD
 
-AI-Powered Computer Vision Tools for Image, Video, and Live Camera Processing
+**AI-Powered Computer Vision Tools for Images, Video, and Live Cameras**
 
-License: Apache 2.0
-Python 3.10+
-ByteTrack
-🌟 What is BIPOD?
+> **Help humans spend less time watching footage and more time reviewing events.**
 
-BIPOD is a collection of practical computer vision utilities designed to help you turn hours of footage and thousands of photos into searchable, sorted events. Built with RF-DETR, YOLO, and ByteTrack, BIPOD runs on various hardware platforms including NVIDIA GPUs, Intel CPUs, and Rockchip NPUs.
-🎯 The Goal
+BIPOD is a collection of practical computer vision tools designed to turn large photo libraries, video archives, and live camera streams into searchable events.
 
-    Help humans spend less time watching footage and more time reviewing events.
+Whether you're sorting thousands of wildlife photos, searching CCTV footage for a vehicle, or monitoring cameras in real time, BIPOD helps transform unstructured visual data into useful information.
 
-Whether you're sorting thousands of wildlife photos, searching security footage for a vehicle, or monitoring multiple cameras in real time, BIPOD aims to transform unstructured visual data into actionable information.
-🚀 What Can BIPOD Do?
-📷 Image Sorting
+BIPOD supports multiple hardware platforms including:
 
-Batch process thousands of photos and automatically organize them into folders based on detected objects like people, animals, vehicles, and more.
-🎬 Video Event Extraction
+- NVIDIA GPUs (TensorRT)
+- Intel CPUs and iGPUs (OpenVINO)
+- AMD CPUs (OpenVINO)
+- Rockchip NPUs (RKNN)
+- Raspberry Pi (work in progress)
 
-Scan video archives and generate searchable event logs. Instead of watching ten hours of footage, search for "Person", "Car", "Dog", or "Truck" and jump straight to relevant timestamps.
-📹 Live Camera Monitoring
+---
 
-Monitor multiple cameras in real-time and record only when meaningful activity occurs. Perfect for home security, farm monitoring, or wildlife observation.
-💡 Key Features
+# What Can BIPOD Do?
 
-    Hardware-Accelerated Inference - NVIDIA TensorRT, OpenVINO, and RKNN support
-    ByteTrack Object Tracking - Persistent object IDs across frames
-    Priority-Based Classification - Person > Dog > Cat > Bird > Vehicle > etc.
-    CSV Event Databases - Searchable event logs for quick analysis
-    Snapshot Extraction - Automatic cropped images at peak detection confidence
-    Fault-Tolerant Processing - Handles corrupted files without stopping
-    SQLite Indexing - Fast database lookups for live monitoring
-    Automatic Recovery - Handles camera disconnects and interrupted recordings
+## 📷 Image Sorting
 
-🖼️ Visual Examples
-Image Sorting
-text
+Scan large image collections and automatically sort photos into folders based on detected objects.
 
-Before: ~/Pictures/ (5000+ unorganized photos)
-After: ~/Pictures_Sorted/
+Example:
+
+```text
+Pictures_Sorted/
 ├── person/
 ├── dog/
 ├── cat/
 ├── bird/
 ├── car/
 └── truck/
+```
 
-Video Event Log
-text
+Typical uses:
 
-events.csv:
-video_file,video_primary_class,class_name,start_time_sec,end_time_sec,duration_sec,peak_confidence,track_id,snapshot_file
-cam_front.mp4,person,person,145.2,167.8,22.6,0.89,track12,cam_front_track12_person.jpg
+- Wildlife photography
+- Security snapshots
+- Trail cameras
+- Time-lapse image collections
+- MotionEye image archives
 
-Live Monitoring
-text
+---
 
-┌─────────────────────────────────────────────────────────┐
-│  📹 Camera 1 (Driveway)  📹 Camera 2 (Workshop)          │
-│  Status: 🟢 Active       Status: 🟢 Active               │
-│  Objects: 2 tracks      Objects: 0 tracks                │
-│  Last Event: 5 min ago  Last Event: 30 min ago          │
-└─────────────────────────────────────────────────────────┘
+## 🎬 Video Event Extraction
 
-🏗️ Architecture Overview
-text
+Process video archives and generate searchable event databases.
 
-┌─────────────────┐
-│   Camera Input  │  ← RTSP, MJPEG, OpenCV, USB
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│  Camera Workers │  ← Stream handling, frozen-frame detection
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│  Inference      │  ← Shared model, tiling, NMS
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│  ByteTrack      │  ← Persistent object tracking
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│  Event Logic    │  ← Detection, recording decisions
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│  SQLite Archive │  ← Event indexing, track logging
-└─────────────────┘
+Instead of watching hours of footage, search for:
 
-📊 Supported Hardware & Performance
-Backend 	Hardware 	Speed 	Best For
-TensorRT 	NVIDIA RTX/GPU 	60-80 img/s 	High-performance
-OpenVINO 	Intel iGPU/CPU 	30-40 FPS 	CPU efficiency
-RKNN 	Rockchip NPU 	6-15 img/s 	Edge devices
-📁 Project Structure
-text
+```text
+Person
+Car
+Dog
+Truck
+Bird
+```
 
-bipod/
-├── bipod-image.py      # Image processing
-├── bipod-video.py      # Video event extraction
-├── bipod-live.py       # Live camera monitoring
-├── bipod-image-recovery.py  # Video recovery (Linux)
-├── install-bipod.sh    # Automated installer
-├── bipod-live-config.yaml  # Live monitoring config
-└── LICENSE             # Apache 2.0
+and jump directly to the relevant timestamp.
 
-🔗 Quick Links
+Outputs include:
 
-    GitHub Repository
-    Installation Guide
-    Model Documentation
-    Troubleshooting
+```text
+events.csv
+video_summary.csv
+snapshots/
+failures.csv
+```
 
-📚 Table of Contents
+Example:
 
-    What is BIPOD?
-    What Can BIPOD Do?
-    Key Features
-    Supported Hardware
-    Installation
-    Usage Examples
-    Model Information
-    Detection Priority
-    Performance Tuning
-    Troubleshooting
-    License
+```csv
+video_file,class_name,start_time_sec,end_time_sec,peak_confidence
+cam_front.mp4,person,145.2,167.8,0.89
+```
 
-Installation
-Requirements
+Typical uses:
 
-    Python 3.10+
-    GPU with hardware acceleration support (or CPU/iGPU)
-    WSL2 (Ubuntu/Debian) or native Linux
-    8GB RAM recommended
+- CCTV review
+- Frigate archives
+- MotionEye recordings
+- Dashcams
+- Wildlife monitoring
 
-Quick Start
-bash
+---
 
-# Automated installation
+## 📹 Live Camera Monitoring
+
+Monitor multiple cameras in real time and record only meaningful activity.
+
+Instead of continuously recording empty footage, BIPOD records events and maintains searchable records.
+
+Typical uses:
+
+- Home security
+- Farms and rural properties
+- Workshops and sheds
+- Wildlife observation
+- Remote infrastructure monitoring
+
+---
+
+# Key Features
+
+- Hardware-accelerated inference (TensorRT, OpenVINO, RKNN)
+- ByteTrack object tracking
+- Automatic image sorting
+- Searchable event databases
+- Snapshot extraction
+- SQLite indexing
+- Event-based recording
+- Corruption handling and fault tolerance
+- Automatic camera reconnects
+- Recovery of interrupted recordings
+- Local-first operation
+- No cloud dependency
+
+---
+
+# Supported Backends
+
+| Backend | Hardware | Typical Use |
+|----------|----------|------------|
+| TensorRT | NVIDIA GPUs | Maximum performance |
+| OpenVINO | Intel CPUs, Intel iGPU, AMD CPUs | General-purpose systems |
+| RKNN | RK3588, RK3588S, RK3568 | Edge AI devices |
+
+---
+
+# Applications
+
+| Application | Purpose |
+|------------|---------|
+| **bipod-image.py** | Image analysis and automatic sorting |
+| **bipod-video.py** | Offline video event extraction |
+| **bipod-video-recovery.py** | Recovery of interrupted video recordings |
+| **bipod-live.py** | Real-time multi-camera monitoring |
+
+---
+
+# How BIPOD Works
+
+```text
+Cameras / Images / Videos
+            │
+            ▼
+     Object Detection
+            │
+            ▼
+      Object Tracking
+            │
+            ▼
+       Event Analysis
+            │
+            ▼
+ Searchable Outputs
+```
+
+Outputs may include:
+
+- Sorted image folders
+- Event databases
+- Snapshots
+- SQLite archives
+- Event recordings
+- Tracking logs
+
+---
+
+# Hardware Support
+
+| Platform | Status |
+|-----------|--------|
+| Windows | ✅ Production Ready |
+| Linux | ✅ Production Ready |
+| WSL2 | ✅ Production Ready |
+| NVIDIA RTX | ✅ Production Ready |
+| Intel CPU | ✅ Production Ready |
+| AMD CPU | ✅ Production Ready |
+| Intel iGPU | ✅ Production Ready |
+| RK3588 / RK3588S | ✅ Production Ready |
+| RK3568 | ✅ Supported |
+| Raspberry Pi 4 | 🚧 Testing |
+| Raspberry Pi 5 | 🚧 Testing |
+
+---
+
+# Installation
+
+## Requirements
+
+- Python 3.10+
+- 8GB RAM recommended
+- SSD storage recommended
+- Supported backend hardware (GPU, CPU, iGPU, or NPU)
+
+---
+
+## Quick Start
+
+```bash
 ./install-bipod.sh
 source bipod-env/bin/activate
+```
 
-Manual Setup
-Linux / Ubuntu / WSL2
-bash
+---
 
-# 1. Install OS dependencies
-sudo apt update && sudo apt upgrade -y
-sudo apt install -y python3-pycuda python3-venv ffmpeg libgl1 chrony
+## Verify Installation
 
-# 2. Create virtual environment
-cd ~
-python3 -m venv bipod-env
-source bipod-env/bin/activate
+```bash
+python --version
+```
 
-# 3. Install Python packages
-pip install --upgrade pip
-pip install tqdm opencv-python-headless av supervision PyYAML psutil
+Recommended:
 
-# 4. Pin PyTorch to compatible version
-pip uninstall -y torch torchvision
-pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu121
+```text
+Python 3.12
+```
 
-# 5. Verify installation
-python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+---
 
-# 6. Build inference engine
-cd ~
-python - <<'EOF'
-from rfdetr import RFDETRLarge
-model = RFDETRLarge()
-engine_path = model.export(format="trt", output_dir="bipod_model")
-print("Engine:", engine_path)
-EOF
+# Usage Examples
 
-Windows
-powershell
+## Image Processing
 
-# Using PowerShell
-python -m venv bipod-env
-.\bipod-env\Scripts\activate
+Preview sorting without copying files:
 
-# Using Command Prompt (cmd)
-python -m venv bipod-env
-bipod-env\Scripts\activate.bat
+```bash
+python bipod-image.py \
+    -i ~/Pictures \
+    -o ~/Pictures_Sorted \
+    --dry-run
+```
 
-Then continue with packages:
-powershell
+Process images:
 
-pip install --upgrade pip
-pip install tqdm opencv-python-headless av supervision PyYAML psutil
-pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu121
+```bash
+python bipod-image.py \
+    -i ~/Pictures \
+    -o ~/Pictures_Sorted
+```
 
-🎬 Usage Examples
-Image Processing
-bash
+---
 
-# Preview routing decisions (no files copied)
-python bipod-image.py -i ~/Pictures -o ~/Pictures_Sorted --mode both --dry-run
+## Video Processing
 
-# Sort images with TensorRT
-python bipod-image.py -i ~/Pictures -o ~/Pictures_Sorted \
-    -m ~/bipod_model/rfdetr-large_fp16.trt --mode both
+```bash
+python bipod-video.py \
+    -i ~/Videos \
+    -o ~/Video_Events
+```
 
-# Sort images with OpenVINO
-python bipod-image.py -i ~/Pictures -o ~/Pictures_Sorted \
-    -m ./yolo26s_openvino_model --mode both
+Faster scan:
 
-# Sort images with RKNN
-python bipod-image.py -i ~/Pictures -o ~/Pictures_Sorted \
-    -m ./yolo11s.rknn --mode both
-
-Video Processing
-bash
-
-# Standard video event extraction
-python bipod-video.py -i ~/Videos -o ~/Video_Events \
-    -m ~/bipod_model/rfdetr-large_fp16.trt
-
-# Faster scan (sample every 5 seconds)
-python bipod-video.py -i ~/Videos -o ~/Video_Events \
+```bash
+python bipod-video.py \
+    -i ~/Videos \
+    -o ~/Video_Events \
     --sample-sec 5
+```
 
-# Recover interrupted clips (Linux/WSL2)
-python bipod-video-recovery.py -i ~/Videos -o ~/Video_Events \
-    --sample-sec 0.5
+---
 
-Live Camera Monitoring
-bash
+## Live Monitoring
 
-# Start live multi-camera monitoring
-python bipod-live.py -c bipod-live-config.yaml
+```bash
+python bipod-live.py \
+    -c bipod-live-config.yaml
+```
 
-Useful flags:
+Useful options:
 
-    --check-config: Validate configuration
-    --self-test: Run reliability tests
-    --version: Print version info
+```text
+--check-config
+--self-test
+--version
+```
 
-🧠 Models
-RF-DETR (TensorRT)
-Model 	Size 	Speed 	Accuracy 	Use Case
-RF-DETR Large 	~800MB 	60-80 img/s 	Highest 	Production
-RF-DETR Medium 	~400MB 	150-200 img/s 	Good 	Faster
-RF-DETR Small 	~200MB 	300-400 img/s 	Basic 	Real-time
-YOLO26s (OpenVINO)
-Model 	Size 	Speed 	Accuracy 	Use Case
-YOLO26s 	~20MB 	30-40 FPS 	Good 	General
-YOLO26m 	~50MB 	10-20 FPS 	Better 	High accuracy
-YOLO26n 	~10MB 	50-70 FPS 	Basic 	Fast
-YOLO11 (RKNN)
-Model 	Size 	Speed 	Accuracy 	Use Case
-YOLO11s.rknn 	~15MB 	6-15 FPS 	Good 	Balanced
-YOLO11n.rknn 	~8MB 	10-20 FPS 	Basic 	Fast
-YOLO11m.rknn 	~30MB 	3-5 FPS 	Better 	High accuracy
-Model Activation
-TensorRT (NVIDIA)
-bash
+---
 
-python - <<'EOF'
-from rfdetr import RFDETRLarge
-model = RFDETRLarge()
-engine_path = model.export(format="trt", output_dir="bipod_model")
-print("Engine:", engine_path)
-EOF
+# Detection Priority
 
-OpenVINO (Intel/AMD)
-bash
+Objects are classified by the highest-priority object detected.
 
-python - <<'EOF'
-from ultralytics import YOLO
-model = YOLO("yolo26s.pt")
-model.export(format="openvino", imgsz=640, nms=False)
-EOF
+Current priority order:
 
-RKNN (Rockchip)
-bash
+1. Person
+2. Dog
+3. Cat
+4. Bird
+5. Horse
+6. Sheep
+7. Cow
+8. Motorcycle
+9. Bicycle
+10. Car
+11. Truck
+12. Bus
+13. Train
+14. Boat
 
-# Requires rknn-toolkit-lite2
-python - <<'EOF'
-import rknn_api
-from rknn.api import RKNN
-rknn = RKNN()
-rknn.build_network(target_platform="rknn", network_file="yolo11s.onnx")
-rknn.export_rknn("yolo11s.rknn")
-EOF
+Example:
 
-🎯 Detection Priority Order
+```text
+Dog + Car
+```
 
-Objects are classified by highest-priority detection:
+will be classified as:
 
-    Person
-    Dog
-    Cat
-    Bird
-    Horse
-    Sheep
-    Cow
-    Motorcycle
-    Bicycle
-    Car
-    Truck
-    Bus
-    Train
-    Boat
+```text
+Dog
+```
 
-Example: A video with both "Dog" and "Car" will be classified as "Dog".
-⚡ Performance Tuning
-Tiling Mode
+---
 
-For high-resolution stills (1080p/4K), tile mode improves small/distant object detection by ~1.45× at ~4× processing time.
-bash
+# Performance Notes
 
---mode resize (fastest, default)
---mode tile (max accuracy)
---mode auto (adaptive)
+## Processing Modes
 
-Video Processing
+```text
+resize  → Fastest
+auto    → Recommended
+tile    → Highest accuracy
+```
 
-    Sample interval: Default 2.0 seconds (increase for speed, decrease for precision)
-    Maximum frame edge: 1920px recommended for 4K footage
-    Processing modes: resize (fastest), tile (max accuracy), auto (adaptive)
+Tile mode improves detection of small or distant objects but requires additional processing time.
 
-⚠️ Known Pitfalls & Troubleshooting
+---
 
-    WSL2 Storage Location: Keep media on native Linux filesystem, not /mnt/c/ (throughput drops 10-16×)
-    GPU-Specific Engines: Rebuild inference engines on the exact machine and version
-    Version Pinning: Keep torch==2.5.1+cu121 to prevent conflicts
-    Headless Linux: Use opencv-python-headless rather than opencv-python
-    File Failures: Check failures.csv, test in VLC, verify drivers
+## Typical Backend Performance
 
-📄 License & Acknowledgements
+| Backend | Hardware | Approximate Performance |
+|----------|----------|-------------------------|
+| TensorRT | RTX 4060 Laptop GPU | 60-80 images/sec |
+| OpenVINO | Intel Iris Xe | 30-40 FPS |
+| RKNN | RK3588 | 6-15 FPS |
 
-Apache 2.0 — Do good things, share and share alike. Provided without warranty; work in progress.
+Actual performance depends on:
 
-Many thanks to Roboflow, NVIDIA, ByteTrack, Ultralytics, OpenVINO, Rockchip, DeepSeek, Copilot, ChatGPT, Gemini, and Google Search AI.
-⚖️ Disclaimer
+- Resolution
+- Model
+- Sampling interval
+- Backend
+- Storage speed
 
-This software is provided as-is without warranty. Users are responsible for complying with all local laws, regulations, privacy requirements and surveillance legislation applicable in their jurisdiction.
+---
+
+# Known Pitfalls
+
+### WSL2 Storage Performance
+
+Store media on:
+
+```text
+/home/user/
+```
+
+rather than:
+
+```text
+/mnt/c/
+```
+
+for best performance.
+
+---
+
+### TensorRT Engines
+
+TensorRT engine files are typically specific to:
+
+- GPU model
+- TensorRT version
+
+Rebuilding may be required when hardware changes.
+
+---
+
+### OpenCV
+
+On headless Linux systems use:
+
+```bash
+opencv-python-headless
+```
+
+instead of:
+
+```bash
+opencv-python
+```
+
+---
+
+### Failure Logs
+
+If processing continues but files appear missing:
+
+```text
+failures.csv
+```
+
+is the first place to check.
+
+---
+
+# Project Goals
+
+BIPOD is designed around a few simple principles:
+
+- Hardware flexibility
+- Local-first processing
+- Practical computer vision
+- Searchable outputs
+- Reliable unattended operation
+- No cloud dependency
+- Open formats and inspectable data
+
+---
+
+# License
+
+Apache 2.0
+
+Do good things, share and share alike.
+
+---
+
+# Acknowledgements
+
+Many thanks to:
+
+- Roboflow RF-DETR
+- Ultralytics
+- NVIDIA TensorRT
+- OpenVINO
+- Rockchip RKNN
+- ByteTrack
+- OpenCV
+- FFmpeg / PyAV
+
+and the developers, researchers, testers, AI helpers, and open-source contributors who make projects like this possible.
+
+---
+
+# Disclaimer
+
+This software is provided as-is without warranty.
+
+Users are responsible for complying with all applicable laws, privacy requirements, surveillance legislation, and consent requirements in their jurisdiction.
