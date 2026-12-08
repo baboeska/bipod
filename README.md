@@ -333,6 +333,7 @@ Dog
 # Performance Notes
 
 ## Processing Modes
+<img width="1536" height="1024" alt="tilingvsresize" src="https://github.com/user-attachments/assets/cd83cfe7-827e-46ac-a7c4-7115ce2667f2" />
 
 ```text
 resize  → Fastest
