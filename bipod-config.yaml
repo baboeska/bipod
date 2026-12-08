@@ -1,17 +1,395 @@
-# bipod-config.yaml
-model: ./rfdetr_trt_model/rfdetr-large_fp16.trt   # or yolo26s / rf-detr model path / or rknn
-#model: ./yolo26s_openvino_model
-#model: ./yolo26s-rk3568-int8.rknn
-backend: auto                                       # auto | rknn | ov | rtx
-#backend: ov
-device: AUTO                                        # AUTO | CPU | GPU | NPU
+# ===========================================================================
+# BIPOD LIVE CONFIGURATION
+# ===========================================================================
+#
+# QUICK START
+#
+# Most users only need to change:
+#
+#   1. cameras
+#   2. detection.model
+#   3. detection.classes
+#   4. recording.output_dir
+#
+# Common model examples:
+#
+# OpenVINO (Intel CPU/GPU/NPU)
+#   ./yolo26s_openvino_model
+# Default img and tile size are built around Yolo
+#
+# NVIDIA RTX (RF-DETR)
+#   ./rfdetr_trt_model/rfdetr-large_fp16.trt
+#
+# Rockchip RK3568 NPU
+#   yolo26s-rk3568-int8.rknn
+#   yolo26n-rk3568-int8.rknn
+#
+# NVIDIA USERS:
+#
+# Adjust img size and tile to suit RF-DETR as appropriate.
+#
+# RKNN USERS:
+#
+# Rockchip deployments often benefit from custom-trained models
+# tuned for the target environment.
+#
+# Consider enabling timelapse and collecting snapshots for several
+# hours or days before training and compiling your own RKNN model.
+#
+# A timelapse interval of 600 seconds (10 minutes) can quickly build
+# a useful dataset of your actual deployment environment, lighting
+# conditions, animals, vehicles and people.
+#
+# Everything below can usually remain at default values.
+#
+# ===========================================================================
+
+# ===========================================================================
+# TIMEZONE
+# ===========================================================================
+
+# Local timezone used for:
+#   • Log timestamps
+#   • Event folder names
+#   • CSV exports
+#
+# SQLite event timestamps are stored internally in UTC.
+
+timezone: "NZST-12NZDT,M9.5.0,M4.1.0/3"
+
+# ===========================================================================
+# BEGINNER SETTINGS
+# Most users only edit the sections below.
+# ===========================================================================
+
+# ===========================================================================
+# CAMERAS
+# ===========================================================================
+
+# Add one entry for every camera.
+#
+# Supported sources:
+#
+# RTSP:
+#   rtsp://user:password@camera-ip:554/stream1
+#
+# MJPEG:
+#   http://camera-ip:81/stream
+#
+# USB Camera:
+#   0
+#   1
+#   2
+#
+# Every camera name must be unique.
+#
+# Per-camera settings override global settings.
+
+cameras:
+
+  driveway:
+    source: "rtsp://user:password@192.168.1.100:554/stream1"
+
+  backyard:
+    source: "rtsp://user:password@192.168.1.101:554/stream1"
+
+    # Camera-specific confidence override.
+    confidence: 0.35
+
+    # Camera-specific detected classes.
+    classes:
+      - person
+      - bird
+
+  shed_night:
+    source: "http://192.168.1.150:81/stream"
+
+    # Useful for very dark scenes.
+    junk_filter:
+      enabled: false
+
+# ===========================================================================
+# DETECTION
+# ===========================================================================
+
+detection:
+
+  # Backend:
+  #
+  # auto = automatically select best available backend
+  # ov   = OpenVINO
+  # rtx  = NVIDIA RF-DETR
+  # rknn = Rockchip RKNN
+  #
+  # Most users should use "auto".
+
+  backend: auto
+
+  # Model path.
+  #
+  # Examples:
+  #
+  # OpenVINO:
+  #   ./yolo26s_openvino_model
+  #
+  # NVIDIA:
+  #   ./rfdetr_trt_model/rfdetr-large_fp16.trt
+  #
+  # RK3568:
+  #   yolo26s-rk3568-int8.rknn
+  #   yolo26n-rk3568-int8.rknn
+
+  model: "./yolo26s_openvino_model"
+
+  # AUTO is generally recommended.
+  device: AUTO
+
+  # Detection confidence.
+  #
+  # Lower:
+  #   More detections
+  #   More false positives
+  #
+  # Higher:
+  #   Fewer false positives
+  #   More missed detections
+
+  confidence: 0.40
+
+  # Prevents camera overrides becoming excessively sensitive.
+  confidence_floor: 0.25
+
+  # Run detection every N seconds.
+  interval: 1.0
+
+  # Global allowlist.
+  classes:
+    - person
+    - car
+    - truck
+    - bird
+
+  # Global blocklist.
+  exclude:
+    - cat
+
+  # Image tiling improves small-object detection.
+  tile_size: 640
+  tile_overlap: 128
+  tile_nms_threshold: 0.5
+
+  stationary_vehicles:
+    enabled: true
+    iou_threshold: 0.75
+    min_move_ratio: 0.06
+    anchor_ttl_seconds: 120.0
+    hold_seconds: 8.0
+
+# ===========================================================================
+# RECORDING
+# ===========================================================================
+
+recording:
+
+  # Root output directory.
+  output_dir: "Bipod_Events"
+
+  # Folder structure below output_dir.
+  #
+  # Available options:
+  #   label
+  #   date
+  #   camera
+
+  folder_order:
+    - label
+    - date
+    - camera
+
+  fourcc: "mp4v"
+
+  fps: 15
+
+  # Seconds recorded before detection.
+  prebuffer_seconds: 8
+
+  prebuffer_max_mb: 128
+
+  # Continue recording after activity stops.
+  post_event_seconds: 15
+
+  # Maximum duration for a single event clip.
+  max_event_seconds: 3600
+
+# ===========================================================================
+# TIMELAPSE
+# ===========================================================================
+
+timelapse:
+
+  enabled: true
+
+  # One image every 60 seconds.
+  interval_seconds: 60
+
+  jpeg_quality: 90
+
+  min_free_disk_gb: 5.0
+
+# ===========================================================================
+# STORAGE MANAGEMENT
+# ===========================================================================
+
+storage:
+
+  enabled: true
+
+  # Maximum Bipod storage allocation.
+  max_size_gb: 100
+
+  # Pause new recordings below this free space.
+  minimum_free_disk_gb: 5.0
+
+  cleanup_trigger_percent: 95
+
+  cleanup_target_percent: 85
+
+  retention_days: 30
+
+  cleanup_interval_minutes: 10
+
+# ===========================================================================
+# ADVANCED SETTINGS
+# Most users can leave everything below unchanged.
+# ===========================================================================
+
+# ===========================================================================
+# TRACKING
+# ===========================================================================
+
+tracking:
+
+  activation_threshold: 0.5
+
+  minimum_consecutive_frames: 2
+
+  minimum_iou_threshold: 0.1
+
+  lost_track_buffer: 30
+
+  reference_fps: 15
+
+  high_conf_det_threshold: 0.5
+
+tracks:
+
+  enabled: true
+
+  csv: "tracks.csv"
+
+  expiry_seconds: 15.0
+
+  min_duration_seconds: 0.0
+
+# ===========================================================================
+# CAMERA CONNECTIONS
+# ===========================================================================
+
+capture:
+
+  open_timeout_ms: 10000
+
+  read_timeout_ms: 10000
+
+reconnection:
+
+  enabled: true
+
+  initial_delay: 1.0
+
+  maximum_delay: 30.0
+
+  backoff_multiplier: 2.0
+
+  maximum_failed_reads: 5
+
+  frozen_frame_timeout: 0.0
+
+  stable_connection_reset: 60.0
+
+# ===========================================================================
+# FRAME FILTERING
+# ===========================================================================
+
+junk_filter:
+
+  enabled: true
+
+  min_resolution: 120
+
+  log_interval_seconds: 60
+
+# ===========================================================================
+# OPTIONAL MESHTASTIC ALERTS
+# ===========================================================================
+
+meshtastic:
+
+  enabled: false
+
+  port: null
+
+  channel_index: 0
+
+  classes:
+    - person
+
+  cooldown_seconds: 60
+
+  prefix: "Bipod"
+
+# ===========================================================================
+# HEALTH MONITORING
+# ===========================================================================
+
+health:
+
+  interval_seconds: 30
+
+  model_load_timeout_seconds: 180
+
+  inference_timeout_seconds: 90
+
+  camera_frame_timeout_seconds: 45
+
+# ===========================================================================
+# LOGGING
+# ===========================================================================
+
+logging:
+
+  level: INFO
+
+  max_bytes: 10000000
+
+  backup_count: 5
 
 
-forensic:
-  watermark_enabled: true                           # toggleable: true | false
-  watermark_position: bottom_left                   # bottom_left | bottom_right | top_left | top_right
-  watermark_compact: auto                           # auto | true | false
-  jpeg_quality: 92
-  sha256:
-    snapshot_hash_enabled: true                     # logged in events.csv
-    source_video_hash_enabled: false                # embedded in XMP + logged in CSVs
+forensics:
+  enabled: true
+  videos_enabled: true
+  snapshots_enabled: true
+  watermark_enabled: true
+  watermark_position: "bottom_left"
+  watermark_compact: "auto"
+  watermark_transparency: 0.85
+  jpeg_metadata_enabled: true
+  sha256_snapshot_enabled: true
+  embed_container_metadata: true
+  write_sidecar: true
+  sample_frame_hashes: true
+  hmac_key_env: "BIPOD_FORENSIC_HMAC_KEY"
+  origin:
+    site: ""
+    operator: ""
+    location: ""
