@@ -136,6 +136,8 @@ Typical uses:
 ---
 
 # Supported Backends
+
+## Theoretical;
 <img width="1536" height="1024" alt="Designer" src="https://github.com/user-attachments/assets/03c68fe6-af60-4901-9af7-83fbd1761b61" />
 
 | Backend | Hardware | Typical Use |
@@ -143,6 +145,9 @@ Typical uses:
 | TensorRT | NVIDIA GPUs | Maximum performance |
 | OpenVINO | Intel CPUs, Intel iGPU, AMD CPUs | General-purpose systems |
 | RKNN | RK3588, RK3588S, RK3568 | Edge AI devices |
+
+## Actual;
+<img width="1536" height="1024" alt="Designer (1)" src="https://github.com/user-attachments/assets/d2f545c6-20f4-41f2-87fa-1c0f6dc82098" />
 
 ---
 
