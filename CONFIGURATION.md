@@ -143,10 +143,10 @@ You may wish to disable this for:
 ```yaml
 detection:
   backend: auto
-  model: "models/yolo26s_openvino_model"
+  model: "./yolo26s_openvino_model"
 ```
 
-This section controls AI object detection.
+This section controls AI object detection. Probable values for model if you used the auto installers are "./yolo26s_openvino_model" "./rfdetr_trt_model/rfdetr-large_fp16.trt" "yolo26n-rk3568-int8.rknn" "./yolo26s-rk3568-int8.rknn",in that order.
 
 ## backend
 
