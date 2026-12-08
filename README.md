@@ -5,7 +5,7 @@
 > **Help humans spend less time watching footage and more time reviewing events.**
 
 
-# "This helps you find events in images, video, camera recordings, as they happened without manually reviewing everything."
+# "This helps you find events in images, live video, camera recordings, as they happened without manually reviewing everything."
 
 
 BIPOD is a collection of practical computer vision tools designed to turn large photo libraries, video archives, and live camera streams into searchable events.
