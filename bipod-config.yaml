@@ -53,7 +53,7 @@ detection:
   confidence: 0.40  # lower=more detections
   confidence_floor: 0.25
 
-  interval: 1.0  # seconds
+  interval: 1.0  # seconds, less is better for detectionbut it's also nice to have a usable computer.
 
   classes:
     - person
@@ -64,7 +64,7 @@ detection:
   exclude:
     - cat
 
-  tile_size: 640
+  tile_size: 640 # 704 for RF-DETR L
   tile_overlap: 128
   tile_nms_threshold: 0.5
 
