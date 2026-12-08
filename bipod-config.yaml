@@ -21,6 +21,9 @@ timezone: "NZST-12NZDT,M9.5.0,M4.1.0/3"  # local timezone
 
 cameras:
 
+  webcam:
+    source: 0
+
   driveway:
     source: "rtsp://user:password@192.168.1.100:554/stream1"
 
