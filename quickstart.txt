@@ -1,0 +1,755 @@
+# BIPOD Backend Notes
+
+This document contains practical setup, runtime, and backend-specific information for BIPOD deployments.
+
+The main project README explains what BIPOD does.
+
+This document explains how to run it successfully.
+
+---
+
+# Quick Start: Activate Your Python Environment
+
+Before running BIPOD, activate the Python virtual environment used during installation.
+
+## Linux / Ubuntu / Debian / WSL
+
+If you used the RTX installer:
+
+```bash
+source ~/rfdetr-env/bin/activate
+```
+
+If you used the OpenVINO installer:
+
+```bash
+source ~/bipod-ov/bin/activate
+```
+
+If you used RKNN:
+
+```bash
+source ~/npu_env/bin/activate
+```
+
+You should see something similar to:
+
+```text
+(rfdetr-env) user@computer:~$
+```
+
+or
+
+```text
+(bipod-ov) user@computer:~$
+```
+
+or
+
+```text
+(npu_env) user@computer:~$
+```
+
+at the beginning of your terminal prompt.
+
+---
+
+## Windows (Command Prompt)
+
+Activate the environment:
+
+```cmd
+bipod-ov\Scripts\activate
+```
+
+or
+
+```cmd
+rfdetr-env\Scripts\activate
+```
+
+or
+
+```cmd
+npu_env\Scripts\activate
+```
+
+You should see:
+
+```text
+(rfdetr-env) C:\>
+```
+
+or similar before the command prompt.
+
+---
+
+## Windows (PowerShell)
+
+Activate the environment:
+
+```powershell
+.\bipod-ov\Scripts\Activate.ps1
+```
+
+or
+
+```powershell
+.\rfdetr-env\Scripts\Activate.ps1
+```
+
+or
+
+```powershell
+.\npu_env\Scripts\Activate.ps1
+```
+
+You should see:
+
+```text
+(rfdetr-env) PS C:\Users\YourName>
+```
+
+or similar before the PowerShell prompt.
+
+### PowerShell Execution Policy
+
+If PowerShell refuses to run the activation script:
+
+```text
+running scripts is disabled on this system
+```
+
+run:
+
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+Then activate the environment again.
+
+---
+
+## Verify the Environment
+
+```bash
+python --version
+```
+
+Recommended:
+
+```text
+Python 3.12
+```
+
+You can also verify OpenCV is available:
+
+```bash
+python -c "import cv2; print('OpenCV OK')"
+```
+
+---
+
+## Deactivate When Finished
+
+```bash
+deactivate
+```
+
+---
+
+## Common Problem
+
+If BIPOD reports:
+
+```text
+ModuleNotFoundError
+```
+
+or
+
+```text
+No module named ...
+```
+
+the most common cause is that the virtual environment was not activated.
+
+Always activate your environment before running:
+
+```bash
+python bipod-image.py
+python bipod-video.py
+python bipod-live.py
+```
+
+---
+
+# Runtime Requirements
+
+## Python
+
+BIPOD targets:
+
+```text
+Python 3.10+
+```
+
+Recommended:
+
+```text
+Python 3.12
+```
+
+The project has primarily been tested on Python 3.12.
+
+---
+
+## Operating System Support
+
+### Production Ready
+
+- Windows 10
+- Windows 11
+- Linux
+- Ubuntu
+- Debian
+- WSL2
+
+### Experimental / In Progress
+
+- Raspberry Pi 4
+- Raspberry Pi 5
+
+---
+
+## Recommended Hardware
+
+| Component | Recommendation |
+|------------|---------------|
+| RAM | 8GB+ |
+| Storage | SSD Preferred |
+| CPU | AVX2-Capable Where Available |
+| Python | 3.10+ |
+| Video Processing | FFmpeg Recommended |
+
+---
+
+## Storage Recommendations
+
+### WSL2 Users
+
+Store media on the native Linux filesystem:
+
+```text
+/home/user/
+```
+
+rather than:
+
+```text
+/mnt/c/
+/mnt/d/
+```
+
+or Windows-mounted USB drives.
+
+This can significantly improve performance.
+
+---
+
+## Common Runtime Dependencies
+
+BIPOD relies on:
+
+```text
+OpenCV
+FFmpeg / PyAV
+NumPy
+TQDM
+PyYAML
+Supervision
+ByteTrack / trackers
+```
+
+Additional requirements depend on the selected backend.
+
+---
+
+# Getting Started
+
+## Image Processing
+
+```bash
+python bipod-image.py \
+    -i ~/Pictures \
+    -o ~/Pictures_Sorted
+```
+
+Scans image collections and sorts them according to detected content.
+
+---
+
+## Video Processing
+
+```bash
+python bipod-video.py \
+    -i ~/Videos \
+    -o ~/Video_Events
+```
+
+Produces:
+
+```text
+events.csv
+video_summary.csv
+snapshots/
+failures.csv
+```
+
+allowing rapid review of archived footage.
+
+---
+
+## Live Monitoring
+
+```bash
+python bipod-live.py \
+    -c bipod-live-config.yaml
+```
+
+Monitors one or more live cameras and records meaningful activity automatically.
+
+---
+
+# TensorRT Backend (RTX)
+
+## Intended Hardware
+
+- NVIDIA RTX GPUs
+- NVIDIA CUDA-capable GPUs
+
+---
+
+## Detection Stack
+
+```text
+RF-DETR
+TensorRT
+ByteTrack
+```
+
+---
+
+## Advantages
+
+- Fastest backend
+- Highest throughput
+- Excellent RF-DETR accuracy
+- Best choice for large media archives
+
+---
+
+## Typical Performance
+
+### RTX 4060 Laptop GPU
+
+| Workload | Performance |
+|-----------|------------|
+| Images (Resize) | 60–80 Images/Sec |
+| Images (Tile) | 15–25 Images/Sec |
+| Video Processing | ~12× Real-Time |
+
+---
+
+## Runtime Requirements
+
+- CUDA Drivers
+- TensorRT
+- PyCUDA
+- RF-DETR
+
+Historically tested successfully with:
+
+```text
+Torch 2.5.1
+CUDA 12.1
+TensorRT 10
+```
+
+---
+
+## Recommended Virtual Environment
+
+```text
+rfdetr-env
+```
+
+Example:
+
+```bash
+python3 -m venv rfdetr-env
+source rfdetr-env/bin/activate
+```
+
+---
+
+## Important Notes
+
+### TensorRT Engines Are Hardware Specific
+
+TensorRT engine files are typically specific to:
+
+- GPU architecture
+- TensorRT version
+
+Rebuilding may be required if the hardware changes.
+
+---
+
+### Storage Matters Under WSL2
+
+Keep media on:
+
+```text
+/home/
+```
+
+rather than:
+
+```text
+/mnt/
+```
+
+for best throughput.
+
+---
+
+### CUDA Version Sensitivity
+
+TensorRT environments can be sensitive to:
+
+- CUDA versions
+- Torch versions
+- TensorRT versions
+
+If problems occur, rebuild the environment from scratch before extensive troubleshooting.
+
+---
+
+# OpenVINO Backend
+
+## Intended Hardware
+
+- Intel CPUs
+- AMD CPUs
+- Intel Iris Xe
+- Intel Arc
+- General-purpose desktops and laptops
+
+---
+
+## Detection Stack
+
+```text
+YOLO26s
+OpenVINO
+ByteTrack
+```
+
+---
+
+## Advantages
+
+- Does not require a dedicated GPU
+- Excellent hardware compatibility
+- Strong CPU performance
+- Intel iGPU acceleration available
+
+---
+
+## Typical Performance
+
+| Hardware | Approximate Throughput |
+|------------|----------------------|
+| Ryzen 4650U | 5.5–6.6 FPS |
+| Core i9-13900H CPU | 10–13 FPS |
+| Intel Iris Xe | 30–40 FPS |
+
+---
+
+## Runtime Requirements
+
+Typical packages:
+
+```bash
+pip install ultralytics openvino supervision trackers av opencv-python tqdm
+```
+
+Optional INT8 optimization:
+
+```bash
+pip install nncf
+```
+
+---
+
+## Recommended Virtual Environment
+
+```text
+bipod-ov
+```
+
+Example:
+
+```bash
+python -m venv bipod-ov
+```
+
+---
+
+## Important Notes
+
+### OpenVINO Model Format
+
+BIPOD expects:
+
+```text
+yolo26s_openvino_model/
+```
+
+rather than individual XML files.
+
+---
+
+### Headless Linux
+
+Install:
+
+```bash
+pip install opencv-python-headless
+```
+
+instead of:
+
+```bash
+pip install opencv-python
+```
+
+on headless systems.
+
+Avoid installing both inside the same environment.
+
+---
+
+### Intel GPUs
+
+Intel integrated graphics often provide significant performance improvements compared to CPU-only inference.
+
+---
+
+# RKNN Backend
+
+## Intended Hardware
+
+- RK3588
+- RK3588S
+- RK3568
+
+Examples include:
+
+- Orange Pi 5
+- Orange Pi 5 Plus
+- NanoPi R6S
+- Rock 5B
+- Radxa CM5
+
+---
+
+## Detection Stack
+
+```text
+YOLO11
+YOLO26
+RKNN
+ByteTrack
+```
+
+---
+
+## Advantages
+
+- Low power consumption
+- Excellent performance per watt
+- Suitable for edge deployments
+- Useful for remote installations
+
+---
+
+## Recommended Virtual Environment
+
+```text
+npu_env
+```
+
+Example:
+
+```bash
+python3 -m venv ~/npu_env
+source ~/npu_env/bin/activate
+```
+
+---
+
+## Runtime Requirements
+
+RKNN generally requires:
+
+```text
+rknn-toolkit-lite2
+librknnrt.so
+```
+
+and a supported Rockchip NPU runtime.
+
+---
+
+## Verify Runtime Installation
+
+```bash
+ldconfig -p | grep rknnrt
+```
+
+```bash
+strings /usr/lib/librknnrt.so | grep librknnrt
+```
+
+---
+
+## Verify NPU Detection
+
+```bash
+dmesg | grep rknpu
+```
+
+---
+
+## Version Matching Matters
+
+The following should generally match:
+
+```text
+rknn-toolkit-lite2
+librknnrt.so
+Rockchip runtime
+```
+
+Version mismatches are a common cause of initialization failures.
+
+---
+
+## RK3568 Notes
+
+Performance is typically:
+
+| Mode | Throughput |
+|--------|-----------|
+| Resize | ~6.5 Images/Sec |
+| Tile | ~1.5 Images/Sec |
+
+Best suited for:
+
+- Image sorting
+- Lightweight edge workloads
+- Small deployments
+
+---
+
+## RK3588 Notes
+
+Recommended Rockchip platform.
+
+Suitable for:
+
+- Video analysis
+- Live camera monitoring
+- Long-term field deployments
+- Low-power edge AI systems
+
+---
+
+# Common Recommendations
+
+## Use Auto Mode First
+
+```bash
+--mode auto
+```
+
+is generally the best starting point.
+
+---
+
+## Tile Mode
+
+```bash
+--mode tile
+```
+
+can improve detection of:
+
+- Small objects
+- Distant vehicles
+- Wildlife
+- High-resolution security footage
+
+at the cost of throughput.
+
+---
+
+## Check Failure Logs
+
+If files appear to be missing, review:
+
+```text
+failures.csv
+```
+
+before assuming the application malfunctioned.
+
+---
+
+## Use Dedicated Virtual Environments
+
+Separate environments help avoid dependency conflicts:
+
+```text
+rfdetr-env
+bipod-ov
+npu_env
+```
+
+---
+
+## Keep Models With Their Backend
+
+Examples:
+
+```text
+rfdetr_trt_model/
+yolo26s_openvino_model/
+yolo11s.rknn
+```
+
+Doing so simplifies backend selection and future automatic model discovery.
+
+---
+
+## Designed For Offline Operation
+
+BIPOD can operate entirely without:
+
+- Internet connectivity
+- Cloud services
+- Subscription services
+
+All detections, recordings, event databases, and media remain under local user control.
