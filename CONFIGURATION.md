@@ -1,6 +1,6 @@
 # Bipod Live Configuration Guide
 
-This guide explains the options available in `bipod-live-config.yaml`.
+This guide explains the options available in `bipod-config.yaml`.
 
 For most users, getting started requires only three things:
 
