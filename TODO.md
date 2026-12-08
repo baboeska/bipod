@@ -7,7 +7,9 @@ Feature complete for now
 
 ## Bipod Video
 
-Feature complete for now
+Improved logging
+
+Fix UTC glitch
 
 
 # Live
