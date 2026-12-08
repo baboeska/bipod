@@ -1,0 +1,13 @@
+# bipod-config.yaml
+model: ./rfdetr_trt_model/rfdetr-large_fp16.trt   # or yolo26s / rf-detr model path / or rknn
+backend: auto                                       # auto | rknn | ov | rtx
+device: AUTO                                        # AUTO | CPU | GPU | NPU
+
+forensic:
+  watermark_enabled: true                           # toggleable: true | false
+  watermark_position: bottom_left                   # bottom_left | bottom_right | top_left | top_right
+  watermark_compact: auto                           # auto | true | false
+  jpeg_quality: 92
+  sha256:
+    snapshot_hash_enabled: true                     # logged in events.csv
+    source_video_hash_enabled: false                # embedded in XMP + logged in CSVs
