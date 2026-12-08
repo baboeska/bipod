@@ -1,4 +1,4 @@
-# To do:
+# To do and bugs:
 
 ## All
 
@@ -28,3 +28,5 @@ Meshtastic/Meshcore/Reticulum notifications per camera, exclusions, inclusions, 
 Choice of jpg or video, OR jpg and video recording of tracked objects to folder, with jpeg grabbed at camera resolution at highest confidence of track. Burst mode?
 
 Improve reliability, known glitch re changing camera resolution on the fly. Once a model starts churning just let it churn at that res. Unattended operation.
+
+Timelapse size limit stops video event detecton
