@@ -1,4 +1,3 @@
-# backends/rknn_yolo.py
 """
 Rockchip RKNN NPU + YOLO backend adapter for Bipod Image Sorter.
 
@@ -6,11 +5,11 @@ Design notes:
 - Imports `rknnlite.api.RKNNLite` lazily inside `__init__` so non-RKNN hosts
   (x86/NVIDIA/OpenVINO) never fail at import time.
 - Letterboxes BGR -> RGB frames to `(input_size, input_size)` and maps boxes
-  back to the original unpadded image coordinates so `sv.InferenceSlicer` and
-  downstream consumers receive consistent pixel boxes.
-- Supports YOLOv5, YOLO11 (end-to-end, raw, and Model Zoo), decoupled INT8,
-  and YOLO26 split-head output layouts[cite: 3].
-- Implements `close()` to release the RKNN NPU runtime cleanly[cite: 3].
+  back to the original unpadded image coordinates so downstream consumers
+  receive consistent pixel boxes.
+- Supports YOLOv5, YOLO11 / end-to-end / raw outputs, and YOLO26 split-head
+  output layouts.
+- Implements `close()` to release the RKNN NPU runtime cleanly.
 """
 
 from __future__ import annotations
@@ -21,7 +20,6 @@ import supervision as sv
 
 from .base import ImageDetector
 
-# Default COCO-80 label list used when decoding raw/split/zoo RKNN outputs[cite: 3].
 COCO_80_CLASSES: list[str] = [
     "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
     "traffic light", "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat",
@@ -121,7 +119,6 @@ class RknnYoloBackend(ImageDetector):
         input_size: int = 640,
         class_names: list[str] | None = None,
     ):
-        # Lazy import so hosts without RKNNLite installed can still import this module.
         from rknnlite.api import RKNNLite
 
         self.model_path = model_path
@@ -135,7 +132,6 @@ class RknnYoloBackend(ImageDetector):
             raise RuntimeError(f"Could not load RKNN model: {model_path}")
 
         if self._rknn.init_runtime() != 0:
-            # Release partial context if runtime initialization fails.
             try:
                 self._rknn.release()
             except Exception:
@@ -250,4 +246,112 @@ class RknnYoloBackend(ImageDetector):
             x2 = xywh[:, 0] + xywh[:, 2] * 0.5
             y2 = xywh[:, 1] + xywh[:, 3] * 0.5
 
-            boxes_list.append(np.stack([x1, y1, x2, y2], axis=1
+            boxes_list.append(np.stack([x1, y1, x2, y2], axis=1).astype(np.float32))
+            scores_list.append(confs[keep].astype(np.float32))
+            cids_list.append(cids[keep].astype(int))
+
+        if not boxes_list:
+            return self._empty_arrays()
+
+        return (
+            np.vstack(boxes_list),
+            np.concatenate(scores_list),
+            np.concatenate(cids_list),
+        )
+
+    def _decode_detections_2d(
+        self, outputs: list[np.ndarray], conf_thresh: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Decode post-processed / end-to-end 2D/3D tensor layouts [N, >=6] or [1, N, >=6]."""
+        num_classes = len(self.class_names)
+        boxes_list, scores_list, cids_list = [], [], []
+
+        for out in outputs:
+            arr = np.asarray(out)
+            if arr.ndim == 3 and arr.shape[0] == 1:
+                arr = arr[0]
+            if arr.ndim != 2 or arr.shape[1] < 6:
+                continue
+
+            # Common layouts: [x1, y1, x2, y2, score, class_id] or [cx, cy, w, h, score, class_id]
+            scores = arr[:, 4].astype(np.float32)
+            keep = scores >= conf_thresh
+            if not np.any(keep):
+                continue
+
+            sub = arr[keep]
+            cids = np.rint(sub[:, 5]).astype(int)
+            if num_classes > 0:
+                valid = (cids >= 0) & (cids < num_classes)
+                sub = sub[valid]
+                cids = cids[valid]
+                scores = scores[keep][valid]
+            if len(sub) == 0:
+                continue
+
+            raw_boxes = sub[:, :4].astype(np.float32)
+            # If x2 <= x1 or y2 <= y1, treat as cx, cy, w, h
+            cxcywh_mask = (raw_boxes[:, 2] <= raw_boxes[:, 0]) | (raw_boxes[:, 3] <= raw_boxes[:, 1])
+            if np.any(cxcywh_mask):
+                b = raw_boxes[cxcywh_mask]
+                raw_boxes[cxcywh_mask, 0] = b[:, 0] - b[:, 2] * 0.5
+                raw_boxes[cxcywh_mask, 1] = b[:, 1] - b[:, 3] * 0.5
+                raw_boxes[cxcywh_mask, 2] = b[:, 0] + b[:, 2] * 0.5
+                raw_boxes[cxcywh_mask, 3] = b[:, 1] + b[:, 3] * 0.5
+
+            boxes_list.append(raw_boxes)
+            scores_list.append(scores.astype(np.float32))
+            cids_list.append(cids)
+
+        if not boxes_list:
+            return self._empty_arrays()
+
+        return (
+            np.vstack(boxes_list),
+            np.concatenate(scores_list),
+            np.concatenate(cids_list),
+        )
+
+    def predict_bgr(self, img_bgr: np.ndarray, conf_thresh: float = 0.25) -> sv.Detections:
+        """Run detection on a BGR frame and return detections in original image coordinates."""
+        if img_bgr is None or img_bgr.size == 0:
+            return sv.Detections.empty()
+
+        orig_h, orig_w = img_bgr.shape[:2]
+        padded, ratio, pad_x, pad_y = letterbox_with_meta(
+            img_bgr, new_shape=(self.input_size, self.input_size)
+        )
+        rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+        # RKNNLite with NHWC input expects [1, H, W, C]
+        inp = np.expand_dims(rgb, axis=0)
+
+        outputs = self._rknn.inference(inputs=[inp])
+        if not outputs:
+            return sv.Detections.empty()
+
+        boxes, scores, cids = self._decode_detections_2d(outputs, conf_thresh)
+        if len(boxes) == 0:
+            boxes, scores, cids = self._decode_v5(outputs, conf_thresh)
+        if len(boxes) == 0:
+            boxes, scores, cids = self._decode_v26_split(
+                outputs, conf_thresh, lb_shape=(self.input_size, self.input_size)
+            )
+        if len(boxes) == 0:
+            return sv.Detections.empty()
+
+        mapped_boxes = _unletterbox_xyxy(boxes, ratio, pad_x, pad_y, orig_h, orig_w)
+        return sv.Detections(
+            xyxy=mapped_boxes,
+            confidence=scores.astype(np.float32),
+            class_id=cids.astype(int),
+            data={"class_name": self._names_for_ids(cids)},
+        )
+
+    def close(self) -> None:
+        """Release RKNN runtime resources."""
+        if getattr(self, "_rknn", None) is not None:
+            try:
+                self._rknn.release()
+            except Exception:
+                pass
+            self._rknn = None
