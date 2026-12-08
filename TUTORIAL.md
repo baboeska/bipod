@@ -9,7 +9,7 @@ A practical guide to getting BIPOD installed, configured, and processing your fi
 ## Recommended System Requirements
 
 - Python 3.10 or newer
-- 8 GB RAM or more
+- 8 GB RAM or more if you intend to do much else with your computer after installing bipod-live as an always-on service. 4 GB realistic minimum.
 - SSD storage
 - One of:
   - NVIDIA GPU (TensorRT)
