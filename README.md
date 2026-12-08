@@ -56,7 +56,6 @@ Bipod Image scans photo collections, detects objects, and automatically sorts fi
 Features:
 
 - Object detection
-- 
 - Automatic image categorization
 - <img width="1353" height="441" alt="picturefolders" src="https://github.com/user-attachments/assets/c4cb8807-8489-4719-a03f-b4d90487bf2b" />
 - Resize, tile, auto, and hybrid processing modes
