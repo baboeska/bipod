@@ -72,14 +72,14 @@ Bird
 and jump directly to the relevant timestamp.
 
 Outputs include:
-
-```text
-events.csv<img width="1343" height="153" alt="logs" src="https://github.com/user-attachments/assets/ad46d610-058a-4d39-a5a2-ad40568d09b3" />
+<img width="1343" height="153" alt="logs" src="https://github.com/user-attachments/assets/ad46d610-058a-4d39-a5a2-ad40568d09b3" />
+```text  
+events.csv
 video_summary.csv
-snapshots/<img width="700" height="280" alt="snapshots" src="https://github.com/user-attachments/assets/42da7149-e7ea-4a82-9882-b5773b79b469" />
+snapshots
 failures.csv
 ```
-
+<img width="700" height="280" alt="snapshots" src="https://github.com/user-attachments/assets/42da7149-e7ea-4a82-9882-b5773b79b469" />
 Example:
 
 ```csv
