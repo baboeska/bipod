@@ -1,3 +1,5 @@
+<img width="1280" height="640" alt="bipodlogo" src="https://github.com/user-attachments/assets/adcb85eb-5030-4e69-86b9-4b8b57b7b623" />
+
 # BIPOD
 
 **AI-Powered Computer Vision Tools for Images, Video, and Live Cameras**
@@ -27,6 +29,9 @@ BIPOD supports multiple hardware platforms including:
 ## 📷 Image Sorting
 
 Scan large image collections and automatically sort photos into folders based on detected objects.
+
+<img width="1353" height="441" alt="picturefolders" src="https://github.com/user-attachments/assets/d5f55e6e-7f0b-47b3-b317-0a962548b844" />
+
 
 Example:
 
@@ -69,9 +74,9 @@ and jump directly to the relevant timestamp.
 Outputs include:
 
 ```text
-events.csv
+events.csv<img width="1343" height="153" alt="logs" src="https://github.com/user-attachments/assets/ad46d610-058a-4d39-a5a2-ad40568d09b3" />
 video_summary.csv
-snapshots/
+snapshots/<img width="700" height="280" alt="snapshots" src="https://github.com/user-attachments/assets/42da7149-e7ea-4a82-9882-b5773b79b469" />
 failures.csv
 ```
 
@@ -116,6 +121,8 @@ Typical uses:
 - Searchable event databases
 - Snapshot extraction
 - SQLite indexing
+- <img width="1451" height="370" alt="camerasql" src="https://github.com/user-attachments/assets/fa1397a2-34cb-4c57-849f-2760b7b03813" />
+
 - Event-based recording
 - Corruption handling and fault tolerance
 - Automatic camera reconnects
@@ -123,6 +130,8 @@ Typical uses:
 - Local-first operation
 - No cloud dependency
 - Meshtastic support for remote notifications (Experimental)
+- <img width="1876" height="280" alt="cameralogs" src="https://github.com/user-attachments/assets/39f2f480-7f58-4908-93b1-31e0d4deec5b" />
+
 
 ---
 
