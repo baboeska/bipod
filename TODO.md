@@ -22,7 +22,7 @@ UTC time zone?
 # Live
 
 
-Choice of jpg or video, OR jpg and video recording of tracked objects to folder, with jpeg grabbed at camera resolution at highest confidence of track.
+Choice of jpg or video, OR jpg and video recording of tracked objects to folder, with jpeg grabbed at camera resolution at highest confidence of track. Burst mode?
 
 UTC time zone?
 
