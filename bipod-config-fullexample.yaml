@@ -386,7 +386,6 @@ forensics:
   watermark_position: "bottom_left"
   watermark_compact: "auto"
   watermark_transparency: 0.85
-  jpeg_metadata_enabled: true
   sha256_snapshot_enabled: true
   embed_container_metadata: true
   write_sidecar: true
