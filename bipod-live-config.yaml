@@ -15,6 +15,7 @@
 #
 # OpenVINO (Intel CPU/GPU/NPU)
 #   ./yolo26s_openvino_model
+# Default img and tile size are built around Yolo
 #
 # NVIDIA RTX (RF-DETR)
 #   ./rfdetr_trt_model/rfdetr-large_fp16.trt
@@ -22,6 +23,10 @@
 # Rockchip RK3568 NPU
 #   yolo26s-rk3568-int8.rknn
 #   yolo26n-rk3568-int8.rknn
+#
+# NVIDIA USERS:
+#
+# Adjust img size and tile to suit RF-DETR as appropriate.
 #
 # RKNN USERS:
 #
