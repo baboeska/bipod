@@ -304,6 +304,14 @@ def validate_config(cfg: dict[str, Any]) -> None:
     if float(health.get("camera_frame_timeout_seconds", 45)) <= 0:
         raise ValueError("health.camera_frame_timeout_seconds must be >0")
 
+    forensics_cfg = cfg.get("forensics", {})
+    if forensics_cfg is not None and not isinstance(forensics_cfg, dict):
+        raise ValueError("'forensics' must be a YAML mapping")
+    if isinstance(forensics_cfg, dict) and "watermark_transparency" in forensics_cfg:
+        tr = float(forensics_cfg["watermark_transparency"])
+        if not 0.0 <= tr <= 1.0:
+            raise ValueError("forensics.watermark_transparency must be between 0.0 and 1.0")
+
 
 def sd_notify(message: str) -> None:
     """Best-effort systemd notification; no-op outside a Type=notify service."""
@@ -860,6 +868,101 @@ def _filter_detections_by_policy(
 
     return det[np.asarray(keep_flags, dtype=bool)]
 
+
+_FORENSICS_MOD: Any = None
+_FORENSICS_LOAD_ATTEMPTED = False
+_FORENSICS_WARNED = False
+
+
+def _load_forensics_module(cfg: dict[str, Any] | None = None) -> Any:
+    """Lazily load forensics.py without impacting startup or inference."""
+    global _FORENSICS_MOD, _FORENSICS_LOAD_ATTEMPTED, _FORENSICS_WARNED
+    if _FORENSICS_MOD is not None:
+        return _FORENSICS_MOD
+    if _FORENSICS_LOAD_ATTEMPTED:
+        return None
+    _FORENSICS_LOAD_ATTEMPTED = True
+
+    fcfg = (cfg or {}).get("forensics", {}) if isinstance(cfg, dict) else {}
+    custom_path = fcfg.get("module_path") if isinstance(fcfg, dict) else None
+    candidates: list[Path] = []
+    if custom_path:
+        candidates.append(resolve_path(custom_path))
+    candidates.extend([
+        SCRIPT_DIR / "forensics.py",
+        SCRIPT_DIR.parent / "forensics.py",
+        Path.cwd() / "forensics.py",
+    ])
+
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                import importlib.util
+
+                spec = importlib.util.spec_from_file_location("bipod_forensics_runtime", str(cand))
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    _FORENSICS_MOD = mod
+                    LOG.info("Loaded forensics module from %s", cand)
+                    return _FORENSICS_MOD
+            except Exception as exc:
+                if not _FORENSICS_WARNED:
+                    LOG.warning("Failed loading forensics module from %s: %s", cand, exc)
+                    _FORENSICS_WARNED = True
+
+    try:
+        import forensics as mod  # type: ignore[import-not-found]
+
+        _FORENSICS_MOD = mod
+        LOG.info("Loaded forensics module from PYTHONPATH")
+        return _FORENSICS_MOD
+    except ImportError:
+        if not _FORENSICS_WARNED:
+            LOG.warning("forensics.py not found; forensic watermarking/signing disabled")
+            _FORENSICS_WARNED = True
+        return None
+
+
+def _build_forensic_config(cfg: dict[str, Any], fmod: Any) -> Any:
+    fcfg = cfg.get("forensics", {}) if isinstance(cfg.get("forensics"), dict) else {}
+    if not hasattr(fmod, "ForensicConfig"):
+        return None
+    return fmod.ForensicConfig(
+        watermark_enabled=bool(fcfg.get("watermark_enabled", True)),
+        watermark_position=str(fcfg.get("watermark_position", "bottom_left")),
+        watermark_compact=str(fcfg.get("watermark_compact", "auto")),
+        jpeg_metadata_enabled=bool(fcfg.get("jpeg_metadata_enabled", True)),
+        sha256_snapshot_enabled=bool(fcfg.get("sha256_snapshot_enabled", True)),
+        sha256_source_enabled=bool(fcfg.get("sha256_source_enabled", False)),
+        watermark_transparency=float(fcfg.get("watermark_transparency", 0.85)),
+        watermark_bg_dark=bool(fcfg.get("watermark_bg_dark", True)),
+        watermark_font_weight=int(fcfg.get("watermark_font_weight", 400)),
+        watermark_font_size_scale=float(fcfg.get("watermark_font_size_scale", 0.001)),
+    )
+
+
+def _build_origin_for_camera(cfg: dict[str, Any], fmod: Any, cam_name: str) -> dict[str, Any]:
+    fcfg = cfg.get("forensics", {}) if isinstance(cfg.get("forensics"), dict) else {}
+    origin_cfg = fcfg.get("origin", {}) if isinstance(fcfg.get("origin"), dict) else {}
+    tz_str = str(cfg.get("timezone") or os.environ.get("TZ", DEFAULT_TZ_POSIX))
+    if hasattr(fmod, "build_origin_metadata"):
+        return fmod.build_origin_metadata(
+            site=str(origin_cfg.get("site", "")),
+            operator=str(origin_cfg.get("operator", "")),
+            location=str(origin_cfg.get("location", "")),
+            camera=cam_name,
+            device_id=origin_cfg.get("device_id"),
+            timezone_name=tz_str,
+            extra=origin_cfg.get("extra") if isinstance(origin_cfg.get("extra"), dict) else None,
+        )
+    return {
+        "site": str(origin_cfg.get("site", "")),
+        "operator": str(origin_cfg.get("operator", "")),
+        "location": str(origin_cfg.get("location", "")),
+        "camera": cam_name,
+        "timezone": tz_str,
+    }
 
 def _build_live_backend(
     backend_choice: str,
@@ -1982,6 +2085,52 @@ class CameraRecorder:
 
                     if target_final is not None:
                         os.replace(tmp, target_final)
+                        forensic_sha = None
+                        fcfg = self.cfg.get("forensics", {}) if isinstance(self.cfg.get("forensics"), dict) else {}
+                        if bool(fcfg.get("enabled", True)) and bool(fcfg.get("videos_enabled", True)):
+                            fmod = _load_forensics_module(self.cfg)
+                            if fmod is not None and hasattr(fmod, "process_video_with_forensics"):
+                                try:
+                                    secret_env = str(fcfg.get("hmac_key_env", "BIPOD_FORENSIC_HMAC_KEY"))
+                                    signing_secret = (
+                                        fmod.resolve_signing_secret(fcfg.get("hmac_key"), env_var=secret_env)
+                                        if hasattr(fmod, "resolve_signing_secret")
+                                        else fcfg.get("hmac_key")
+                                    )
+                                    v_res = fmod.process_video_with_forensics(
+                                        video_path=str(target_final),
+                                        output_video_path=str(target_final),
+                                        watermark_enabled=bool(fcfg.get("watermark_enabled", True)),
+                                        watermark_position=str(fcfg.get("watermark_position", "bottom_left")),
+                                        watermark_compact=str(fcfg.get("watermark_compact", "auto")),
+                                        watermark_transparency=float(fcfg.get("watermark_transparency", 0.85)),
+                                        primary_class=final_label,
+                                        track_id=0,
+                                        confidence=0.0,
+                                        event_id=event_id,
+                                        origin=_build_origin_for_camera(self.cfg, fmod, self.name),
+                                        embed_container_tags=bool(fcfg.get("embed_container_metadata", True)),
+                                        write_sidecar=bool(fcfg.get("write_sidecar", True)),
+                                        signing_secret=signing_secret,
+                                        sample_frame_hashes=bool(fcfg.get("sample_frame_hashes", True)),
+                                    )
+                                    if v_res and v_res.get("ok"):
+                                        forensic_sha = v_res.get("artifact_sha256")
+                                    else:
+                                        LOG.warning("Video forensic skipped/failed for %s: %s", target_final.name, v_res)
+                                except Exception:
+                                    LOG.exception("Video forensic hook failed for %s", target_final)
+                        elif bool(fcfg.get("enabled", True)) and bool(fcfg.get("hash_videos_only", False)):
+                            fmod = _load_forensics_module(self.cfg)
+                            if fmod is not None and hasattr(fmod, "compute_sha256_file"):
+                                forensic_sha = fmod.compute_sha256_file(str(target_final))
+
+                        reg_objects = objects_csv
+                        if forensic_sha:
+                            reg_objects = (
+                                f"{objects_csv} | sha256={forensic_sha}" if objects_csv else f"sha256={forensic_sha}"
+                            )
+
                         self.storage.register(
                             {
                                 "id": event_id,
@@ -1990,7 +2139,7 @@ class CameraRecorder:
                                 "started": event_start_iso,
                                 "ended": now_iso(),
                                 "duration": round(max(0.0, end_mono - event_start), 2),
-                                "objects": objects_csv,
+                                "objects": reg_objects,
                                 "label": final_label,
                             }
                         )
@@ -2104,7 +2253,8 @@ class TimelapseScheduler:
         frame_provider: Callable[[str], FramePacket | None],
         stop_event: threading.Event,
     ) -> None:
-        tl_cfg = cfg.get("timelapse", {}) if isinstance(cfg, dict) else {}
+        self.cfg = cfg if isinstance(cfg, dict) else {}
+        tl_cfg = self.cfg.get("timelapse", {})
         self.enabled = bool(tl_cfg.get("enabled", False))
         self.global_interval = max(2.0, float(tl_cfg.get("interval_seconds", 60.0)))
         self.output_dir = output / TIMELAPSE_ROOT_NAME
@@ -2206,6 +2356,42 @@ class TimelapseScheduler:
         if not ok:
             LOG.warning("JPEG encode returned False for %s", cam_name)
             return
+
+        fcfg = self.cfg.get("forensics", {}) if isinstance(self.cfg, dict) else {}
+        fmod = (
+            _load_forensics_module(self.cfg)
+            if bool(fcfg.get("enabled", True)) and bool(fcfg.get("snapshots_enabled", True))
+            else None
+        )
+        if fmod is not None and hasattr(fmod, "process_snapshot_with_forensics"):
+            try:
+                det_cfg = self.cfg.get("detection", {}) if isinstance(self.cfg.get("detection"), dict) else {}
+                f_cfg_obj = _build_forensic_config(self.cfg, fmod)
+                origin_info = _build_origin_for_camera(self.cfg, fmod, cam_name)
+                snap_event_id = f"tl_{safe_name(cam_name)}_{stamp}_{packet.sequence}"
+                ok_snap, msg_or_hash, snap_hash = fmod.process_snapshot_with_forensics(
+                    image=packet.frame,
+                    snapshot_dir=str(target_dir),
+                    video_rel=f"{safe_name(cam_name)}/{day_folder}",
+                    video_path=str(packet.sequence),
+                    primary_class="timelapse",
+                    track_id=int(packet.sequence),
+                    confidence=1.0,
+                    timestamp=float(packet.timestamp),
+                    event_id=snap_event_id,
+                    config=f_cfg_obj,
+                    backend=str(det_cfg.get("backend", "")),
+                    model=str(det_cfg.get("model", "")),
+                    precision=str(origin_info.get("timezone", "")),
+                    model_input_size=(int(det_cfg.get("imgsz", 640)), int(det_cfg.get("imgsz", 640))),
+                )
+                if ok_snap:
+                    self.last_sequence[cam_name] = packet.sequence
+                    LOG.debug("Forensic timelapse saved (%s) sha256=%s", snap_event_id, snap_hash or msg_or_hash)
+                    return
+                LOG.warning("Forensic timelapse fell back to raw JPEG for %s: %s", cam_name, msg_or_hash)
+            except Exception:
+                LOG.exception("Forensic timelapse hook failed for %s; falling back to direct JPEG", cam_name)
 
         tmp = target.with_suffix(".jpg.tmp")
         try:
@@ -2980,7 +3166,8 @@ def main() -> int:
             f"Folder order: {cfg.get('recording', {}).get('folder_order', DEFAULT_FOLDER_ORDER)}\n"
             f"Timezone: {active_tz}\n"
             f"Cameras: {len(cfg['cameras'])}\n"
-            f"Timelapse: {'enabled' if cfg.get('timelapse', {}).get('enabled') else 'disabled'}"
+            f"Timelapse: {'enabled' if cfg.get('timelapse', {}).get('enabled') else 'disabled'}\n"
+            f"Forensics: {'enabled' if cfg.get('forensics', {}).get('enabled', True) else 'disabled'}"
         )
         return 0
 

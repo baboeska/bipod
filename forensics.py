@@ -207,13 +207,13 @@ def draw_watermark(
     )
     
     # Draw background rectangle
-    cv2.rectangle(image_bgr, (x, y), (x + text_width, y + text_height), bg_color, -1)
+    cv2.rectangle(image_bgr, (int(x), int(y)), (int(x + text_width), int(y + text_height)), bg_color, -1)
     
     # Draw white text with anti-aliasing
     cv2.putText(
         image_bgr,
         text,
-        (x, y + int(text_height) + 5),
+        (int(x), int(y + int(text_height) + 5)),
         cv2.FONT_HERSHEY_SIMPLEX,
         font_size / 20.0,
         (255, 255, 255),  # White text
@@ -753,4 +753,296 @@ IMPLEMENTATION RATIONALE AND DESIGN DECISIONS
    - Metadata format follows standards (XMP/EXIF)
    - Event ID format is customizable
    - Backward compatible with existing CSV structure
-"""
+"""# ---------------------------------------------------------------------------
+# Video Forensics, Origin Metadata & Tamper-Evident Signing
+# ---------------------------------------------------------------------------
+
+import hmac as _hmac
+import platform as _platform
+import subprocess as _subprocess
+
+
+def resolve_signing_secret(secret: Optional[str] = None, env_var: str = "BIPOD_FORENSIC_HMAC_KEY") -> Optional[str]:
+    """Resolve an HMAC signing secret from an explicit value, environment variable, or key file."""
+    if secret and str(secret).strip():
+        return str(secret).strip()
+    env_val = os.environ.get(env_var, "").strip()
+    if not env_val:
+        return None
+    maybe_path = Path(env_val).expanduser()
+    if maybe_path.is_file():
+        return maybe_path.read_text(encoding="utf-8").strip()
+    return env_val
+
+
+def sign_forensic_manifest(
+    payload: Dict[str, Any],
+    signing_secret: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Attach canonical SHA-256 digest and optional HMAC-SHA256 signature to a manifest."""
+    canonical_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    signed = dict(payload)
+    signed["manifest_sha256"] = hashlib.sha256(canonical_bytes).hexdigest()
+    key = resolve_signing_secret(signing_secret)
+    if key:
+        signed["signature_alg"] = "HMAC-SHA256"
+        signed["hmac_sha256"] = _hmac.new(key.encode("utf-8"), canonical_bytes, hashlib.sha256).hexdigest()
+    else:
+        signed["signature_alg"] = "SHA256-UNSIGNED"
+        signed["hmac_sha256"] = None
+    return signed
+
+
+def verify_forensic_manifest(
+    manifest: Dict[str, Any],
+    file_path: Optional[str] = None,
+    signing_secret: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Verify file SHA-256, manifest digest, and optional HMAC-SHA256 signature."""
+    if file_path:
+        expected_file_sha = manifest.get("artifact_sha256")
+        if not expected_file_sha:
+            return False, "missing artifact_sha256 in manifest"
+        actual_file_sha = compute_sha256_file(file_path)
+        if not actual_file_sha:
+            return False, f"unable to hash target file: {file_path}"
+        if not _hmac.compare_digest(str(expected_file_sha), str(actual_file_sha)):
+            return False, "artifact SHA-256 mismatch (file modified or re-encoded)"
+
+    sig_alg = manifest.get("signature_alg", "SHA256-UNSIGNED")
+    stored_hmac = manifest.get("hmac_sha256")
+    payload_copy = {
+        k: v for k, v in manifest.items()
+        if k not in ("manifest_sha256", "hmac_sha256", "signature_alg")
+    }
+    canonical_bytes = json.dumps(payload_copy, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    expected_manifest_sha = hashlib.sha256(canonical_bytes).hexdigest()
+    if manifest.get("manifest_sha256") and not _hmac.compare_digest(
+        str(manifest["manifest_sha256"]), expected_manifest_sha
+    ):
+        return False, "manifest digest mismatch"
+
+    if sig_alg == "HMAC-SHA256":
+        key = resolve_signing_secret(signing_secret)
+        if not key:
+            return False, "HMAC-SHA256 manifest requires signing key to verify"
+        if not stored_hmac:
+            return False, "missing hmac_sha256 value"
+        expected_hmac = _hmac.new(key.encode("utf-8"), canonical_bytes, hashlib.sha256).hexdigest()
+        if not _hmac.compare_digest(str(stored_hmac), expected_hmac):
+            return False, "HMAC-SHA256 signature verification failed"
+        return True, "verified (HMAC-SHA256 + artifact SHA-256)"
+
+    return True, "verified (SHA-256 digest only; no HMAC key configured)"
+
+
+def build_origin_metadata(
+    site: str = "",
+    operator: str = "",
+    location: str = "",
+    camera: str = "",
+    device_id: Optional[str] = None,
+    timezone_name: Optional[str] = None,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build structured user/origin provenance block for videos and snapshots."""
+    info: Dict[str, Any] = {
+        "site": site or os.environ.get("BIPOD_SITE", ""),
+        "operator": operator or os.environ.get("BIPOD_OPERATOR", ""),
+        "location": location or os.environ.get("BIPOD_LOCATION", ""),
+        "camera": camera,
+        "host": _platform.node(),
+        "device_id": device_id or os.environ.get("BIPOD_DEVICE_ID", _platform.node()),
+        "platform": _platform.platform(),
+        "timezone": timezone_name or os.environ.get("TZ", "UTC"),
+    }
+    if extra:
+        info["extra"] = dict(extra)
+    return info
+
+
+def embed_video_container_metadata(
+    video_path: str,
+    metadata_tags: Dict[str, str],
+    ffmpeg_bin: str = "ffmpeg",
+) -> Tuple[bool, str]:
+    """Embed metadata tags into an MP4/MOV container without re-encoding video frames.
+
+    Uses `ffmpeg -c copy -movflags +faststart` into a temporary file and atomically
+    replaces `video_path` if `ffmpeg` is available. Returns `(False, reason)` if skipped.
+    """
+    src = Path(video_path)
+    if not src.is_file():
+        return False, "video file does not exist"
+    if shutil.which(ffmpeg_bin) is None:
+        return False, "ffmpeg not installed; sidecar manifest used"
+
+    tmp_out = src.with_name(f"{src.stem}.meta_tmp{src.suffix}")
+    cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src), "-c", "copy", "-movflags", "+faststart"]
+    for key, val in metadata_tags.items():
+        clean_key = re.sub(r"[^A-Za-z0-9_.-]", "_", str(key))
+        clean_val = str(val).replace("\n", " ").replace("\r", " ")
+        cmd.extend(["-metadata", f"{clean_key}={clean_val}"])
+    cmd.append(str(tmp_out))
+
+    try:
+        proc = _subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        if proc.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+            tmp_out.unlink(missing_ok=True)
+            return False, f"ffmpeg metadata remux failed: {(proc.stderr or '').strip()}"
+        os.replace(tmp_out, src)
+        return True, "embedded container metadata via ffmpeg"
+    except Exception as exc:
+        tmp_out.unlink(missing_ok=True)
+        return False, f"ffmpeg metadata error: {exc}"
+
+
+def process_video_with_forensics(
+    video_path: str,
+    output_video_path: Optional[str] = None,
+    watermark_enabled: bool = True,
+    watermark_position: str = "bottom_left",
+    watermark_compact: str = "auto",
+    watermark_transparency: float = 0.85,
+    primary_class: str = "event",
+    track_id: int = 0,
+    confidence: float = 0.0,
+    event_id: Optional[str] = None,
+    origin: Optional[Dict[str, Any]] = None,
+    embed_container_tags: bool = True,
+    write_sidecar: bool = True,
+    signing_secret: Optional[str] = None,
+    sample_frame_hashes: bool = True,
+) -> Dict[str, Any]:
+    """Watermark a video frame-by-frame, embed container metadata (if ffmpeg present),
+    compute SHA-256 + optional per-frame digests, and write a signed forensic sidecar.
+    """
+    src_path = Path(video_path)
+    if not src_path.is_file():
+        return {"ok": False, "error": f"Source video missing: {video_path}"}
+
+    dst_path = Path(output_video_path) if output_video_path else src_path
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    origin_meta = origin or build_origin_metadata()
+
+    cap = cv2.VideoCapture(str(src_path))
+    if not cap.isOpened():
+        return {"ok": False, "error": f"Could not open video: {src_path}"}
+
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 15.0)
+    if fps <= 0:
+        fps = 15.0
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    fourcc_val = int(cap.get(cv2.CAP_PROP_FOURCC) or 0)
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v") if fourcc_val == 0 else fourcc_val
+
+    staged_video = dst_path.with_name(f"{dst_path.stem}.{os.getpid()}.forensic_tmp{dst_path.suffix}")
+    writer = cv2.VideoWriter(str(staged_video), fourcc, fps, (width, height))
+    if not writer.isOpened():
+        cap.release()
+        staged_video.unlink(missing_ok=True)
+        return {"ok": False, "error": "Could not open VideoWriter for watermarked output"}
+
+    frame_count = 0
+    frame_digests: list[str] = []
+    cfg_obj = ForensicConfig(
+        watermark_enabled=watermark_enabled,
+        watermark_position=watermark_position,
+        watermark_compact=watermark_compact,
+        watermark_transparency=watermark_transparency,
+    )
+
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None or frame.size == 0:
+                break
+            ts_sec = frame_count / fps
+            if watermark_enabled:
+                stamped = apply_watermark(
+                    image_bgr=frame,
+                    video_rel=src_path.name,
+                    primary_class=primary_class,
+                    track_id=track_id,
+                    confidence=confidence,
+                    timestamp=ts_sec,
+                    event_id=event_id,
+                    config=cfg_obj,
+                )
+                if stamped is not None:
+                    frame = stamped
+            writer.write(frame)
+            if sample_frame_hashes:
+                frame_digests.append(hashlib.sha256(frame.tobytes()).hexdigest()[:16])
+            frame_count += 1
+    finally:
+        cap.release()
+        writer.release()
+
+    if frame_count == 0 or not staged_video.is_file() or staged_video.stat().st_size == 0:
+        staged_video.unlink(missing_ok=True)
+        return {"ok": False, "error": "Produced empty video during forensic watermarking"}
+
+    os.replace(staged_video, dst_path)
+
+    container_meta_ok = False
+    container_meta_msg = "skipped"
+    if embed_container_tags:
+        tags = {
+            "title": f"Bipod Event {event_id or dst_path.stem}",
+            "artist": origin_meta.get("operator") or "Bipod",
+            "comment": json.dumps(
+                {
+                    "event_id": event_id,
+                    "class": primary_class,
+                    "track_id": track_id,
+                    "origin": origin_meta,
+                },
+                separators=(",", ":"),
+            ),
+            "description": f"Bipod forensic capture ({primary_class}) | site={origin_meta.get('site', '')}",
+        }
+        container_meta_ok, container_meta_msg = embed_video_container_metadata(str(dst_path), tags)
+
+    artifact_sha256 = compute_sha256_file(str(dst_path))
+    manifest_body: Dict[str, Any] = {
+        "schema": "bipod.forensic.video.v1",
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "file_name": dst_path.name,
+        "file_size_bytes": dst_path.stat().st_size,
+        "artifact_sha256": artifact_sha256,
+        "frame_count": frame_count,
+        "fps": round(fps, 3),
+        "resolution": [width, height],
+        "watermark_applied": bool(watermark_enabled),
+        "container_metadata_embedded": container_meta_ok,
+        "container_metadata_status": container_meta_msg,
+        "detection": {
+            "primary_class": primary_class,
+            "track_id": track_id,
+            "confidence": confidence,
+            "event_id": event_id,
+        },
+        "origin": origin_meta,
+    }
+    if sample_frame_hashes:
+        manifest_body["frame_digests_sha256_prefix16"] = frame_digests
+        manifest_body["frame_chain_root_sha256"] = hashlib.sha256(
+            "|".join(frame_digests).encode("utf-8")
+        ).hexdigest()
+
+    signed_manifest = sign_forensic_manifest(manifest_body, signing_secret=signing_secret)
+    sidecar_path = dst_path.with_name(f"{dst_path.stem}.forensic.json")
+    if write_sidecar:
+        tmp_sidecar = sidecar_path.with_suffix(".json.tmp")
+        tmp_sidecar.write_text(json.dumps(signed_manifest, indent=2), encoding="utf-8")
+        os.replace(tmp_sidecar, sidecar_path)
+
+    return {
+        "ok": True,
+        "video_path": str(dst_path),
+        "sidecar_path": str(sidecar_path) if write_sidecar else None,
+        "artifact_sha256": artifact_sha256,
+        "manifest": signed_manifest,
+    }
