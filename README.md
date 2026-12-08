@@ -94,7 +94,9 @@ Features:
 
 - Corruption handling and failure logging
 - Peak-confidence snapshots
-- <img width="160" height="161" alt="cam_40_20261206_143645_31d850fe4938_8f81bc4e3b_track5_person" src="https://github.com/user-attachments/assets/4c85ccee-4ae6-424b-9303-11082ceac65d" /> <img width="96" height="198" alt="cam_40_20261206_143645_31d850fe4938_8f81bc4e3b_track-1_person" src="https://github.com/user-attachments/assets/18f8d32e-eb1c-46b9-b001-e9b31ab0e04f" /> <img width="42" height="43" alt="cam_30_20261207_071007_1ee62e9b5a9d_42a0b4b1de_track-1_bird" src="https://github.com/user-attachments/assets/366d6e0c-7064-4a63-97bb-301e81542903" />
+- <img width="160" height="161" alt="cam_40_20261206_143645_31d850fe4938_8f81bc4e3b_track5_person" src="https://github.com/user-attachments/assets/4c85ccee-4ae6-424b-9303-11082ceac65d" /> <img width="96" height="198" alt="cam_40_20261206_143645_31d850fe4938_8f81bc4e3b_track-1_person" src="https://github.com/user-attachments/assets/18f8d32e-eb1c-46b9-b001-e9b31ab0e04f" /> <img width="42" height="43" alt="cam_30_20261207_071007_1ee62e9b5a9d_42a0b4b1de_track-1_bird" src="https://github.com/user-attachments/assets/366d6e0c-7064-4a63-97bb-301e81542903" /><img width="68" height="75" alt="recordings_2026-11_30_REC__20261130_044530_9623e26949_track0_cat" src="https://github.com/user-attachments/assets/eddc6ea4-99b5-4b48-a028-667d5b6b3349" /><img width="205" height="425" alt="cam_50_20261206_150756_7b7796646d25_9947bb4e23_track5_person" src="https://github.com/user-attachments/assets/e39610e2-ea44-41a7-8bce-7bf6d9175e7d" />
+
+
 
 
 Typical uses:
