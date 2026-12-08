@@ -129,7 +129,7 @@ Typical uses:
 - Recovery of interrupted recordings
 - Local-first operation
 - No cloud dependency
-- Meshtastic support for remote notifications (Experimental)
+- Meshtastic support for remote notifications
 - <img width="1876" height="280" alt="cameralogs" src="https://github.com/user-attachments/assets/39f2f480-7f58-4908-93b1-31e0d4deec5b" />
 
 
