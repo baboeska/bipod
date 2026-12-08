@@ -253,26 +253,16 @@ logging:
 forensics:
 
   enabled: true
-
   videos_enabled: true
-
   snapshots_enabled: true
-
   watermark_enabled: true
   watermark_position: "bottom_left"
   watermark_compact: "auto"
   watermark_transparency: 0.85
-
-  jpeg_metadata_enabled: true
-
   sha256_snapshot_enabled: true
-
   embed_container_metadata: true
-
   write_sidecar: true
-
   sample_frame_hashes: true
-
   hmac_key_env: "BIPOD_FORENSIC_HMAC_KEY"
 
   origin:
