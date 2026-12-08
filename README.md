@@ -3,13 +3,15 @@
 
 # BIPOD
 
-**Artificial Intelligence Bulk Image & Video Processor with Object Detection**
+**Bulk Image & Video Processor with Object Detection**
 
 Help humans spend less time watching footage and more time reviewing events.
 
+Bipod is built to work well on any computer that can competently run Windows 11, and less.
+
 BIPOD is a cross-platform computer vision toolkit for home security, homelabs, wildlife monitoring, rural properties, small businesses, research, and video forensics. It can process large image collections, analyze archived recordings, and monitor live camera streams while running entirely on local hardware.
 
-Whether you're sorting thousands of wildlife photographs, searching months of CCTV footage for a vehicle, or monitoring remote cameras in real time, BIPOD is designed to transform unstructured media into searchable information, and intended to work with the computer you've got, where you are, to meet your needs.
+Whether you're sorting thousands of wildlife photographs, searching months of CCTV footage for a vehicle, or monitoring remote cameras in real time, BIPOD is designed to transform unstructured media into searchable information.
 
 ---
 
