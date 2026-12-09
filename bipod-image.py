@@ -12,6 +12,8 @@ Design & resilience notes:
   first (`.rknn`, OpenVINO XML/directory, `.trt`/`.engine`) and falls back to
   installed runtimes—preferring `rtx` (`rfdetr`) over `ov` (`ultralytics`) when
   both are available.
+- Reads `detection.model` from `bipod-config.yaml` (or `--config`) by default,
+  allowing `--model` / `-m` to override it.
 - Keeps backend imports lazy inside `build_backend()` so machines only need the
   runtime SDKs they actually run.
 - Validates file size, image header dimensions, decompression bombs, and
@@ -36,7 +38,14 @@ from PIL import Image, UnidentifiedImageError
 import supervision as sv
 from tqdm import tqdm
 
+try:
+    import yaml
+except ImportError:  # pragma: no cover
+    yaml = None  # type: ignore[assignment]
+
 # --- DEFAULT CONFIGURATION ---
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_CONFIG = "bipod-config.yaml"
 DEFAULT_BACKEND = "auto"
 DEFAULT_SOURCE = "~/Pictures"
 DEFAULT_OUTPUT = "~/Pictures_Sorted"
@@ -87,12 +96,75 @@ IMAGE_EXTENSIONS: set[str] = {
 Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_PIXELS * 2
 
 
-# --- CLI ---
+# --- CONFIG & CLI ---
+
+def _find_default_config() -> Path | None:
+    """Locate bipod-config.yaml if present in CWD or SCRIPT_DIR."""
+    candidates = [
+        Path.cwd() / DEFAULT_CONFIG,
+        SCRIPT_DIR / DEFAULT_CONFIG,
+        Path.cwd() / "bipod-live-config.yaml",
+        SCRIPT_DIR / "bipod-live-config.yaml",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    return None
+
+
+def load_config_model(config_arg: str | None) -> tuple[str | None, Path | None]:
+    """
+    Read `detection.model` from YAML config.
+    Returns `(resolved_model_path_or_None, config_path_used_or_None)`.
+    """
+    explicit = config_arg is not None and str(config_arg).strip() != ""
+    if explicit:
+        cfg_path = Path(os.path.expandvars(str(config_arg))).expanduser()
+        if not cfg_path.is_absolute():
+            cfg_path = (Path.cwd() / cfg_path).resolve()
+        else:
+            cfg_path = cfg_path.resolve()
+        if not cfg_path.is_file():
+            raise FileNotFoundError(f"Config file not found: {cfg_path}")
+    else:
+        cfg_path = _find_default_config()
+        if cfg_path is None:
+            return None, None
+
+    if yaml is None:
+        raise RuntimeError("PyYAML is required to read YAML config files (pip install PyYAML)")
+
+    with cfg_path.open("r", encoding="utf-8") as stream:
+        data = yaml.safe_load(stream) or {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid YAML root in {cfg_path}: expected mapping")
+
+    det = data.get("detection")
+    if not isinstance(det, dict):
+        return None, cfg_path
+
+    raw_model = det.get("model")
+    if raw_model is None or str(raw_model).strip() == "":
+        return None, cfg_path
+
+    model_p = Path(os.path.expandvars(str(raw_model))).expanduser()
+    if not model_p.is_absolute():
+        model_p = (cfg_path.parent / model_p).resolve()
+    else:
+        model_p = model_p.resolve()
+
+    return str(model_p), cfg_path
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="bipod-image",
         description="Unified batch image sorter for RTX (RF-DETR), OpenVINO (YOLO), and RKNN (YOLO).",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help=f"path to YAML config (default: auto-detect {DEFAULT_CONFIG})",
     )
     parser.add_argument(
         "--backend",
@@ -119,8 +191,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--model",
         "-m",
-        required=True,
-        help="path to model file or OpenVINO model directory",
+        default=None,
+        help="path to model file or OpenVINO model directory (overrides detection.model in config)",
     )
     parser.add_argument(
         "--conf",
@@ -178,11 +250,11 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-
 # --- BACKEND AUTODETECTION & FACTORY ---
 
 def detect_nvidia():
     return shutil.which("nvidia-smi") is not None
+
 
 def _has_module(module_name: str) -> bool:
     """Return True if a Python module can be imported without raising ImportError."""
@@ -221,18 +293,6 @@ def resolve_backend(requested: str, model_path: str) -> str:
         return "ov"
     if ext in {".trt", ".engine"}:
         return "rtx"
-
-    # Auto-detection priority:
-    #
-    # 1. Model extension/path
-    # 2. RF-DETR runtime
-    # 3. RKNN runtime
-    # 4. OpenVINO runtime
-    #
-    # Rationale:
-    # Development workstations commonly have RF-DETR and RKNN
-    # installed simultaneously for model export. In that case
-    # RTX is generally the preferred inference target.
 
     if detect_nvidia() and _has_module("rfdetr"):
         return "rtx"
@@ -504,9 +564,29 @@ def main() -> int:
         print("Error: --conf must be between 0.0 and 1.0.", file=sys.stderr)
         return 2
 
+    try:
+        cfg_model_path, cfg_used = load_config_model(args.config)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    model_source = "cli"
+    if args.model is not None and str(args.model).strip() != "":
+        raw_model = os.path.abspath(os.path.expandvars(os.path.expanduser(args.model)))
+    elif cfg_model_path is not None:
+        raw_model = cfg_model_path
+        model_source = f"config ({cfg_used})"
+    else:
+        print(
+            f"Error: no model specified via --model/-m and no 'detection.model' found in "
+            f"{cfg_used or DEFAULT_CONFIG}.",
+            file=sys.stderr,
+        )
+        return 2
+
     source_dir = os.path.abspath(os.path.expandvars(os.path.expanduser(args.input)))
     output_root = os.path.abspath(os.path.expandvars(os.path.expanduser(args.output)))
-    model_path = os.path.abspath(os.path.expandvars(os.path.expanduser(args.model)))
+    model_path = raw_model
 
     if is_within(output_root, source_dir):
         print(
@@ -529,7 +609,7 @@ def main() -> int:
 
     print(
         f"--> Selected backend '{backend_name}' (requested: '{args.backend}') "
-        f"with model: {model_path}"
+        f"with model [{model_source}]: {model_path}"
     )
 
     try:
@@ -671,7 +751,7 @@ def main() -> int:
                 f.write(f"Batch Run Summary: {datetime.now().isoformat()}\n")
                 f.write(f"Backend: {backend_name} (requested: {args.backend})\n")
                 f.write(f"Device: {args.device if backend_name == 'ov' else 'default'}\n")
-                f.write(f"Model: {model_path}\n")
+                f.write(f"Model: {model_path} (source: {model_source})\n")
                 f.write(f"Input Directory: {source_dir}\n")
                 f.write(f"Output Directory: {output_root}\n")
                 f.write(f"Total Images Scanned: {total_scanned}\n")
