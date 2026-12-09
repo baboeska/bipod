@@ -992,6 +992,15 @@ def export_forensic_snapshot(
     temp_path = final_path + f".{os.getpid()}.tmp.jpg"
     updated_meta = dict(provenance)
 
+    # Merge user-supplied origin (site/operator/location) into meta so XMP
+    # tags <bipod:Origin*> are populated.
+    origin = getattr(config, "origin", None) or {}
+    if isinstance(origin, Mapping):
+        for key in ("site", "operator", "location"):
+            val = origin.get(key)
+            if isinstance(val, str) and val.strip():
+                updated_meta[f"origin_{key}"] = val.strip()
+
     def _warn(msg: str) -> None:
         if logger is not None:
             logger(msg)
