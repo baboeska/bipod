@@ -89,7 +89,6 @@ def safe_name(value) -> str:
     ).strip("_") or "camera"
 
 
-
 _SAFE_LABEL_RE = re.compile(r"[^a-z0-9+ _\-]", re.IGNORECASE)
 
 
@@ -794,7 +793,6 @@ def _prepare_inference_batches(
     cap_scale_x = 1.0
     cap_scale_y = 1.0
 
-    # In auto mode, cap oversized frames (e.g. 4K) to auto_max before tiling/resizing.
     if mode == "auto" and max_dim_cap > 0:
         largest = max(orig_w, orig_h)
         if largest > max_dim_cap:
@@ -811,7 +809,7 @@ def _prepare_inference_batches(
         use_tile = t_size > 0
     elif mode == "resize":
         use_tile = False
-    else:  # auto
+    else:
         use_tile = t_size > 0 and (wh > t_size or ww > t_size)
 
     if use_tile:
@@ -828,6 +826,7 @@ def _prepare_inference_batches(
         return [(0, 0, sx, sy, resized)]
 
     return [(0, 0, cap_scale_x, cap_scale_y, work_frame)]
+
 
 def make_tiles(frame: np.ndarray, tile_size: int, overlap: int):
     h, w = frame.shape[:2]
@@ -988,7 +987,7 @@ _FORENSICS_WARNED = False
 
 
 def _load_forensics_module(cfg: dict[str, Any] | None = None) -> Any:
-    """Lazily load forensics.py without impacting startup or inference."""
+    """Lazily load bipod_forensic.py or forensics.py without impacting startup or inference."""
     global _FORENSICS_MOD, _FORENSICS_LOAD_ATTEMPTED, _FORENSICS_WARNED
     if _FORENSICS_MOD is not None:
         return _FORENSICS_MOD
@@ -1002,8 +1001,11 @@ def _load_forensics_module(cfg: dict[str, Any] | None = None) -> Any:
     if custom_path:
         candidates.append(resolve_path(custom_path))
     candidates.extend([
+        SCRIPT_DIR / "bipod_forensic.py",
         SCRIPT_DIR / "forensics.py",
+        SCRIPT_DIR.parent / "bipod_forensic.py",
         SCRIPT_DIR.parent / "forensics.py",
+        Path.cwd() / "bipod_forensic.py",
         Path.cwd() / "forensics.py",
     ])
 
@@ -1024,23 +1026,34 @@ def _load_forensics_module(cfg: dict[str, Any] | None = None) -> Any:
                     LOG.warning("Failed loading forensics module from %s: %s", cand, exc)
                     _FORENSICS_WARNED = True
 
-    try:
-        import forensics as mod  # type: ignore[import-not-found]
+    for mod_name in ("bipod_forensic", "forensics"):
+        try:
+            mod = __import__(mod_name)
+            _FORENSICS_MOD = mod
+            LOG.info("Loaded forensics module %s from PYTHONPATH", mod_name)
+            return _FORENSICS_MOD
+        except ImportError:
+            continue
 
-        _FORENSICS_MOD = mod
-        LOG.info("Loaded forensics module from PYTHONPATH")
-        return _FORENSICS_MOD
-    except ImportError:
-        if not _FORENSICS_WARNED:
-            LOG.warning("forensics.py not found; forensic watermarking/signing disabled")
-            _FORENSICS_WARNED = True
-        return None
+    if not _FORENSICS_WARNED:
+        LOG.warning("No forensics module found (bipod_forensic.py / forensics.py); forensic features disabled")
+        _FORENSICS_WARNED = True
+    return None
 
 
 def _build_forensic_config(cfg: dict[str, Any], fmod: Any) -> Any:
     fcfg = cfg.get("forensics", {}) if isinstance(cfg.get("forensics"), dict) else {}
     if not hasattr(fmod, "ForensicConfig"):
         return None
+    if hasattr(fmod.ForensicConfig, "from_dict"):
+        obj = fmod.ForensicConfig.from_dict(cfg)
+        if "jpeg_quality" not in fcfg and isinstance(cfg.get("timelapse"), dict):
+            tl_q = cfg["timelapse"].get("jpeg_quality")
+            if tl_q is not None and hasattr(obj, "jpeg_quality"):
+                obj.jpeg_quality = max(50, min(100, int(tl_q)))
+        if hasattr(obj, "origin") and not obj.origin:
+            obj.origin = _build_origin_for_camera(cfg, fmod, "")
+        return obj
     return fmod.ForensicConfig(
         watermark_enabled=bool(fcfg.get("watermark_enabled", True)),
         watermark_position=str(fcfg.get("watermark_position", "bottom_left")),
@@ -1069,13 +1082,19 @@ def _build_origin_for_camera(cfg: dict[str, Any], fmod: Any, cam_name: str) -> d
             timezone_name=tz_str,
             extra=origin_cfg.get("extra") if isinstance(origin_cfg.get("extra"), dict) else None,
         )
-    return {
+    origin = {
         "site": str(origin_cfg.get("site", "")),
         "operator": str(origin_cfg.get("operator", "")),
         "location": str(origin_cfg.get("location", "")),
         "camera": cam_name,
         "timezone": tz_str,
     }
+    if origin_cfg.get("device_id") is not None:
+        origin["device_id"] = origin_cfg.get("device_id")
+    if isinstance(origin_cfg.get("extra"), dict):
+        origin["extra"] = origin_cfg["extra"]
+    return origin
+
 
 def _build_live_backend(
     backend_choice: str,
@@ -1940,7 +1959,10 @@ class StorageManager:
                     if not expired and not must_free:
                         continue
                     try:
-                        Path(raw).unlink(missing_ok=True)
+                        ev_path = Path(raw)
+                        sidecar = Path(f"{ev_path}.forensic.json")
+                        ev_path.unlink(missing_ok=True)
+                        sidecar.unlink(missing_ok=True)
                         self.db.execute("DELETE FROM events WHERE id=?", (event_id,))
                         indexed_usage = max(0, indexed_usage - int(size))
                         total_usage = max(0, total_usage - int(size))
@@ -2030,6 +2052,8 @@ class CameraRecorder:
         self.buffer: deque[FramePacket] = deque()
         self.last_activity = 0.0
         self.active_classes: set[str] = set()
+        self.peak_confidence: float = 0.0
+        self.primary_track_id: int = 0
         self.writer: cv2.VideoWriter | None = None
         self.tmp: Path | None = None
         self.final: Path | None = None
@@ -2052,13 +2076,24 @@ class CameraRecorder:
     def note_inference(self, generation: int, current_generation: int, result: tuple) -> None:
         if generation != current_generation:
             return
-        _name, _gen, _seq, _result_time, trigger_classes, trigger_count, _tracks, _max_conf = result
+        _name, _gen, _seq, _result_time, trigger_classes, trigger_count, tracks, max_conf = result
         now = time.monotonic()
         self.inference_at = now
         self.inference_count += 1
         if trigger_count:
             self.last_activity = now
             self.active_classes.update(trigger_classes)
+            try:
+                conf_val = float(max_conf or 0.0)
+            except (TypeError, ValueError):
+                conf_val = 0.0
+            if conf_val >= self.peak_confidence:
+                self.peak_confidence = conf_val
+                if tracks and isinstance(tracks, list) and isinstance(tracks[0], (tuple, list)):
+                    try:
+                        self.primary_track_id = int(tracks[0][0])
+                    except (TypeError, ValueError):
+                        pass
 
     def _start(self, packet: FramePacket) -> None:
         try:
@@ -2161,6 +2196,8 @@ class CameraRecorder:
         self.event_start = packet.timestamp
         self.event_start_iso = now_iso()
         self.last_written = -1.0
+        self.peak_confidence = 0.0
+        self.primary_track_id = 0
 
         for old in list(self.buffer):
             if (
@@ -2184,12 +2221,15 @@ class CameraRecorder:
         writer, self.writer = self.writer, None
         tmp, final, event_id = self.tmp, self.final, self.event_id
         event_start, event_start_iso = self.event_start, self.event_start_iso
+        peak_conf, primary_tid = self.peak_confidence, self.primary_track_id
         last_written = self.last_written
         session = self.session_provider()
         final_classes = set(self.active_classes) | self.ledger.get_recording_classes(self.name, session)
         final_label = build_event_label(final_classes)
         objects_csv = ",".join(sorted(final_classes))
         end_mono = last_written if last_written >= event_start else time.monotonic()
+        duration_sec = round(max(0.0, end_mono - event_start), 2)
+        ended_iso = now_iso()
 
         try:
             writer.release()
@@ -2221,11 +2261,16 @@ class CameraRecorder:
                             fmod = _load_forensics_module(self.cfg)
                             if fmod is not None and hasattr(fmod, "process_video_with_forensics"):
                                 try:
-                                    secret_env = str(fcfg.get("hmac_key_env", "BIPOD_FORENSIC_HMAC_KEY"))
+                                    f_cfg_obj = _build_forensic_config(self.cfg, fmod)
+                                    secret_env = str(
+                                        getattr(f_cfg_obj, "hmac_key_env", None)
+                                        or fcfg.get("hmac_key_env", "BIPOD_FORENSIC_HMAC_KEY")
+                                    )
+                                    explicit_key = getattr(f_cfg_obj, "hmac_key", None) or fcfg.get("hmac_key")
                                     signing_secret = (
-                                        fmod.resolve_signing_secret(fcfg.get("hmac_key"), env_var=secret_env)
+                                        fmod.resolve_signing_secret(explicit_key, env_var=secret_env)
                                         if hasattr(fmod, "resolve_signing_secret")
-                                        else fcfg.get("hmac_key")
+                                        else explicit_key
                                     )
                                     v_res = fmod.process_video_with_forensics(
                                         video_path=str(target_final),
@@ -2235,14 +2280,18 @@ class CameraRecorder:
                                         watermark_compact=str(fcfg.get("watermark_compact", "auto")),
                                         watermark_transparency=float(fcfg.get("watermark_transparency", 0.85)),
                                         primary_class=final_label,
-                                        track_id=0,
-                                        confidence=0.0,
+                                        track_id=int(primary_tid),
+                                        confidence=float(peak_conf),
                                         event_id=event_id,
                                         origin=_build_origin_for_camera(self.cfg, fmod, self.name),
                                         embed_container_tags=bool(fcfg.get("embed_container_metadata", True)),
                                         write_sidecar=bool(fcfg.get("write_sidecar", True)),
                                         signing_secret=signing_secret,
                                         sample_frame_hashes=bool(fcfg.get("sample_frame_hashes", True)),
+                                        started_iso=event_start_iso,
+                                        ended_iso=ended_iso,
+                                        duration_sec=duration_sec,
+                                        config=f_cfg_obj,
                                     )
                                     if v_res and v_res.get("ok"):
                                         forensic_sha = v_res.get("artifact_sha256")
@@ -2267,8 +2316,8 @@ class CameraRecorder:
                                 "camera": self.name,
                                 "path": str(target_final),
                                 "started": event_start_iso,
-                                "ended": now_iso(),
-                                "duration": round(max(0.0, end_mono - event_start), 2),
+                                "ended": ended_iso,
+                                "duration": duration_sec,
                                 "objects": reg_objects,
                                 "label": final_label,
                             }
@@ -2294,6 +2343,8 @@ class CameraRecorder:
             self.tmp = self.final = self.event_id = None
             self.event_stamp = self.event_day = ""
             self.last_written = -1.0
+            self.peak_confidence = 0.0
+            self.primary_track_id = 0
             self.active_classes.clear()
             self.ledger.clear_recording_classes(self.name, session)
 
@@ -2366,6 +2417,8 @@ class CameraRecorder:
         self.buffer_bytes = 0
         self.last_activity = 0.0
         self.active_classes.clear()
+        self.peak_confidence = 0.0
+        self.primary_track_id = 0
 
     def close(self) -> None:
         self._close("shutdown")
@@ -2912,7 +2965,7 @@ class Supervisor:
                 self._drain_status()
                 now = time.monotonic()
 
-for name, proc in list(self.camera_processes.items()):
+                for name, proc in list(self.camera_processes.items()):
                     try:
                         seen_at = self.last_frame_seen_at.get(name, 0.0)
                         stale_since = seen_at if seen_at > 0 else self.camera_started_at[name]
