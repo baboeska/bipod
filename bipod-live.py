@@ -79,8 +79,15 @@ def resolve_path(value: str | Path, base: Path = SCRIPT_DIR) -> Path:
     return (p if p.is_absolute() else base / p).resolve()
 
 
-def safe_name(value: str) -> str:
-    return "".join(c if c.isalnum() or c in "-_" else "_" for c in value).strip("_") or "camera"
+def safe_name(value) -> str:
+    value = str(value)
+
+    return "".join(
+        c if c.isalnum() or c in "-_"
+        else "_"
+        for c in value
+    ).strip("_") or "camera"
+
 
 
 _SAFE_LABEL_RE = re.compile(r"[^a-z0-9+ _\-]", re.IGNORECASE)
