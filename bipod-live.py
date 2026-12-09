@@ -2912,58 +2912,66 @@ class Supervisor:
                 self._drain_status()
                 now = time.monotonic()
 
-                for name, proc in list(self.camera_processes.items()):
-                    seen_at = self.last_frame_seen_at.get(name, 0.0)
-                    stale_since = seen_at if seen_at > 0 else self.camera_started_at[name]
-                    age = now - stale_since if stale_since > 0 else 0.0
-                    camera_stale = (
-                        proc.is_alive()
-                        and age > camera_frame_timeout
-                        and self.camera_status[name] in ("connected", "connecting", "starting")
-                    )
-                    restart_due = now - self.last_camera_restart[name] >= self.camera_restart_backoff[name]
-                    if (not proc.is_alive() or camera_stale) and restart_due:
-                        LOG.error(
-                            "Camera process %s unhealthy (alive=%s stale=%s exit=%s); restarting",
-                            name,
-                            proc.is_alive(),
-                            camera_stale,
-                            proc.exitcode,
+for name, proc in list(self.camera_processes.items()):
+                    try:
+                        seen_at = self.last_frame_seen_at.get(name, 0.0)
+                        stale_since = seen_at if seen_at > 0 else self.camera_started_at[name]
+                        age = now - stale_since if stale_since > 0 else 0.0
+                        camera_stale = (
+                            proc.is_alive()
+                            and age > camera_frame_timeout
+                            and self.camera_status[name] in ("connected", "connecting", "starting")
                         )
-                        self.recorders[name].disconnect("camera_process_restart")
-                        self.track_ledger.finalize_camera(name, "camera_process_restart")
-                        self.latest.pop(name, None)
-                        self.last_frame_seen_at[name] = 0.0
-                        self.pending_inference.pop(name, None)
-                        if proc.is_alive():
-                            terminate_process(proc, self.camera_stop.get(name), grace_sec=3.0)
-                        self.camera_restart_backoff[name] = min(60.0, self.camera_restart_backoff[name] * 2.0)
-                        self.start_camera(name)
+                        restart_due = now - self.last_camera_restart[name] >= self.camera_restart_backoff[name]
+                        if (not proc.is_alive() or camera_stale) and restart_due:
+                            LOG.error(
+                                "Camera process %s unhealthy (alive=%s stale=%s exit=%s); restarting",
+                                name,
+                                proc.is_alive(),
+                                camera_stale,
+                                proc.exitcode,
+                            )
+                            self.recorders[name].disconnect("camera_process_restart")
+                            self.track_ledger.finalize_camera(name, "camera_process_restart")
+                            self.latest.pop(name, None)
+                            self.last_frame_seen_at[name] = 0.0
+                            self.pending_inference.pop(name, None)
+                            if proc.is_alive():
+                                terminate_process(
+                                    proc,
+                                    self.camera_stop.get(name),
+                                    grace_sec=1.0,
+                                    force_immediately=camera_stale,
+                                )
+                            self.camera_restart_backoff[name] = min(60.0, self.camera_restart_backoff[name] * 2.0)
+                            self.start_camera(name)
 
-                    q = self.frame_queues.get(name)
-                    if q is not None:
-                        newest = None
-                        while True:
-                            try:
-                                newest = q.get_nowait()
-                            except queue.Empty:
-                                break
-                        if newest is not None:
-                            _n, generation, sequence, timestamp, frame = newest
-                            if generation >= self.camera_active_gen[name]:
-                                self.camera_active_gen[name] = generation
-                                packet = FramePacket(frame, timestamp, sequence, generation)
-                                previous = self.latest.get(name)
-                                if previous is None or generation != previous.generation or sequence > previous.sequence:
-                                    if (
-                                        self.camera_status[name] == "connected"
-                                        and now - self.camera_started_at[name] >= stable_reset
-                                    ):
-                                        self.camera_restart_backoff[name] = self.camera_restart_initial
-                                    self.latest[name] = packet
-                                    self.last_frame_seen_at[name] = now
-                                    self.recorders[name].consume(packet)
-                                    self._dispatch_inference(name, packet, pending_expire)
+                        q = self.frame_queues.get(name)
+                        if q is not None:
+                            newest = None
+                            while True:
+                                try:
+                                    newest = q.get_nowait()
+                                except queue.Empty:
+                                    break
+                            if newest is not None:
+                                _n, generation, sequence, timestamp, frame = newest
+                                if generation >= self.camera_active_gen[name]:
+                                    self.camera_active_gen[name] = generation
+                                    packet = FramePacket(frame, timestamp, sequence, generation)
+                                    previous = self.latest.get(name)
+                                    if previous is None or generation != previous.generation or sequence > previous.sequence:
+                                        if (
+                                            self.camera_status[name] == "connected"
+                                            and now - self.camera_started_at[name] >= stable_reset
+                                        ):
+                                            self.camera_restart_backoff[name] = self.camera_restart_initial
+                                        self.latest[name] = packet
+                                        self.last_frame_seen_at[name] = now
+                                        self.recorders[name].consume(packet)
+                                        self._dispatch_inference(name, packet, pending_expire)
+                    except Exception:
+                        LOG.exception("Error handling camera health/restart for %s", name)
 
                 self._drain_inference()
 
