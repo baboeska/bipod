@@ -24,7 +24,7 @@ Email/SMS/Telegram/Signal notifications of object detection?
 
 ## Bipod Image
 
-Feature complete for now. Advice: If used for evidentiary purposes please find original pre-processed file and supply that.
+Feature complete for now
 
 
 ## Bipod Video
