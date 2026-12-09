@@ -217,6 +217,7 @@ Outputs may include:
 
 ## Quick Start
 
+Windows: Open Command prompt, type autoinstall_bipod.bat press enter, wait.
 ```bash
 ./install-bipod.sh
 source bipod-env/bin/activate
