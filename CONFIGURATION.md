@@ -16,29 +16,26 @@ Everything else can be adjusted later.
 
 ## Step 1: Connect a Camera
 
-Example RTSP camera:
+### Example RTSP Camera
 
 ```yaml
 cameras:
-
   driveway:
     source: "rtsp://user:password@192.168.1.100:554/stream1"
 ```
 
-Example MJPEG camera:
+### Example MJPEG Camera
 
 ```yaml
 cameras:
-
   shed:
     source: "http://192.168.1.150:81/stream"
 ```
 
-Example USB webcam:
+### Example USB Webcam
 
 ```yaml
 cameras:
-
   usb_cam:
     source: 0
 ```
@@ -52,21 +49,21 @@ Each camera requires:
 
 ## Step 2: Choose a Model
 
-OpenVINO (Intel CPU/GPU/NPU):
+### OpenVINO (Intel CPU/GPU/NPU)
 
 ```yaml
 detection:
   model: "./yolo26s_openvino_model"
 ```
 
-NVIDIA RTX:
+### NVIDIA RTX
 
 ```yaml
 detection:
   model: "./rfdetr_trt_model/rfdetr-large_fp16.trt"
 ```
 
-Rockchip RK3568:
+### Rockchip RK3568 / RK3588
 
 ```yaml
 detection:
@@ -116,12 +113,77 @@ classes:
 
 At this point Bipod will:
 
-- Connect to your cameras
-- Run AI detection
-- Record events
-- Save recordings under `Bipod_Events`
+1. Connect to your cameras
+2. Run AI detection
+3. Record events
+4. Save recordings under `Bipod_Events`
 
 Most users can stop here and evaluate results before making further adjustments.
+
+---
+
+# Frame Modes & Performance vs. Accuracy (`frame_mode` & `auto_max`)
+
+How frames are pre-processed before inference directly trades **speed/CPU/NPU load** against **small-object detail/accuracy**:
+
+### `resize`
+**Fastest / Lowest compute, lower small-object accuracy**
+
+Scales the full frame directly to `imgsz x imgsz` in a single pass. Best when latency or NPU/CPU throughput matters most and targets are not tiny in wide shots.
+
+### `tile`
+**Highest detail / Slowest & highest compute**
+
+Splits frames into overlapping `tile_size` windows (`tile_overlap`, merged via `tile_nms_threshold`). Best for wide or high-resolution cameras where distant people, animals, or vehicles occupy only a small part of the frame, at the cost of running multiple inferences per frame.
+
+### `auto`
+**Balanced default**
+
+Caps oversized frames to `auto_max` (when `> 0`), then tiles if a dimension still exceeds `tile_size`; otherwise resizes to `imgsz`.
+
+### `auto_max`
+**Cap on oversized streams (e.g. 4K)**
+
+Sets the maximum width/height in `auto` mode before tiling or resizing (`0` = uncapped).
+
+Example:
+
+```yaml
+auto_max: 1920
+```
+
+or
+
+```yaml
+auto_max: 2560
+```
+
+This reduces tile count and compute while retaining better detail than a single squashed resize.
+
+`frame_mode` and `auto_max` can be set globally under `detection` and overridden per camera under `cameras.<name>`.
+
+```yaml
+detection:
+  backend: auto               # auto | ov | rtx | rknn
+  frame_mode: auto            # auto | resize | tile
+  auto_max: 1920              # max width/height in auto mode before tiling/resizing (0 = uncapped)
+  imgsz: 640                  # target size for resize mode (and auto fallback)
+  tile_size: 640              # tile size in px when tiling (0 = disable tiling)
+  tile_overlap: 128           # pixel overlap between adjacent tiles
+  tile_nms_threshold: 0.5
+
+cameras:
+  cam_4k_yard:
+    source: "rtsp://user:pass@192.0.2.10:554/stream1"
+    frame_mode: auto          # overrides global frame_mode
+    auto_max: 2560            # downscales 4K before tiling
+    tile_size: 640
+
+  cam_fast_npu:
+    source: "rtsp://user:pass@192.0.2.11:554/stream1"
+    frame_mode: resize        # single resized pass for speed
+    imgsz: 512
+```
 
 ---
 
@@ -133,11 +195,9 @@ A farm camera might generate:
 
 - 43 videos of cows
 - 200 recordings of parked vehicles
-- dozens of bird detections
+- Dozens of bird detections
 
 Fortunately this is easy to tune.
-
----
 
 ## Reduce Object Types
 
@@ -160,8 +220,6 @@ classes:
 
 Only people will generate recordings.
 
----
-
 ## Exclude Specific Classes
 
 Example:
@@ -173,22 +231,18 @@ exclude:
 
 Cats will still be detected internally but will not create events.
 
----
-
 ## Increase Confidence
 
 ```yaml
 confidence: 0.40
 ```
 
-Typical values:
-
 | Value | Behaviour |
 |---------|---------|
-| 0.25 | Very sensitive |
-| 0.40 | Good general-purpose setting |
-| 0.50 | Fewer false alarms |
-| 0.70 | High confidence only |
+| `0.25` | Very sensitive |
+| `0.40` | Good general-purpose setting |
+| `0.50` | Fewer false alarms |
+| `0.70` | High confidence only |
 
 Higher values reduce unwanted detections.
 
@@ -283,8 +337,6 @@ Storage management can:
 - Enforce retention periods
 - Prevent disks filling completely
 
----
-
 ## Retention
 
 Example:
@@ -294,8 +346,6 @@ retention_days: 30
 ```
 
 Recordings older than 30 days may be automatically removed.
-
----
 
 ## Minimum Free Space
 
@@ -309,55 +359,6 @@ Bipod will pause new recordings if available disk space falls below this value.
 
 ---
 
-### Inference Frame Modes (`frame_mode` & `auto_max`)
-
-`bipod-live` supports configurable frame pre-processing globally under `detection` and per camera under `cameras.<name>` (per-camera settings override the global defaults):
-
-* **`frame_mode`** (`auto` | `resize` | `tile`, default: `auto`):
-  * **`auto`**: Caps oversized frames to `auto_max` (when set), then uses overlapping `tile_size` tiles if the frame is still larger than `tile_size`; otherwise resizes to `imgsz`.
-  * **`resize`**: Scales the full frame directly to `imgsz x imgsz` in a single inference pass.
-  * **`tile`**: Splits the frame into overlapping `tile_size` windows (`tile_overlap`, merged with `tile_nms_threshold`).
-* **`auto_max`** (integer pixels, default: `0`): Maximum width/height cap applied in `auto` mode before tiling or resizing (useful for downscaling 4K streams before tiling; `0` disables the cap).
-
-#### Example YAML
-
-```yaml
-detection:
-  backend: auto               # auto | ov | rtx | rknn
-  frame_mode: auto            # auto | resize | tile
-  auto_max: 1920              # max frame side in auto mode before tiling/resizing (0 = uncapped)
-  imgsz: 640                  # target size for resize mode (and auto fallback)
-  tile_size: 640              # tile size in px (0 disables tiling)
-  tile_overlap: 128           # pixel overlap between adjacent tiles
-  tile_nms_threshold: 0.5
-
-cameras:
-  cam_4k_yard:
-    source: "rtsp://user:pass@192.0.2.10:554/stream1"
-    frame_mode: auto          # overrides global frame_mode
-    auto_max: 2560            # downscales 4K before tiling
-    tile_size: 640
-
-  cam_fast_npu:
-    source: "rtsp://user:pass@192.0.2.11:554/stream1"
-    frame_mode: resize        # single resized pass
-    imgsz: 512
-
-# Advanced Configuration
-
-Most users can safely leave the following sections unchanged:
-
-- Tracking
-- Camera Capture
-- Reconnection
-- Junk Filter
-- Health Monitoring
-- Logging
-
-These settings primarily exist for troubleshooting, unusual deployments, or performance tuning.
-
----
-
 # Camera Overrides
 
 Individual cameras can override global settings.
@@ -365,15 +366,13 @@ Individual cameras can override global settings.
 Example:
 
 ```yaml
-cam_yard:
-
-  source: "rtsp://camera"
-
-  confidence: 0.30
-
-  classes:
-    - bird
-    - cat
+cameras:
+  cam_yard:
+    source: "rtsp://camera"
+    confidence: 0.30
+    classes:
+      - bird
+      - cat
 ```
 
 Camera-specific settings always take priority over global values.
@@ -408,10 +407,10 @@ Logging controls diagnostic output.
 
 | Level | Description |
 |---------|---------|
-| DEBUG | Detailed troubleshooting information |
-| INFO | Normal operation |
-| WARNING | Potential issues |
-| ERROR | Errors only |
+| `DEBUG` | Detailed troubleshooting information |
+| `INFO` | Normal operation |
+| `WARNING` | Potential issues |
+| `ERROR` | Errors only |
 
 Most users should leave this at:
 
@@ -419,9 +418,26 @@ Most users should leave this at:
 level: INFO
 ```
 
+---
 
+# Forensic Watermarking, Provenance & Signing (`forensics`)
 
-Forensic Watermarking, Provenance & Signing (forensics)When forensics.py is present, bipod-live can watermark finalized event clips and timelapse frames, embed container/XMP/EXIF provenance metadata, compute SHA-256 hashes, and sign sidecar manifests (.forensic.json) with HMAC-SHA256.KeyDefaultDescriptionenabledtrueMaster toggle for forensic processing.videos_enabledtrueWatermarks finalized .mp4 event clips, embeds ffmpeg container tags (when available), and writes <stem>.forensic.json.snapshots_enabledtrueWatermarks timelapse .jpg frames and embeds XMP/EXIF provenance metadata.watermark_positionbottom_leftbottom_left, bottom_right, top_left, top_right, or center.watermark_compactautoauto, small, or large font scaling.hmac_key_envBIPOD_FORENSIC_HMAC_KEYEnvironment variable holding the HMAC signing secret (or path to a key file).origin{}Optional site, operator, and location fields recorded in provenance metadata.Example YAMLYAMLforensics:
+When `forensics.py` is present, `bipod-live` can watermark finalized event clips and timelapse frames, embed container/XMP/EXIF provenance metadata, compute SHA-256 hashes, and sign sidecar manifests (`.forensic.json`) with **HMAC-SHA256**.
+
+| Key | Default | Description |
+|---------|---------|---------|
+| `enabled` | `true` | Master toggle for forensic processing. |
+| `videos_enabled` | `true` | Watermarks finalized `.mp4` event clips, embeds `ffmpeg` container tags (when available), and writes `<stem>.forensic.json`. |
+| `snapshots_enabled` | `true` | Watermarks timelapse `.jpg` frames and embeds XMP/EXIF provenance metadata. |
+| `watermark_position` | `bottom_left` | `bottom_left`, `bottom_right`, `top_left`, `top_right`, or `center`. |
+| `watermark_compact` | `auto` | `auto`, `small`, or `large` font scaling. |
+| `hmac_key_env` | `BIPOD_FORENSIC_HMAC_KEY` | Environment variable holding the HMAC signing secret (or path to a key file). |
+| `origin` | `{}` | Optional `site`, `operator`, and `location` fields recorded in provenance metadata. |
+
+## Example YAML
+
+```yaml
+forensics:
   enabled: true
   videos_enabled: true
   snapshots_enabled: true
@@ -435,8 +451,29 @@ Forensic Watermarking, Provenance & Signing (forensics)When forensics.py is pres
   write_sidecar: true
   sample_frame_hashes: true
   hmac_key_env: "BIPOD_FORENSIC_HMAC_KEY"
+
   origin:
     site: "Workshop-North"
     operator: "field_ops"
     location: "Gate & Yard"
-Verifying Exported ClipsBashBIPOD_FORENSIC_HMAC_KEY="your-secret" python3 verify_forensic_clip.py Bipod_Events/person/2026-12-09/cam_yard/clip.mp4
+```
+
+## Verifying Exported Clips
+
+```bash
+BIPOD_FORENSIC_HMAC_KEY="your-secret" python3 verify_forensic_clip.py \
+  Bipod_Events/person/2026-12-09/cam_yard/clip.mp4
+```
+
+---
+
+# Advanced Configuration
+
+Most users can safely leave the following sections unchanged:
+
+- Tracking
+- Camera Capture
+- Reconnection
+- Junk Filter
+- Health Monitoring
+- Logging
