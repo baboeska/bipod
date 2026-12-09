@@ -10,7 +10,7 @@ if errorlevel 1 (
 )
 
 python -m venv bipod-yolo26s-ov
-call bipod-yolo26s-ov\Scripts\activate.bat
+call bipod-ov\Scripts\activate.bat
 
 python -m pip install --upgrade pip
 pip install ultralytics openvino opencv-python tqdm supervision av trackers
