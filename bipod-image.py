@@ -6,20 +6,6 @@ Batch-sorts images into folders based on object detections across:
   - rtx  : NVIDIA TensorRT + RF-DETR
   - ov   : OpenVINO + YOLO (CPU / GPU / NPU / AUTO)
   - rknn : Rockchip RKNN NPU + YOLO models
-
-Design & resilience notes:
-- Supports `--backend auto` (default), which inspects model extensions/paths
-  first (`.rknn`, OpenVINO XML/directory, `.trt`/`.engine`) and falls back to
-  installed runtimes—preferring `rtx` (`rfdetr`) over `ov` (`ultralytics`) when
-  both are available.
-- Reads `detection.model` and optional class priority / multi-category settings
-  from `bipod-config.yaml` (or `--config`) by default, allowing CLI flags to
-  override them.
-- Keeps backend imports lazy inside `build_backend()` so machines only need the
-  runtime SDKs they actually run.
-- Validates file size, image header dimensions, decompression bombs, and
-  decoded OpenCV rasters before inference, tracking counters and appending
-  structured entries to `failures.csv` without aborting the batch.
 """
 
 from __future__ import annotations
@@ -27,13 +13,16 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import csv
-from datetime import datetime
+from datetime import datetime, timezone
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import sys
 import time
+from zoneinfo import ZoneInfo
 
 import cv2
 from PIL import Image, UnidentifiedImageError
@@ -45,6 +34,11 @@ try:
 except ImportError:  # pragma: no cover
     yaml = None  # type: ignore[assignment]
 
+try:
+    import forensics as fmod
+except ImportError:  # pragma: no cover
+    fmod = None  # type: ignore[assignment]
+
 # --- DEFAULT CONFIGURATION ---
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG = "bipod-config.yaml"
@@ -53,18 +47,16 @@ DEFAULT_SOURCE = "~/Pictures"
 DEFAULT_OUTPUT = "~/Pictures_Sorted"
 DEFAULT_CONF = 0.40
 DEFAULT_MODE = "auto"
-DEFAULT_MULTI_MODE = "combine"  # combine ("a+b"), copy_each, or single
+DEFAULT_MULTI_MODE = "combine"
 DEFAULT_TILE_THRESHOLD = 1000
 DEFAULT_TILE_SIZE = 640
 DEFAULT_TILE_OVERLAP = 100
 DEFAULT_MAX_EDGE = 3840
 DEFAULT_DEVICE = "AUTO"
 
-# Defensive limits against oversized/corrupt/fuzzed inputs and pixel bombs.
 DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 DEFAULT_MAX_PIXELS = 100_000_000
 
-# Fallback priority order when multiple classes are detected in a single image.
 PRIORITY: list[str] = [
     "person",
     "car",
@@ -74,7 +66,6 @@ PRIORITY: list[str] = [
     "bicycle",
     "train",
     "boat",
-    # Livestock and animals
     "cow",
     "sheep",
     "horse",
@@ -96,15 +87,38 @@ IMAGE_EXTENSIONS: set[str] = {
     ".webp",
 }
 
-# Set Pillow's global decompression bomb threshold slightly above DEFAULT_MAX_PIXELS
-# so our validation logic can classify and log oversized headers cleanly.
 Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_PIXELS * 2
 
 
-# --- CONFIG & CLI ---
+# --- TIMEZONE & CONFIG HELPERS ---
+
+def _resolve_tzinfo(tz_spec: str | None):
+    """Best-effort timezone resolution from IANA name or POSIX TZ string."""
+    if not tz_spec or not str(tz_spec).strip():
+        return datetime.now().astimezone().tzinfo
+    spec = str(tz_spec).strip()
+    try:
+        return ZoneInfo(spec)
+    except Exception:
+        pass
+    # Handle common POSIX TZ strings such as NZST-12NZDT,M9.5.0,M4.1.0/3
+    m = re.match(r"^[A-Za-z_]+([+-]?\d+(?::\d+)?)", spec)
+    if m:
+        try:
+            hours = float(m.group(1).split(":")[0])
+            # POSIX sign is inverted relative to UTC offset (e.g. NZST-12 => UTC+12)
+            from datetime import timedelta
+            return timezone(timedelta(hours=-hours))
+        except Exception:
+            pass
+    return datetime.now().astimezone().tzinfo
+
+
+def _now_stamped(tz_spec: str | None) -> datetime:
+    return datetime.now(_resolve_tzinfo(tz_spec))
+
 
 def _find_default_config() -> Path | None:
-    """Locate bipod-config.yaml if present in CWD or SCRIPT_DIR."""
     candidates = [
         Path.cwd() / DEFAULT_CONFIG,
         SCRIPT_DIR / DEFAULT_CONFIG,
@@ -117,8 +131,13 @@ def _find_default_config() -> Path | None:
     return None
 
 
+def _normalize_class_set(raw) -> set[str]:
+    if not isinstance(raw, list):
+        return set()
+    return {str(x).strip().lower() for x in raw if str(x).strip()}
+
+
 def _extract_priority_list(data: dict) -> list[str] | None:
-    """Extract ordered class priority list from YAML config if present."""
     sections = [
         data,
         data.get("detection") if isinstance(data.get("detection"), dict) else {},
@@ -136,7 +155,6 @@ def _extract_priority_list(data: dict) -> list[str] | None:
 
 
 def _extract_multi_mode(data: dict) -> str | None:
-    """Extract multi-category output mode from YAML config if present."""
     sections = [
         data.get("sorting") if isinstance(data.get("sorting"), dict) else {},
         data.get("detection") if isinstance(data.get("detection"), dict) else {},
@@ -153,23 +171,22 @@ def _extract_multi_mode(data: dict) -> str | None:
 
 
 def load_config_settings(config_arg: str | None) -> dict:
-    """
-    Read `detection.model`, optional class `priority`, and optional `multi_category`
-    settings from YAML config.
-    """
+    """Load model, confidence, class filters, timezone, priority, and forensics from YAML."""
     result = {
         "model_path": None,
         "config_path": None,
         "priority": None,
         "multi_mode": None,
+        "confidence": None,
+        "classes": set(),
+        "exclude": set(),
+        "timezone": None,
+        "forensics": {},
     }
     explicit = config_arg is not None and str(config_arg).strip() != ""
     if explicit:
         cfg_path = Path(os.path.expandvars(str(config_arg))).expanduser()
-        if not cfg_path.is_absolute():
-            cfg_path = (Path.cwd() / cfg_path).resolve()
-        else:
-            cfg_path = cfg_path.resolve()
+        cfg_path = (cfg_path if cfg_path.is_absolute() else (Path.cwd() / cfg_path)).resolve()
         if not cfg_path.is_file():
             raise FileNotFoundError(f"Config file not found: {cfg_path}")
     else:
@@ -188,18 +205,34 @@ def load_config_settings(config_arg: str | None) -> dict:
     result["config_path"] = cfg_path
     result["priority"] = _extract_priority_list(data)
     result["multi_mode"] = _extract_multi_mode(data)
+    result["timezone"] = data.get("timezone")
+
+    if isinstance(data.get("forensics"), dict):
+        result["forensics"] = dict(data["forensics"])
+
+    # Class allow/exclude lists (top-level or nested under detection)
+    classes = _normalize_class_set(data.get("classes"))
+    exclude = _normalize_class_set(data.get("exclude"))
 
     det = data.get("detection")
     if isinstance(det, dict):
+        if not classes:
+            classes = _normalize_class_set(det.get("classes"))
+        if not exclude:
+            exclude = _normalize_class_set(det.get("exclude"))
+
+        raw_conf = det.get("confidence", det.get("confidence_floor"))
+        if raw_conf is not None:
+            result["confidence"] = float(raw_conf)
+
         raw_model = det.get("model")
         if raw_model is not None and str(raw_model).strip() != "":
             model_p = Path(os.path.expandvars(str(raw_model))).expanduser()
-            if not model_p.is_absolute():
-                model_p = (cfg_path.parent / model_p).resolve()
-            else:
-                model_p = model_p.resolve()
+            model_p = (model_p if model_p.is_absolute() else (cfg_path.parent / model_p)).resolve()
             result["model_path"] = str(model_p)
 
+    result["classes"] = classes
+    result["exclude"] = exclude
     return result
 
 
@@ -218,10 +251,7 @@ def parse_args() -> argparse.Namespace:
         "-b",
         choices=["auto", "rtx", "ov", "rknn"],
         default=DEFAULT_BACKEND,
-        help=(
-            "inference backend: auto (default), rtx (TensorRT/RF-DETR), "
-            "ov (OpenVINO/YOLO), or rknn (Rockchip NPU/YOLO)"
-        ),
+        help="inference backend: auto (default), rtx, ov, or rknn",
     )
     parser.add_argument(
         "--input",
@@ -244,60 +274,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--multi-mode",
         choices=["combine", "copy_each", "single"],
-        default=None,
-        help=(
-            "how multiple detected classes are output in priority order: "
-            "combine ('a+b' folder), copy_each (copy to each class folder), "
-            f"or single (top priority only; default: {DEFAULT_MULTI_MODE})"
-        ),
+        default=DEFAULT_MULTI_MODE,
+        help=f"multi-class folder mode: combine (default: {DEFAULT_MULTI_MODE}), copy_each, or single",
     )
     parser.add_argument(
         "--conf",
         "-c",
         type=float,
-        default=DEFAULT_CONF,
-        help=f"detection confidence threshold between 0.0 and 1.0 (default: {DEFAULT_CONF})",
+        default=None,
+        help=f"detection confidence threshold between 0.0 and 1.0 (default: config or {DEFAULT_CONF})",
     )
     parser.add_argument(
         "--mode",
         choices=["resize", "tile", "auto", "both", "hybrid"],
         default=DEFAULT_MODE,
-        help=(
-            "resize: downscale & single pass; "
-            "tile: always tile; "
-            "auto: tile if long edge >= --tile-threshold; "
-            "both/hybrid: single pass first, tile if nothing found and long edge >= --tile-threshold "
-            f"(default: {DEFAULT_MODE})"
-        ),
-    )
-    parser.add_argument(
-        "--tile-threshold",
-        type=int,
-        default=DEFAULT_TILE_THRESHOLD,
-        help=f"long-edge pixel threshold for tiling (default: {DEFAULT_TILE_THRESHOLD})",
-    )
-    parser.add_argument(
-        "--tile-size",
-        type=int,
-        default=DEFAULT_TILE_SIZE,
-        help=f"tile width/height in pixels (default: {DEFAULT_TILE_SIZE})",
-    )
-    parser.add_argument(
-        "--tile-overlap",
-        type=int,
-        default=DEFAULT_TILE_OVERLAP,
-        help=f"overlap between adjacent tiles in pixels (default: {DEFAULT_TILE_OVERLAP})",
-    )
-    parser.add_argument(
-        "--max-edge",
-        type=int,
-        default=DEFAULT_MAX_EDGE,
-        help=f"maximum long edge before processing (default: {DEFAULT_MAX_EDGE})",
+        help=f"detection tiling/resize mode (default: {DEFAULT_MODE})",
     )
     parser.add_argument(
         "--device",
         default=DEFAULT_DEVICE,
-        help=f"device selector for OpenVINO backend, e.g. AUTO, CPU, GPU, GPU.1, NPU (default: {DEFAULT_DEVICE})",
+        help=f"device selector for OpenVINO backend (default: {DEFAULT_DEVICE})",
     )
     parser.add_argument(
         "--dry-run",
@@ -314,7 +310,6 @@ def detect_nvidia():
 
 
 def _has_module(module_name: str) -> bool:
-    """Return True if a Python module can be imported without raising ImportError."""
     try:
         __import__(module_name)
         return True
@@ -323,7 +318,6 @@ def _has_module(module_name: str) -> bool:
 
 
 def _is_openvino_model(path: str) -> bool:
-    """Detect OpenVINO IR directories (.xml/.bin) or standalone XML/ONNX model files."""
     p = Path(path)
     if p.is_dir():
         return any(p.glob("*.xml"))
@@ -331,19 +325,10 @@ def _is_openvino_model(path: str) -> bool:
 
 
 def resolve_backend(requested: str, model_path: str) -> str:
-    """
-    Resolve which backend ('rtx', 'ov', or 'rknn') to use.
-
-    When `requested == "auto"`:
-      1. Inspect model path / extension clues first.
-      2. Fall back to installed runtimes, preferring `rtx` (`rfdetr`) over `ov`
-         (`ultralytics`) when both are present.
-    """
     if requested != "auto":
         return requested
 
     ext = Path(model_path).suffix.lower()
-
     if ext == ".rknn":
         return "rknn"
     if _is_openvino_model(model_path):
@@ -353,10 +338,8 @@ def resolve_backend(requested: str, model_path: str) -> str:
 
     if detect_nvidia() and _has_module("rfdetr"):
         return "rtx"
-
     if _has_module("rknnlite.api"):
         return "rknn"
-
     if _has_module("ultralytics") or _has_module("openvino"):
         return "ov"
 
@@ -367,29 +350,21 @@ def resolve_backend(requested: str, model_path: str) -> str:
 
 
 def build_backend(backend_name: str, args: argparse.Namespace, model_path: str):
-    """Instantiate only the selected backend module lazily."""
     if backend_name == "rtx":
         from backends.rtx_rfdetr import RtxRfdetrBackend
-
         return RtxRfdetrBackend(model_path=model_path)
-
     if backend_name == "ov":
         from backends.ov_yolo import OvYoloBackend
-
         return OvYoloBackend(model_path=model_path, device=args.device)
-
     if backend_name == "rknn":
         from backends.rknn_yolo import RknnYoloBackend
-
-        return RknnYoloBackend(model_path=model_path, input_size=args.tile_size)
-
+        return RknnYoloBackend(model_path=model_path, input_size=DEFAULT_TILE_SIZE)
     raise ValueError(f"Unsupported backend: {backend_name}")
 
 
-# --- CLASSIFICATION & PATH HELPERS ---
+# --- CLASSIFICATION, FILTERING & FORENSIC HELPERS ---
 
 def _build_priority_rank(priority_list: list[str] | None) -> dict[str, int]:
-    """Build case-insensitive priority ranking map from config or default list."""
     ordered = priority_list if priority_list else PRIORITY
     return {str(name).strip().lower(): idx for idx, name in enumerate(ordered) if str(name).strip()}
 
@@ -399,11 +374,29 @@ def _sanitise_category(name: str) -> str:
     return cleaned or "unclassified"
 
 
+def filter_classes(
+    detected: set[str],
+    allowed: set[str],
+    excluded: set[str],
+) -> set[str]:
+    """Filter raw detected class names using config `classes` (allowlist) and `exclude`."""
+    out: set[str] = set()
+    for cls in detected:
+        low = cls.strip().lower()
+        if not low:
+            continue
+        if allowed and low not in allowed:
+            continue
+        if low in excluded:
+            continue
+        out.add(cls.strip())
+    return out
+
+
 def rank_detected_classes(
     detected_classes: set[str],
     rank_map: dict[str, int] | None = None,
 ) -> list[str]:
-    """Return detected classes sorted by priority rank (lowest index = highest priority)."""
     if not detected_classes:
         return []
     ranks = rank_map if rank_map is not None else PRIORITY_RANK
@@ -419,13 +412,6 @@ def resolve_output_categories(
     multi_mode: str = DEFAULT_MULTI_MODE,
     rank_map: dict[str, int] | None = None,
 ) -> list[str]:
-    """
-    Resolve one or more output category folder names in priority order:
-    - `combine`: `["person+car"]` (or single class name when 1 class detected)
-    - `copy_each`: `["person", "car"]` in priority order
-    - `single`: `["person"]` (highest-priority class only)
-    - empty: `["empty_or_unknown"]`
-    """
     ordered = rank_detected_classes(detected_classes, rank_map=rank_map)
     if not ordered:
         return ["empty_or_unknown"]
@@ -435,12 +421,66 @@ def resolve_output_categories(
         return [_sanitise_category(c) for c in ordered]
     if mode == "single":
         return [_sanitise_category(ordered[0])]
-    # Default: "combine"
     return ["+".join(_sanitise_category(c) for c in ordered)]
 
 
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def apply_forensic_sort_stamp(
+    dest_path: str,
+    src_path: str,
+    categories: list[str],
+    tz_spec: str | None,
+    forensics_cfg: dict,
+    manifest_records: list[dict],
+) -> None:
+    """Optionally record SHA-256 hash and provenance stamp for a sorted output image."""
+    if not forensics_cfg or not bool(forensics_cfg.get("enabled", False)):
+        return
+    if not bool(forensics_cfg.get("sort_enabled", False)):
+        return
+
+    digest = sha256_file(dest_path)
+    stamp = _now_stamped(tz_spec).isoformat(timespec="seconds")
+    origin = forensics_cfg.get("origin") if isinstance(forensics_cfg.get("origin"), dict) else {}
+
+    if fmod is not None and bool(forensics_cfg.get("jpeg_metadata_enabled", False)):
+        try:
+            embed_fn = getattr(fmod, "embed_jpeg_metadata", None) or getattr(
+                fmod, "embed_image_provenance", None
+            )
+            if callable(embed_fn):
+                embed_fn(
+                    dest_path,
+                    {
+                        "sorted_at": stamp,
+                        "categories": ",".join(categories),
+                        "sha256": digest,
+                        "source_path": src_path,
+                        "origin": origin,
+                    },
+                )
+        except Exception as exc:
+            print(f"\n[forensics-warn] {dest_path}: {exc}", file=sys.stderr)
+
+    if bool(forensics_cfg.get("write_sidecar", True)):
+        manifest_records.append({
+            "timestamp": stamp,
+            "dest_path": dest_path,
+            "source_path": src_path,
+            "categories": categories,
+            "sha256": digest,
+            "origin": origin,
+        })
+
+
 def is_within(path: str, parent: str) -> bool:
-    """Return True if `path` is equal to or nested inside `parent`."""
     try:
         Path(path).resolve().relative_to(Path(parent).resolve())
         return True
@@ -449,10 +489,6 @@ def is_within(path: str, parent: str) -> bool:
 
 
 def make_destination(img_path: str, source_dir: str, target_folder: str) -> str:
-    """
-    Preserve relative subdirectory structure while prefixing parent directory names
-    to avoid collisions when different folders contain identically named files.
-    """
     rel_path = os.path.relpath(img_path, source_dir)
     base_name = os.path.basename(img_path)
     relative_parent = os.path.dirname(rel_path)
@@ -468,7 +504,6 @@ def make_destination(img_path: str, source_dir: str, target_folder: str) -> str:
 
 
 def resolve_unique_destination(dest_path: str) -> str:
-    """Append `_1`, `_2`, ... if `dest_path` already exists on disk."""
     if not os.path.exists(dest_path):
         return dest_path
     stem, ext = os.path.splitext(dest_path)
@@ -480,8 +515,7 @@ def resolve_unique_destination(dest_path: str) -> str:
 
 # --- FAILURE LOGGING (`failures.csv`) ---
 
-def log_failure(log_path: str, stage: str, img_path: str, reason: str) -> None:
-    """Append a structured failure entry (`timestamp,stage,path,reason`) to CSV."""
+def log_failure(log_path: str, stage: str, img_path: str, reason: str, tz_spec: str | None = None) -> None:
     p = Path(log_path)
     is_new = not p.exists() or p.stat().st_size == 0
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -490,17 +524,16 @@ def log_failure(log_path: str, stage: str, img_path: str, reason: str) -> None:
         if is_new:
             writer.writerow(["timestamp", "stage", "path", "reason"])
         writer.writerow([
-            datetime.now().isoformat(timespec="seconds"),
+            _now_stamped(tz_spec).isoformat(timespec="seconds"),
             stage,
             str(img_path),
             reason,
         ])
 
 
-def safe_log_failure(log_path: str, stage: str, img_path: str, reason: str) -> None:
-    """Write to `failures.csv` without allowing logging errors to abort batch sorting."""
+def safe_log_failure(log_path: str, stage: str, img_path: str, reason: str, tz_spec: str | None = None) -> None:
     try:
-        log_failure(log_path, stage, img_path, reason)
+        log_failure(log_path, stage, img_path, reason, tz_spec=tz_spec)
     except Exception as exc:
         print(f"[log-error] Could not log {img_path}: {exc}", file=sys.stderr)
 
@@ -512,14 +545,6 @@ def load_and_validate_image(
     max_bytes: int = DEFAULT_MAX_BYTES,
     max_pixels: int = DEFAULT_MAX_PIXELS,
 ) -> tuple[object | None, str, str]:
-    """
-    Validate and decode an image safely against decompression bombs, fuzzed/corrupt
-    headers, truncated/malformed streams, and oversized rasters.
-
-    Returns:
-        (img_bgr_or_None, status_reason, category)
-        where `category` is one of: "ok", "bomb", "junk".
-    """
     p = Path(path)
     try:
         if not p.is_file():
@@ -531,7 +556,6 @@ def load_and_validate_image(
         if size > max_bytes:
             return None, f"file too large ({size / 1e6:.1f} MB > {max_bytes / 1e6:.1f} MB)", "junk"
 
-        # Inspect header dimensions via Pillow before allocating full raster buffers.
         with Image.open(p) as im:
             w, h = im.size
             if w <= 0 or h <= 0:
@@ -539,7 +563,6 @@ def load_and_validate_image(
             if w * h > max_pixels:
                 return None, f"decompression bomb ({w}x{h} = {w * h} px > {max_pixels})", "bomb"
 
-        # Decode raster via OpenCV and re-verify decoded dimensions.
         img = cv2.imread(str(p))
         if img is None or not hasattr(img, "size") or img.size == 0:
             return None, "cv2.imread returned empty or corrupt image", "junk"
@@ -564,7 +587,6 @@ def load_and_validate_image(
 
 
 def clamp_long_edge(img, max_edge: int):
-    """Downscale an image proportionally if its longest edge exceeds `max_edge`."""
     h, w = img.shape[:2]
     long_edge = max(h, w)
     if long_edge <= max_edge:
@@ -579,7 +601,6 @@ def clamp_long_edge(img, max_edge: int):
 # --- INFERENCE & DETECTION EXTRACTION ---
 
 def extract_class_names(detections: sv.Detections, conf_thresh: float) -> set[str]:
-    """Extract detected class names from normalized `sv.Detections`."""
     if detections is None or len(detections) == 0:
         return set()
 
@@ -607,14 +628,9 @@ def run_detection_pipeline(
     slicer: sv.InferenceSlicer,
     conf_thresh: float,
     mode: str,
-    max_edge: int,
-    tile_threshold: int,
 ) -> set[str]:
-    """
-    Execute detection according to `--mode` (`resize`, `tile`, `auto`, `both`, `hybrid`).
-    """
-    prepared_img, long_edge = clamp_long_edge(img, max_edge)
-    can_tile = long_edge >= tile_threshold
+    prepared_img, long_edge = clamp_long_edge(img, DEFAULT_MAX_EDGE)
+    can_tile = long_edge >= DEFAULT_TILE_THRESHOLD
 
     if mode == "resize":
         dets = detector.predict_bgr(prepared_img, conf_thresh)
@@ -628,7 +644,6 @@ def run_detection_pipeline(
         dets = slicer(prepared_img) if can_tile else detector.predict_bgr(prepared_img, conf_thresh)
         return extract_class_names(dets, conf_thresh)
 
-    # "both" and "hybrid": try single-pass detection first; only tile if empty & large enough.
     first_dets = detector.predict_bgr(prepared_img, conf_thresh)
     found = extract_class_names(first_dets, conf_thresh)
     if not found and can_tile:
@@ -642,36 +657,27 @@ def run_detection_pipeline(
 def main() -> int:
     args = parse_args()
 
-    # Validate numeric CLI options early.
-    if args.tile_size <= 0:
-        print("Error: --tile-size must be positive.", file=sys.stderr)
-        return 2
-    if args.max_edge <= 0:
-        print("Error: --max-edge must be positive.", file=sys.stderr)
-        return 2
-    if args.tile_threshold < 0:
-        print("Error: --tile-threshold must be >= 0.", file=sys.stderr)
-        return 2
-    if not 0 <= args.tile_overlap < args.tile_size:
-        print(
-            "Error: --tile-overlap must be >= 0 and smaller than --tile-size.",
-            file=sys.stderr,
-        )
-        return 2
-    if not 0.0 <= args.conf <= 1.0:
-        print("Error: --conf must be between 0.0 and 1.0.", file=sys.stderr)
-        return 2
-
     try:
         cfg_data = load_config_settings(args.config)
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
+    conf_thresh = args.conf if args.conf is not None else (
+        cfg_data["confidence"] if cfg_data["confidence"] is not None else DEFAULT_CONF
+    )
+    if not 0.0 <= conf_thresh <= 1.0:
+        print("Error: confidence threshold must be between 0.0 and 1.0.", file=sys.stderr)
+        return 2
+
     cfg_model_path = cfg_data["model_path"]
     cfg_used = cfg_data["config_path"]
     rank_map = _build_priority_rank(cfg_data["priority"])
-    multi_mode = args.multi_mode or cfg_data["multi_mode"] or DEFAULT_MULTI_MODE
+    multi_mode = cfg_data["multi_mode"] or args.multi_mode or DEFAULT_MULTI_MODE
+    allowed_classes = cfg_data["classes"]
+    excluded_classes = cfg_data["exclude"]
+    tz_spec = cfg_data["timezone"]
+    forensics_cfg = cfg_data["forensics"]
 
     model_source = "cli"
     if args.model is not None and str(args.model).strip() != "":
@@ -711,23 +717,21 @@ def main() -> int:
         return 1
 
     print(
-        f"--> Selected backend '{backend_name}' (requested: '{args.backend}') "
-        f"with model [{model_source}]: {model_path} (multi_mode={multi_mode})"
+        f"--> Backend '{backend_name}' | model [{model_source}]: {model_path} "
+        f"| conf={conf_thresh:.2f} | multi_mode={multi_mode}"
     )
 
+    detector = None
     try:
         detector = build_backend(backend_name, args, model_path)
     except Exception as exc:
-        print(
-            f"Error: could not initialize '{backend_name}' backend: {exc}",
-            file=sys.stderr,
-        )
+        print(f"Error: could not initialize '{backend_name}' backend: {exc}", file=sys.stderr)
         return 1
 
     slicer = sv.InferenceSlicer(
-        callback=lambda tile_bgr: detector.predict_bgr(tile_bgr, args.conf),
-        slice_wh=(args.tile_size, args.tile_size),
-        overlap_wh=(args.tile_overlap, args.tile_overlap),
+        callback=lambda tile_bgr: detector.predict_bgr(tile_bgr, conf_thresh),
+        slice_wh=(DEFAULT_TILE_SIZE, DEFAULT_TILE_SIZE),
+        overlap_wh=(DEFAULT_TILE_OVERLAP, DEFAULT_TILE_OVERLAP),
         overlap_filter=sv.OverlapFilter.NON_MAX_SUPPRESSION,
     )
 
@@ -735,12 +739,7 @@ def main() -> int:
         print(f"--> Scanning images in {source_dir}...")
         all_image_paths: list[str] = []
         for root, dirs, files in os.walk(source_dir):
-            # Skip any output folder tree located inside source_dir.
-            dirs[:] = [
-                d
-                for d in dirs
-                if not is_within(os.path.join(root, d), output_root)
-            ]
+            dirs[:] = [d for d in dirs if not is_within(os.path.join(root, d), output_root)]
             for filename in files:
                 if Path(filename).suffix.lower() in IMAGE_EXTENSIONS:
                     all_image_paths.append(os.path.join(root, filename))
@@ -753,12 +752,14 @@ def main() -> int:
 
         log_path = os.path.join(output_root, "failures.csv")
         summary_path = os.path.join(output_root, "run_summary.txt")
+        manifest_path = os.path.join(output_root, "sorted_forensics.json")
 
         if not args.dry_run:
             os.makedirs(output_root, exist_ok=True)
             os.makedirs(os.path.join(output_root, "empty_or_unknown"), exist_ok=True)
 
         class_counts: Counter[str] = Counter()
+        manifest_records: list[dict] = []
         images_with_detections = 0
         decompression_bomb_count = 0
         junk_image_count = 0
@@ -779,24 +780,23 @@ def main() -> int:
 
                 print(f"\n[skip:{stage}] {img_path}: {why}", file=sys.stderr)
                 if not args.dry_run:
-                    safe_log_failure(log_path, stage, img_path, why)
+                    safe_log_failure(log_path, stage, img_path, why, tz_spec=tz_spec)
                 continue
 
             try:
-                detected_classes = run_detection_pipeline(
+                raw_classes = run_detection_pipeline(
                     img=img,
                     detector=detector,
                     slicer=slicer,
-                    conf_thresh=args.conf,
+                    conf_thresh=conf_thresh,
                     mode=args.mode,
-                    max_edge=args.max_edge,
-                    tile_threshold=args.tile_threshold,
                 )
+                detected_classes = filter_classes(raw_classes, allowed_classes, excluded_classes)
             except Exception as exc:
                 inference_fail_count += 1
                 print(f"\n[skip:inference] {img_path}: {exc}", file=sys.stderr)
                 if not args.dry_run:
-                    safe_log_failure(log_path, "inference", img_path, str(exc))
+                    safe_log_failure(log_path, "inference", img_path, str(exc), tz_spec=tz_spec)
                 continue
 
             if detected_classes:
@@ -821,12 +821,20 @@ def main() -> int:
                     try:
                         os.makedirs(os.path.dirname(dest_path), exist_ok=True)
                         shutil.copy2(img_path, dest_path)
+                        apply_forensic_sort_stamp(
+                            dest_path=dest_path,
+                            src_path=img_path,
+                            categories=categories,
+                            tz_spec=tz_spec,
+                            forensics_cfg=forensics_cfg,
+                            manifest_records=manifest_records,
+                        )
                         class_counts[cat_name] += 1
                         any_copied = True
                     except Exception as exc:
                         copy_fail_count += 1
                         print(f"\n[copy-fail] {img_path} -> {dest_path}: {exc}", file=sys.stderr)
-                        safe_log_failure(log_path, "copy", img_path, str(exc))
+                        safe_log_failure(log_path, "copy", img_path, str(exc), tz_spec=tz_spec)
 
             if not any_copied:
                 continue
@@ -855,14 +863,23 @@ def main() -> int:
         print(f"  inference_failures   {inference_fail_count}")
         print(f"  copy_failures        {copy_fail_count}")
 
+        run_stamp = _now_stamped(tz_spec).isoformat()
         if args.dry_run:
             print("\nDry run complete. No files were written.")
         else:
+            if manifest_records:
+                with open(manifest_path, "w", encoding="utf-8") as mf:
+                    json.dump(
+                        {"generated_at": run_stamp, "entries": manifest_records},
+                        mf,
+                        indent=2,
+                    )
             with open(summary_path, "w", encoding="utf-8") as f:
-                f.write(f"Batch Run Summary: {datetime.now().isoformat()}\n")
+                f.write(f"Batch Run Summary: {run_stamp}\n")
                 f.write(f"Backend: {backend_name} (requested: {args.backend})\n")
                 f.write(f"Device: {args.device if backend_name == 'ov' else 'default'}\n")
                 f.write(f"Model: {model_path} (source: {model_source})\n")
+                f.write(f"Confidence Threshold: {conf_thresh}\n")
                 f.write(f"Multi-Category Mode: {multi_mode}\n")
                 f.write(f"Input Directory: {source_dir}\n")
                 f.write(f"Output Directory: {output_root}\n")
@@ -883,7 +900,8 @@ def main() -> int:
 
         return 0
     finally:
-        detector.close()
+        if detector is not None:
+            detector.close()
 
 
 if __name__ == "__main__":
