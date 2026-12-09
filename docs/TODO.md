@@ -19,7 +19,7 @@
 
 ### Notifications & Off-Grid Comms
 - [ ] **MeshCore / Reticulum notifications:** Add per-camera notification routing with class inclusions/exclusions and time schedules.
-- [ ] Meshtastic - setup per camera notification categories
+- [ ] **Meshtastic** - setup per camera notification categories
 - [ ] **GPS time sync via Meshtastic / MeshCore:** Pull accurate timestamps from connected LoRa/mesh GPS hardware when offline.
 - [ ] **Additional alert channels:** Explore Email, SMS, Telegram, and Signal notifications for object detections.
 - [ ] **Cloud upload & low-bandwidth mode:** Support uploading detections to cloud storage, with a bandwidth-limited text-only or peak-confidence snapshot mode.
