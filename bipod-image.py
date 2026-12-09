@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover
     yaml = None  # type: ignore[assignment]
 
 try:
-    import forensics as fmod
+    import bipod_forensic as fmod
 except ImportError:  # pragma: no cover
     fmod = None  # type: ignore[assignment]
 
