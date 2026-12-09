@@ -289,9 +289,10 @@ python bipod-video.py \
 
 ## Live Monitoring
 
+Edit bipod-config.yaml to add your model, cameras and settings.
+
 ```bash
-python bipod-live.py \
-    -c bipod-live-config.yaml
+python bipod-live.py
 ```
 
 Useful options:
