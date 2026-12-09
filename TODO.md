@@ -13,7 +13,7 @@ Think about junk filter.
 
 Timelapse storage size limit stops video event detecton? Logical due to HDD limit being hit.
 
-Ensure auto deletion of old data is working and surgical. Should be fine so long as bipod server has rtc or ntp.
+Ensure auto deletion of old data is working and surgical. Should be fine so long as bipod server has rtc or ntp. Irrelevant edge case re no rtc, don't use nvr software without good time keeping.
 
 Cloud storage upload caapacity for detections etc, perhaps a bandwidth limited text or peak confidence snapshot mode.
 
