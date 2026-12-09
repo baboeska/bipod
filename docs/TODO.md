@@ -21,6 +21,8 @@ Fix self-test failure on synthetic junk frame, not an actual problem just looks 
 
 Email/SMS/Telegram/Signal notifications of object detection?
 
+Peak confidence snapshot per tracked object in video?
+
 
 ## Bipod Image
 
