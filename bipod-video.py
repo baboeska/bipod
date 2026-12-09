@@ -36,7 +36,7 @@ import numpy as np
 import supervision as sv
 from tqdm import tqdm
 
-from bipod_forensic import (
+from bipod-forensic import (
     ForensicConfig,
     build_snapshot_provenance,
     build_video_provenance,
