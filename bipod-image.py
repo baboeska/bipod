@@ -12,8 +12,9 @@ Design & resilience notes:
   first (`.rknn`, OpenVINO XML/directory, `.trt`/`.engine`) and falls back to
   installed runtimes—preferring `rtx` (`rfdetr`) over `ov` (`ultralytics`) when
   both are available.
-- Reads `detection.model` from `bipod-config.yaml` (or `--config`) by default,
-  allowing `--model` / `-m` to override it.
+- Reads `detection.model` and optional class priority / multi-category settings
+  from `bipod-config.yaml` (or `--config`) by default, allowing CLI flags to
+  override them.
 - Keeps backend imports lazy inside `build_backend()` so machines only need the
   runtime SDKs they actually run.
 - Validates file size, image header dimensions, decompression bombs, and
@@ -29,6 +30,7 @@ import csv
 from datetime import datetime
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import time
@@ -51,6 +53,7 @@ DEFAULT_SOURCE = "~/Pictures"
 DEFAULT_OUTPUT = "~/Pictures_Sorted"
 DEFAULT_CONF = 0.40
 DEFAULT_MODE = "auto"
+DEFAULT_MULTI_MODE = "combine"  # combine ("a+b"), copy_each, or single
 DEFAULT_TILE_THRESHOLD = 1000
 DEFAULT_TILE_SIZE = 640
 DEFAULT_TILE_OVERLAP = 100
@@ -61,7 +64,7 @@ DEFAULT_DEVICE = "AUTO"
 DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 DEFAULT_MAX_PIXELS = 100_000_000
 
-# Priority order when multiple classes are detected in a single image.
+# Fallback priority order when multiple classes are detected in a single image.
 PRIORITY: list[str] = [
     "person",
     "car",
@@ -79,7 +82,9 @@ PRIORITY: list[str] = [
     "dog",
     "cat",
 ]
-PRIORITY_RANK: dict[str, int] = {name: idx for idx, name in enumerate(PRIORITY)}
+PRIORITY_RANK: dict[str, int] = {name.lower(): idx for idx, name in enumerate(PRIORITY)}
+
+_SAFE_CATEGORY_RE = re.compile(r"[^a-z0-9+ _\-]", re.IGNORECASE)
 
 IMAGE_EXTENSIONS: set[str] = {
     ".jpg",
@@ -112,11 +117,52 @@ def _find_default_config() -> Path | None:
     return None
 
 
-def load_config_model(config_arg: str | None) -> tuple[str | None, Path | None]:
+def _extract_priority_list(data: dict) -> list[str] | None:
+    """Extract ordered class priority list from YAML config if present."""
+    sections = [
+        data,
+        data.get("detection") if isinstance(data.get("detection"), dict) else {},
+        data.get("sorting") if isinstance(data.get("sorting"), dict) else {},
+        data.get("recording") if isinstance(data.get("recording"), dict) else {},
+    ]
+    for sec in sections:
+        for key in ("priority", "class_priority", "priorities"):
+            val = sec.get(key)
+            if isinstance(val, list) and val:
+                cleaned = [str(x).strip() for x in val if str(x).strip()]
+                if cleaned:
+                    return cleaned
+    return None
+
+
+def _extract_multi_mode(data: dict) -> str | None:
+    """Extract multi-category output mode from YAML config if present."""
+    sections = [
+        data.get("sorting") if isinstance(data.get("sorting"), dict) else {},
+        data.get("detection") if isinstance(data.get("detection"), dict) else {},
+        data,
+    ]
+    for sec in sections:
+        for key in ("multi_category_mode", "multi_category"):
+            val = sec.get(key)
+            if isinstance(val, str) and val.strip():
+                norm = val.strip().lower()
+                if norm in {"combine", "copy_each", "single"}:
+                    return norm
+    return None
+
+
+def load_config_settings(config_arg: str | None) -> dict:
     """
-    Read `detection.model` from YAML config.
-    Returns `(resolved_model_path_or_None, config_path_used_or_None)`.
+    Read `detection.model`, optional class `priority`, and optional `multi_category`
+    settings from YAML config.
     """
+    result = {
+        "model_path": None,
+        "config_path": None,
+        "priority": None,
+        "multi_mode": None,
+    }
     explicit = config_arg is not None and str(config_arg).strip() != ""
     if explicit:
         cfg_path = Path(os.path.expandvars(str(config_arg))).expanduser()
@@ -129,7 +175,7 @@ def load_config_model(config_arg: str | None) -> tuple[str | None, Path | None]:
     else:
         cfg_path = _find_default_config()
         if cfg_path is None:
-            return None, None
+            return result
 
     if yaml is None:
         raise RuntimeError("PyYAML is required to read YAML config files (pip install PyYAML)")
@@ -139,21 +185,22 @@ def load_config_model(config_arg: str | None) -> tuple[str | None, Path | None]:
     if not isinstance(data, dict):
         raise ValueError(f"Invalid YAML root in {cfg_path}: expected mapping")
 
+    result["config_path"] = cfg_path
+    result["priority"] = _extract_priority_list(data)
+    result["multi_mode"] = _extract_multi_mode(data)
+
     det = data.get("detection")
-    if not isinstance(det, dict):
-        return None, cfg_path
+    if isinstance(det, dict):
+        raw_model = det.get("model")
+        if raw_model is not None and str(raw_model).strip() != "":
+            model_p = Path(os.path.expandvars(str(raw_model))).expanduser()
+            if not model_p.is_absolute():
+                model_p = (cfg_path.parent / model_p).resolve()
+            else:
+                model_p = model_p.resolve()
+            result["model_path"] = str(model_p)
 
-    raw_model = det.get("model")
-    if raw_model is None or str(raw_model).strip() == "":
-        return None, cfg_path
-
-    model_p = Path(os.path.expandvars(str(raw_model))).expanduser()
-    if not model_p.is_absolute():
-        model_p = (cfg_path.parent / model_p).resolve()
-    else:
-        model_p = model_p.resolve()
-
-    return str(model_p), cfg_path
+    return result
 
 
 def parse_args() -> argparse.Namespace:
@@ -193,6 +240,16 @@ def parse_args() -> argparse.Namespace:
         "-m",
         default=None,
         help="path to model file or OpenVINO model directory (overrides detection.model in config)",
+    )
+    parser.add_argument(
+        "--multi-mode",
+        choices=["combine", "copy_each", "single"],
+        default=None,
+        help=(
+            "how multiple detected classes are output in priority order: "
+            "combine ('a+b' folder), copy_each (copy to each class folder), "
+            f"or single (top priority only; default: {DEFAULT_MULTI_MODE})"
+        ),
     )
     parser.add_argument(
         "--conf",
@@ -331,14 +388,55 @@ def build_backend(backend_name: str, args: argparse.Namespace, model_path: str):
 
 # --- CLASSIFICATION & PATH HELPERS ---
 
-def pick_primary(detected_classes: set[str]) -> str:
-    """Choose the highest-priority detected class, or 'empty_or_unknown' if none."""
+def _build_priority_rank(priority_list: list[str] | None) -> dict[str, int]:
+    """Build case-insensitive priority ranking map from config or default list."""
+    ordered = priority_list if priority_list else PRIORITY
+    return {str(name).strip().lower(): idx for idx, name in enumerate(ordered) if str(name).strip()}
+
+
+def _sanitise_category(name: str) -> str:
+    cleaned = _SAFE_CATEGORY_RE.sub("_", str(name).strip()).strip()
+    return cleaned or "unclassified"
+
+
+def rank_detected_classes(
+    detected_classes: set[str],
+    rank_map: dict[str, int] | None = None,
+) -> list[str]:
+    """Return detected classes sorted by priority rank (lowest index = highest priority)."""
     if not detected_classes:
-        return "empty_or_unknown"
-    return min(
-        detected_classes,
-        key=lambda name: (PRIORITY_RANK.get(name, len(PRIORITY_RANK)), name),
+        return []
+    ranks = rank_map if rank_map is not None else PRIORITY_RANK
+    fallback_idx = len(ranks)
+    return sorted(
+        {str(c).strip() for c in detected_classes if str(c).strip()},
+        key=lambda name: (ranks.get(name.lower(), fallback_idx), name.lower()),
     )
+
+
+def resolve_output_categories(
+    detected_classes: set[str],
+    multi_mode: str = DEFAULT_MULTI_MODE,
+    rank_map: dict[str, int] | None = None,
+) -> list[str]:
+    """
+    Resolve one or more output category folder names in priority order:
+    - `combine`: `["person+car"]` (or single class name when 1 class detected)
+    - `copy_each`: `["person", "car"]` in priority order
+    - `single`: `["person"]` (highest-priority class only)
+    - empty: `["empty_or_unknown"]`
+    """
+    ordered = rank_detected_classes(detected_classes, rank_map=rank_map)
+    if not ordered:
+        return ["empty_or_unknown"]
+
+    mode = (multi_mode or DEFAULT_MULTI_MODE).lower()
+    if mode == "copy_each":
+        return [_sanitise_category(c) for c in ordered]
+    if mode == "single":
+        return [_sanitise_category(ordered[0])]
+    # Default: "combine"
+    return ["+".join(_sanitise_category(c) for c in ordered)]
 
 
 def is_within(path: str, parent: str) -> bool:
@@ -565,10 +663,15 @@ def main() -> int:
         return 2
 
     try:
-        cfg_model_path, cfg_used = load_config_model(args.config)
+        cfg_data = load_config_settings(args.config)
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+    cfg_model_path = cfg_data["model_path"]
+    cfg_used = cfg_data["config_path"]
+    rank_map = _build_priority_rank(cfg_data["priority"])
+    multi_mode = args.multi_mode or cfg_data["multi_mode"] or DEFAULT_MULTI_MODE
 
     model_source = "cli"
     if args.model is not None and str(args.model).strip() != "":
@@ -609,7 +712,7 @@ def main() -> int:
 
     print(
         f"--> Selected backend '{backend_name}' (requested: '{args.backend}') "
-        f"with model [{model_source}]: {model_path}"
+        f"with model [{model_source}]: {model_path} (multi_mode={multi_mode})"
     )
 
     try:
@@ -698,27 +801,35 @@ def main() -> int:
 
             if detected_classes:
                 images_with_detections += 1
-                primary_class = pick_primary(detected_classes)
-            else:
-                primary_class = "empty_or_unknown"
-
-            class_counts[primary_class] += 1
-            target_folder = os.path.join(output_root, primary_class)
-            dest_path = resolve_unique_destination(
-                make_destination(img_path, source_dir, target_folder)
+            categories = resolve_output_categories(
+                detected_classes=detected_classes,
+                multi_mode=multi_mode,
+                rank_map=rank_map,
             )
 
-            if args.dry_run:
-                print(f"\n[dry-run] {img_path} -> {dest_path}")
-            else:
-                try:
-                    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-                    shutil.copy2(img_path, dest_path)
-                except Exception as exc:
-                    copy_fail_count += 1
-                    print(f"\n[copy-fail] {img_path}: {exc}", file=sys.stderr)
-                    safe_log_failure(log_path, "copy", img_path, str(exc))
-                    continue
+            any_copied = False
+            for cat_name in categories:
+                target_folder = os.path.join(output_root, cat_name)
+                dest_path = resolve_unique_destination(
+                    make_destination(img_path, source_dir, target_folder)
+                )
+                if args.dry_run:
+                    print(f"\n[dry-run] {img_path} -> {dest_path}")
+                    class_counts[cat_name] += 1
+                    any_copied = True
+                else:
+                    try:
+                        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                        shutil.copy2(img_path, dest_path)
+                        class_counts[cat_name] += 1
+                        any_copied = True
+                    except Exception as exc:
+                        copy_fail_count += 1
+                        print(f"\n[copy-fail] {img_path} -> {dest_path}: {exc}", file=sys.stderr)
+                        safe_log_failure(log_path, "copy", img_path, str(exc))
+
+            if not any_copied:
+                continue
 
             if time.time() - last_update > 0.5:
                 top_classes = ", ".join(
@@ -752,6 +863,7 @@ def main() -> int:
                 f.write(f"Backend: {backend_name} (requested: {args.backend})\n")
                 f.write(f"Device: {args.device if backend_name == 'ov' else 'default'}\n")
                 f.write(f"Model: {model_path} (source: {model_source})\n")
+                f.write(f"Multi-Category Mode: {multi_mode}\n")
                 f.write(f"Input Directory: {source_dir}\n")
                 f.write(f"Output Directory: {output_root}\n")
                 f.write(f"Total Images Scanned: {total_scanned}\n")
