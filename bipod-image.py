@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import csv
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -101,13 +101,10 @@ def _resolve_tzinfo(tz_spec: str | None):
         return ZoneInfo(spec)
     except Exception:
         pass
-    # Handle common POSIX TZ strings such as NZST-12NZDT,M9.5.0,M4.1.0/3
     m = re.match(r"^[A-Za-z_]+([+-]?\d+(?::\d+)?)", spec)
     if m:
         try:
             hours = float(m.group(1).split(":")[0])
-            # POSIX sign is inverted relative to UTC offset (e.g. NZST-12 => UTC+12)
-            from datetime import timedelta
             return timezone(timedelta(hours=-hours))
         except Exception:
             pass
@@ -170,14 +167,31 @@ def _extract_multi_mode(data: dict) -> str | None:
     return None
 
 
+def _extract_int_setting(data: dict, keys: tuple[str, ...]) -> int | None:
+    sections = [
+        data.get("detection") if isinstance(data.get("detection"), dict) else {},
+        data.get("sorting") if isinstance(data.get("sorting"), dict) else {},
+        data,
+    ]
+    for sec in sections:
+        for key in keys:
+            val = sec.get(key)
+            if val is not None and str(val).strip() != "":
+                return int(val)
+    return None
+
+
 def load_config_settings(config_arg: str | None) -> dict:
-    """Load model, confidence, class filters, timezone, priority, and forensics from YAML."""
+    """Load model, confidence, tile_size, class filters, timezone, priority, and forensics from YAML."""
     result = {
         "model_path": None,
         "config_path": None,
         "priority": None,
         "multi_mode": None,
         "confidence": None,
+        "tile_size": None,
+        "tile_overlap": None,
+        "tile_threshold": None,
         "classes": set(),
         "exclude": set(),
         "timezone": None,
@@ -205,12 +219,14 @@ def load_config_settings(config_arg: str | None) -> dict:
     result["config_path"] = cfg_path
     result["priority"] = _extract_priority_list(data)
     result["multi_mode"] = _extract_multi_mode(data)
+    result["tile_size"] = _extract_int_setting(data, ("tile_size", "tile_wh"))
+    result["tile_overlap"] = _extract_int_setting(data, ("tile_overlap",))
+    result["tile_threshold"] = _extract_int_setting(data, ("tile_threshold",))
     result["timezone"] = data.get("timezone")
 
     if isinstance(data.get("forensics"), dict):
         result["forensics"] = dict(data["forensics"])
 
-    # Class allow/exclude lists (top-level or nested under detection)
     classes = _normalize_class_set(data.get("classes"))
     exclude = _normalize_class_set(data.get("exclude"))
 
@@ -291,6 +307,24 @@ def parse_args() -> argparse.Namespace:
         help=f"detection tiling/resize mode (default: {DEFAULT_MODE})",
     )
     parser.add_argument(
+        "--tile-size",
+        type=int,
+        default=None,
+        help=f"tile width/height in pixels (default: config or {DEFAULT_TILE_SIZE})",
+    )
+    parser.add_argument(
+        "--tile-overlap",
+        type=int,
+        default=None,
+        help=f"overlap between adjacent tiles in pixels (default: config or {DEFAULT_TILE_OVERLAP})",
+    )
+    parser.add_argument(
+        "--tile-threshold",
+        type=int,
+        default=None,
+        help=f"long-edge pixel threshold for tiling (default: config or {DEFAULT_TILE_THRESHOLD})",
+    )
+    parser.add_argument(
         "--device",
         default=DEFAULT_DEVICE,
         help=f"device selector for OpenVINO backend (default: {DEFAULT_DEVICE})",
@@ -349,7 +383,7 @@ def resolve_backend(requested: str, model_path: str) -> str:
     )
 
 
-def build_backend(backend_name: str, args: argparse.Namespace, model_path: str):
+def build_backend(backend_name: str, args: argparse.Namespace, model_path: str, tile_size: int):
     if backend_name == "rtx":
         from backends.rtx_rfdetr import RtxRfdetrBackend
         return RtxRfdetrBackend(model_path=model_path)
@@ -358,7 +392,7 @@ def build_backend(backend_name: str, args: argparse.Namespace, model_path: str):
         return OvYoloBackend(model_path=model_path, device=args.device)
     if backend_name == "rknn":
         from backends.rknn_yolo import RknnYoloBackend
-        return RknnYoloBackend(model_path=model_path, input_size=DEFAULT_TILE_SIZE)
+        return RknnYoloBackend(model_path=model_path, input_size=tile_size)
     raise ValueError(f"Unsupported backend: {backend_name}")
 
 
@@ -379,7 +413,6 @@ def filter_classes(
     allowed: set[str],
     excluded: set[str],
 ) -> set[str]:
-    """Filter raw detected class names using config `classes` (allowlist) and `exclude`."""
     out: set[str] = set()
     for cls in detected:
         low = cls.strip().lower()
@@ -440,7 +473,6 @@ def apply_forensic_sort_stamp(
     forensics_cfg: dict,
     manifest_records: list[dict],
 ) -> None:
-    """Optionally record SHA-256 hash and provenance stamp for a sorted output image."""
     if not forensics_cfg or not bool(forensics_cfg.get("enabled", False)):
         return
     if not bool(forensics_cfg.get("sort_enabled", False)):
@@ -628,9 +660,10 @@ def run_detection_pipeline(
     slicer: sv.InferenceSlicer,
     conf_thresh: float,
     mode: str,
+    tile_threshold: int,
 ) -> set[str]:
     prepared_img, long_edge = clamp_long_edge(img, DEFAULT_MAX_EDGE)
-    can_tile = long_edge >= DEFAULT_TILE_THRESHOLD
+    can_tile = long_edge >= tile_threshold
 
     if mode == "resize":
         dets = detector.predict_bgr(prepared_img, conf_thresh)
@@ -668,6 +701,26 @@ def main() -> int:
     )
     if not 0.0 <= conf_thresh <= 1.0:
         print("Error: confidence threshold must be between 0.0 and 1.0.", file=sys.stderr)
+        return 2
+
+    tile_size = args.tile_size if args.tile_size is not None else (
+        cfg_data["tile_size"] if cfg_data["tile_size"] is not None else DEFAULT_TILE_SIZE
+    )
+    tile_overlap = args.tile_overlap if args.tile_overlap is not None else (
+        cfg_data["tile_overlap"] if cfg_data["tile_overlap"] is not None else DEFAULT_TILE_OVERLAP
+    )
+    tile_threshold = args.tile_threshold if args.tile_threshold is not None else (
+        cfg_data["tile_threshold"] if cfg_data["tile_threshold"] is not None else DEFAULT_TILE_THRESHOLD
+    )
+
+    if tile_size <= 0:
+        print("Error: tile_size must be positive.", file=sys.stderr)
+        return 2
+    if tile_threshold < 0:
+        print("Error: tile_threshold must be >= 0.", file=sys.stderr)
+        return 2
+    if not 0 <= tile_overlap < tile_size:
+        print("Error: tile_overlap must be >= 0 and smaller than tile_size.", file=sys.stderr)
         return 2
 
     cfg_model_path = cfg_data["model_path"]
@@ -718,20 +771,20 @@ def main() -> int:
 
     print(
         f"--> Backend '{backend_name}' | model [{model_source}]: {model_path} "
-        f"| conf={conf_thresh:.2f} | multi_mode={multi_mode}"
+        f"| tile_size={tile_size} | conf={conf_thresh:.2f} | multi_mode={multi_mode}"
     )
 
     detector = None
     try:
-        detector = build_backend(backend_name, args, model_path)
+        detector = build_backend(backend_name, args, model_path, tile_size=tile_size)
     except Exception as exc:
         print(f"Error: could not initialize '{backend_name}' backend: {exc}", file=sys.stderr)
         return 1
 
     slicer = sv.InferenceSlicer(
         callback=lambda tile_bgr: detector.predict_bgr(tile_bgr, conf_thresh),
-        slice_wh=(DEFAULT_TILE_SIZE, DEFAULT_TILE_SIZE),
-        overlap_wh=(DEFAULT_TILE_OVERLAP, DEFAULT_TILE_OVERLAP),
+        slice_wh=(tile_size, tile_size),
+        overlap_wh=(tile_overlap, tile_overlap),
         overlap_filter=sv.OverlapFilter.NON_MAX_SUPPRESSION,
     )
 
@@ -790,6 +843,7 @@ def main() -> int:
                     slicer=slicer,
                     conf_thresh=conf_thresh,
                     mode=args.mode,
+                    tile_threshold=tile_threshold,
                 )
                 detected_classes = filter_classes(raw_classes, allowed_classes, excluded_classes)
             except Exception as exc:
@@ -879,6 +933,7 @@ def main() -> int:
                 f.write(f"Backend: {backend_name} (requested: {args.backend})\n")
                 f.write(f"Device: {args.device if backend_name == 'ov' else 'default'}\n")
                 f.write(f"Model: {model_path} (source: {model_source})\n")
+                f.write(f"Tile Size: {tile_size}\n")
                 f.write(f"Confidence Threshold: {conf_thresh}\n")
                 f.write(f"Multi-Category Mode: {multi_mode}\n")
                 f.write(f"Input Directory: {source_dir}\n")
