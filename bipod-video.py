@@ -330,6 +330,15 @@ def build_backend(backend_name: str, model_path: str, args):
     if backend_name == "rknn":
         from backends.rknn_yolo import RknnYoloBackend
         return RknnYoloBackend(model_path=model_path, input_size=args.tile_size)
+    if backend_name == "vulkan":
+        from backends.vulkan_yolo import VulkanYoloBackend
+        input_size = int(getattr(args, "tile_size", 640) or 640)
+        gpu_index = int(getattr(args, "gpu_index", 0) or 0)
+        return VulkanYoloBackend(
+            model_path=model_path,
+            input_size=input_size,
+            gpu_index=gpu_index,
+        )
     raise ValueError(f"Unsupported backend: {backend_name}")
 
 
