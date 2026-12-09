@@ -1406,4 +1406,7 @@ __all__ = [
     "make_event_id", "generate_event_id",
     # CLI
     "add_forensic_args",
+      # Extraction / verification
+    "extract_jpeg_metadata_bytes",
+    "verify_jpeg_snapshot",
 ]
