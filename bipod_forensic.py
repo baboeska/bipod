@@ -73,6 +73,7 @@ class ForensicConfig:
     Unified forensic config. Field names follow bipod_forensic.py; aliases
     exist for forensics.py-style access (sha256_snapshot_enabled etc.).
     """
+    origin: dict = field(default_factory=dict)
     watermark_enabled: bool = True
     watermark_position: str = "bottom_left"   # bottom_left/right, top_left/right, center
     watermark_compact: str | bool = "auto"    # "auto", True, False, "small", "large"
@@ -147,7 +148,11 @@ class ForensicConfig:
         except (TypeError, ValueError):
             font_scale = 0.0
 
+        origin_raw = forensic.get("origin")
+        origin_dict: dict = dict(origin_raw) if isinstance(origin_raw, Mapping) else {}
+
         return cls(
+            origin=origin_dict,
             watermark_enabled=bool(forensic.get("watermark_enabled", True)),
             watermark_position=pos,
             watermark_compact=compact,
