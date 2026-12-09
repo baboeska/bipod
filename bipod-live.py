@@ -177,6 +177,12 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ValueError(f"Camera {name!r} confidence must be >0 and <=1")
         if "interval" in item and float(item["interval"]) <= 0:
             raise ValueError(f"Camera {name!r} interval must be >0")
+        if "frame_mode" in item and item["frame_mode"] is not None:
+            fm = str(item["frame_mode"]).strip().lower()
+            if fm not in {"auto", "resize", "tile"}:
+                raise ValueError(f"Camera {name!r} frame_mode must be one of: auto, resize, tile")
+        if "auto_max" in item and item["auto_max"] is not None and int(item["auto_max"]) < 0:
+            raise ValueError(f"Camera {name!r} auto_max must be >=0")
         for list_key in ("classes", "exclude", "exclude_classes"):
             if list_key in item and item[list_key] is not None and not isinstance(item[list_key], list):
                 raise ValueError(f"Camera {name!r} {list_key} must be a YAML list")
@@ -221,6 +227,12 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ValueError("detection.interval must be >0")
     if int(detection.get("imgsz", 640)) <= 0:
         raise ValueError("detection.imgsz must be >0")
+    if "frame_mode" in detection and detection["frame_mode"] is not None:
+        dfm = str(detection["frame_mode"]).strip().lower()
+        if dfm not in {"auto", "resize", "tile"}:
+            raise ValueError("detection.frame_mode must be one of: auto, resize, tile")
+    if "auto_max" in detection and detection["auto_max"] is not None and int(detection["auto_max"]) < 0:
+        raise ValueError("detection.auto_max must be >=0")
     overlap = int(detection.get("tile_overlap", 128))
     tile = int(detection.get("tile_size", 640))
     if tile > 0 and not 0 <= overlap < tile:
@@ -716,6 +728,69 @@ def camera_process(
         put_latest(status, (name, generation, "stopped", ""))
 
 
+VALID_FRAME_MODES = {"auto", "resize", "tile"}
+
+
+def _normalize_frame_mode(raw: Any, default: str = "auto") -> str:
+    val = str(raw if raw is not None else default).strip().lower()
+    return val if val in VALID_FRAME_MODES else default
+
+
+def _prepare_inference_batches(
+    frame: np.ndarray,
+    frame_mode: str,
+    imgsz: int,
+    tile_size: int,
+    tile_overlap: int,
+    auto_max: int = 0,
+) -> list[tuple[int, int, float, float, np.ndarray]]:
+    """Return `(ox, oy, scale_x, scale_y, img_bgr)` batches for `detector.predict_bgr`."""
+    orig_h, orig_w = frame.shape[:2]
+    mode = _normalize_frame_mode(frame_mode, "auto")
+    target_sz = max(32, int(imgsz)) if int(imgsz) > 0 else 640
+    t_size = int(tile_size)
+    t_overlap = max(0, int(tile_overlap))
+    max_dim_cap = max(0, int(auto_max))
+
+    work_frame = frame
+    cap_scale_x = 1.0
+    cap_scale_y = 1.0
+
+    # In auto mode, cap oversized frames (e.g. 4K) to auto_max before tiling/resizing.
+    if mode == "auto" and max_dim_cap > 0:
+        largest = max(orig_w, orig_h)
+        if largest > max_dim_cap:
+            ratio = float(max_dim_cap) / float(largest)
+            capped_w = max(32, int(round(orig_w * ratio)))
+            capped_h = max(32, int(round(orig_h * ratio)))
+            work_frame = cv2.resize(frame, (capped_w, capped_h), interpolation=cv2.INTER_AREA)
+            cap_scale_x = float(orig_w) / float(capped_w)
+            cap_scale_y = float(orig_h) / float(capped_h)
+
+    wh, ww = work_frame.shape[:2]
+
+    if mode == "tile":
+        use_tile = t_size > 0
+    elif mode == "resize":
+        use_tile = False
+    else:  # auto
+        use_tile = t_size > 0 and (wh > t_size or ww > t_size)
+
+    if use_tile:
+        return [
+            (ox, oy, cap_scale_x, cap_scale_y, tile)
+            for ox, oy, tile in make_tiles(work_frame, t_size, t_overlap)
+        ]
+
+    if mode == "resize" or (wh != target_sz or ww != target_sz):
+        interp = cv2.INTER_AREA if (target_sz < ww or target_sz < wh) else cv2.INTER_LINEAR
+        resized = cv2.resize(work_frame, (target_sz, target_sz), interpolation=interp)
+        sx = (float(ww) / float(target_sz)) * cap_scale_x
+        sy = (float(wh) / float(target_sz)) * cap_scale_y
+        return [(0, 0, sx, sy, resized)]
+
+    return [(0, 0, cap_scale_x, cap_scale_y, work_frame)]
+
 def make_tiles(frame: np.ndarray, tile_size: int, overlap: int):
     h, w = frame.shape[:2]
     if tile_size <= 0 or (h <= tile_size and w <= tile_size):
@@ -1159,6 +1234,12 @@ def inference_process(
                 conf_floor,
                 float(cam_det.get("confidence", det_cfg.get("confidence", 0.4))),
             )
+            default_frame_mode = _normalize_frame_mode(det_cfg.get("frame_mode"), "auto")
+            frame_mode = _normalize_frame_mode(cam_det.get("frame_mode"), default_frame_mode)
+            default_auto_max = max(0, int(det_cfg.get("auto_max", 0) or 0))
+            auto_max = max(0, int(cam_det.get("auto_max", default_auto_max) or 0))
+            default_imgsz = int(det_cfg.get("imgsz", 640))
+            imgsz = int(cam_det.get("imgsz", default_imgsz))
             tile_size = int(cam_det.get("tile_size", default_tile_size))
             tile_overlap = int(cam_det.get("tile_overlap", det_cfg.get("tile_overlap", 128)))
 
@@ -1188,12 +1269,23 @@ def inference_process(
                 )
 
             boxes, scores, classes, class_names_list = [], [], [], []
-            for ox, oy, tile in make_tiles(frame, tile_size, tile_overlap):
-                tile_det = detector.predict_bgr(tile, conf_thresh)
+            batches = _prepare_inference_batches(
+                frame=frame,
+                frame_mode=frame_mode,
+                imgsz=imgsz,
+                tile_size=tile_size,
+                tile_overlap=tile_overlap,
+                auto_max=auto_max,
+            )
+            for ox, oy, sx, sy, batch_img in batches:
+                tile_det = detector.predict_bgr(batch_img, conf_thresh)
                 if tile_det is None or len(tile_det) == 0:
                     continue
 
                 xy = np.asarray(tile_det.xyxy, dtype=np.float32).copy()
+                if sx != 1.0 or sy != 1.0:
+                    xy[:, [0, 2]] *= sx
+                    xy[:, [1, 3]] *= sy
                 xy[:, [0, 2]] += ox
                 xy[:, [1, 3]] += oy
                 confs = (
@@ -2441,7 +2533,7 @@ class Supervisor:
             name: {
                 k: v
                 for k, v in item.items()
-                if k in ("confidence", "interval", "tile_size", "tile_overlap", "imgsz", "classes", "exclude", "exclude_classes")
+                if k in ("confidence", "interval", "frame_mode", "auto_max", "tile_size", "tile_overlap", "imgsz", "classes", "exclude", "exclude_classes")
             }
             for name, item in cfg["cameras"].items()
         }
@@ -3109,7 +3201,7 @@ def run_self_test() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=f"Bipod Live v{VERSION} supervised event recorder")
-    parser.add_argument("-c", "--config", default="bipod-config.yaml")
+    parser.add_argument("-c", "--config", default="bipod-live-config.yaml")
     parser.add_argument("--backend", choices=["auto", "ov", "rtx", "rknn"], default=None, help="override detection.backend")
     parser.add_argument("--check-config", action="store_true", help="validate config and model path then exit")
     parser.add_argument("--self-test", action="store_true", help="run built-in reliability self-tests then exit")
