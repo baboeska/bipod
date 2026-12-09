@@ -219,8 +219,14 @@ Outputs may include:
 
 Windows: Open Command prompt, type autoinstall_bipod.bat press enter, wait.
 ```bash
+autoinstall_bipod.bat
 ./install-bipod.sh
+```
+
+Activate VENV
+```
 source bipod-env/bin/activate
+call bipod-env\Scripts\activate
 ```
 
 ---
