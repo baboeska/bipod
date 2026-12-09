@@ -11,7 +11,9 @@ For most users, getting started requires only three things:
 Everything else can be adjusted later.
 
 
-Note: bipod-image.py and bipod-video.py take some variables from the file to ensure ease of user operations.
+#Note: bipod-image.py and bipod-video.py take some variables from the file to ensure ease of user operations.
+
+You may desire to supply your own program flags for operations.
 
 ---
 
