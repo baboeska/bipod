@@ -114,7 +114,7 @@ class ForensicConfig:
     def from_dict(cls, raw: Mapping[str, Any] | None) -> "ForensicConfig":
         if not raw or not isinstance(raw, Mapping):
             return cls()
-        forensic = raw.get("forensic", raw)
+        forensic = raw.get("forensic") or raw.get("forensics") or raw
         if not isinstance(forensic, Mapping):
             return cls()
 
