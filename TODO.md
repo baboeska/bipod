@@ -3,7 +3,7 @@
 
 # Live
 
-Meshcore/Reticulum notifications per camera, exclusions, inclusions, etc. Ideally time schedule.
+Meshcore/Reticulum notifications per camera, exclusions, inclusions, etc. Ideally time schedule. Get time from meshtastic/meshcore gps?
 
 Choice of jpg or video, OR jpg and video recording of tracked objects to folder, with jpeg grabbed at camera resolution at highest confidence of track. Burst mode?
 
