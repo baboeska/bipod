@@ -1,41 +1,72 @@
-# To do and bugs and speculative:
+# 📋 Bipod Roadmap: Bugs, Features & UX
 
+---
 
-# Live
+## 🔴 Bipod Live (`bipod-live`)
 
-Meshcore/Reticulum notifications per camera, exclusions, inclusions, etc. Ideally time schedule. Get time from meshtastic/meshcore gps?
+### Stability, Storage & Core Reliability
+- [ ] **Fix dynamic camera resolution glitch:** Lock inference engine to initial input resolution once running; if camera output resolution changes, cleanly restart `bipod-live` afterward for unattended operation.
+- [ ] **Audit inference restart criteria & input filters:** Double-check edge cases that trigger unnecessary engine restarts or drop valid frames.
+- [ ] **Fix self-test failure on synthetic junk frame:** Cosmetic fix so startup self-tests pass cleanly without false-alarm noise.
+- [ ] **Decouple timelapse storage limit from event detection:** Ensure hitting the timelapse disk quota doesn't silently halt video event detection.
+- [ ] **Verify surgical auto-deletion of old data:** Confirm retention cleanup targets only expired files safely (requires valid system clock via NTP/RTC).
+- [ ] **Design/refine junk filter:** Reduce false-positive detections and noisy triggers.
 
-Choice of jpg or video, OR jpg and video recording of tracked objects to folder, with jpeg grabbed at camera resolution at highest confidence of track. Burst mode?
+### Recording & Capture Modes
+- [ ] **Flexible detection output (`jpg`, `video`, or `both`):** Allow saving tracked objects as still JPEGs, video clips, or both into the detection folder.
+- [ ] **Peak-confidence native snapshot:** Grab a full camera-resolution JPEG at the exact frame of highest tracking confidence (both standalone and alongside video clips).
+- [ ] **Burst capture mode:** Add option to capture a rapid burst of frames around peak detection confidence.
 
-Improve reliability, known glitch re changing camera resolution on the fly. Once a model starts churning just let it churn at that res. If camera output res changed, restart bipod-live after. Unattended operation. Double check inference engine restart criteria and filters re input.
+### Notifications & Off-Grid Comms
+- [ ] **MeshCore / Reticulum notifications:** Add per-camera notification routing with class inclusions/exclusions and time schedules.
+- [ ] **GPS time sync via Meshtastic / MeshCore:** Pull accurate timestamps from connected LoRa/mesh GPS hardware when offline.
+- [ ] **Additional alert channels:** Explore Email, SMS, Telegram, and Signal notifications for object detections.
+- [ ] **Cloud upload & low-bandwidth mode:** Support uploading detections to cloud storage, with a bandwidth-limited text-only or peak-confidence snapshot mode.
 
-Think about junk filter.
+---
 
-Timelapse storage size limit stops video event detecton? Logical due to HDD limit being hit.
+## 🖼️ Bipod Image
+- [x] Feature complete for now.
 
-Ensure auto deletion of old data is working and surgical. Should be fine so long as bipod server has rtc or ntp. Irrelevant edge case re no rtc, don't use nvr software without good time keeping unless you have no other option in which case Linux is safer than Windows and if you use Windows and need a new bios battery for RTC buy it and install it.
+---
 
-Cloud storage upload caapacity for detections etc, perhaps a bandwidth limited text or peak confidence snapshot mode.
+## 🎬 Bipod Video
+- [ ] **Add pause button** to playback controls.
 
-Fix self-test failure on synthetic junk frame, not an actual problem just looks nicer.
+---
 
-Email/SMS/Telegram/Signal notifications of object detection?
+## ⚙️ Inference Backends
+- [ ] **Vulkan support for `bipod-live`:** Enable cross-vendor GPU acceleration (especially for older/non-CUDA cards like RX 580).
+- [ ] **ROCm support:** Evaluate ROCm backend support for compatible AMD GPUs.
+- [ ] **Google Coral Edge TPU support:** Investigate adding Coral USB/M.2 inference backend.
 
-Peak confidence snapshot per tracked object in video?
+---
 
+## 🚀 UX & Installer Improvements (Zero-Venv Launch & Service Setup)
 
-## Bipod Image
+Eliminate manual `venv` activation and streamline x86 setup so users can launch `bipod` as a single command or background NVR service.
 
-Feature complete for now
+### 1. Generate "Zero-Activation" Launchers in Installer
+- [ ] **Linux/macOS launcher (`bipod`):** Have the installer generate an executable wrapper calling `.venv/bin/python` directly with `"$@"` flag passthrough:
+  ```bash
+  #!/usr/bin/env bash
+  SCRIPT_DIR="\$(cd "(dirname "{BASH_SOURCE[0]}")" && pwd)"
+  exec "\$SCRIPT_DIR/.venv/bin/python" "\(SCRIPT_DIR/bipod.py" "\)@"
+  ```
+- [ ] **Global PATH symlink (Linux/macOS):** Optionally symlink `./bipod` to `~/.local/bin/bipod` (or `/usr/local/bin/bipod`) so `bipod` runs from any directory.
+- [ ] **Windows launcher (`bipod.bat`):** Have the installer generate a batch wrapper calling `.venv\Scripts\python.exe` with `%*` flag passthrough:
+  ```bat
+  @echo off
+  "%~dp0.venv\Scripts\python.exe" "%~dp0bipod.py" %*
+  ```
 
+### 2. Upgrade Installer Internals with `uv` (x86 Speed & Python Isolation)
+- [ ] Bootstrap `uv` in the installer script if not already installed.
+- [ ] Use `uv venv --python 3.11` (or target version) to automatically fetch a consistent Python runtime regardless of host OS defaults.
+- [ ] Replace `pip install` with `uv pip install` for fast dependency installation (OpenCV, ONNX Runtime, OpenVINO, etc.).
+- [ ] Split hardware-specific dependencies into optional extras/requirements files (e.g., `openvino`, `onnx`, `rknpu`).
 
-## Bipod Video
-
-Add pause button
-
-
-## BackEnds
-
-Vulkan for Bipod-Live and maybe ROCM for AMD and rare gpu support.
-
-Add Google Coral support?
+### 3. Add Headless Auto-Start / Background Service Option
+- [ ] **Linux (`systemd`):** Add an installer prompt or `--install-service` flag to generate `~/.config/systemd/user/bipod.service` pointing `ExecStart=` to `.venv/bin/python bipod.py` with `Restart=always`.
+- [ ] **Windows:** Add Task Scheduler (`schtasks`) or Startup folder registration for headless auto-start on boot/login.
+- [ ] Update installer completion output to show simple run commands (`bipod --help` or `systemctl --user status bipod`) instead of `source .venv/bin/activate`.
