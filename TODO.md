@@ -2,9 +2,7 @@
 
 ## All
 
-Ensure auto loading of most likely models user has available based on users hardware, os, etc, and included installers, if user does not supply model prompt.
-
-For now, read bipod-config.yaml for a pointer there.
+-
 
 
 ## Bipod Image
