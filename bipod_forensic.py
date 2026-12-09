@@ -841,6 +841,9 @@ def _build_xmp_app1_segment(meta: Mapping[str, Any]) -> bytes:
         ("ProcessorMachine", meta.get("processor_machine", "unknown")),
         ("ProcessorPython", meta.get("processor_python", "unknown")),
         ("SnapshotSHA256", meta.get("snapshot_sha256", "")),
+        ("OriginSite",     meta.get("origin_site", "")),
+        ("OriginOperator", meta.get("origin_operator", "")),
+        ("OriginLocation", meta.get("origin_location", "")),
     ]
     xml_tags = "\n".join(
         f"      <bipod:{tag}>{xml_escape(str(val))}</bipod:{tag}>"
