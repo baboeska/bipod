@@ -11,7 +11,9 @@ Improve reliability, known glitch re changing camera resolution on the fly. Once
 
 Think about junk filter.
 
-Timelapse size limit stops video event detecton
+Timelapse size limit stops video event detecton? Logical due to HDD limit being hit.
+
+Ensure auto deletion of old data is working and surgical.
 
 
 ## Bipod Image
