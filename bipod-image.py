@@ -454,7 +454,7 @@ def resolve_rtx_engine(model_path: str) -> str:
     )
 
 
-def build_backend(backend_name: str, args: argparse.Namespace, model_path: str, tile_size: int):
+def build_backend(backend_name: str, model_path: str, args):
     if backend_name == "rtx":
         from backends.rtx_rfdetr import RtxRfdetrBackend
         return RtxRfdetrBackend(model_path=model_path)
@@ -463,7 +463,16 @@ def build_backend(backend_name: str, args: argparse.Namespace, model_path: str, 
         return OvYoloBackend(model_path=model_path, device=args.device)
     if backend_name == "rknn":
         from backends.rknn_yolo import RknnYoloBackend
-        return RknnYoloBackend(model_path=model_path, input_size=tile_size)
+        return RknnYoloBackend(model_path=model_path, input_size=args.tile_size)
+    if backend_name == "vulkan":
+        from backends.vulkan_yolo import VulkanYoloBackend
+        input_size = int(getattr(args, "tile_size", 640) or 640)
+        gpu_index = int(getattr(args, "gpu_index", 0) or 0)
+        return VulkanYoloBackend(
+            model_path=model_path,
+            input_size=input_size,
+            gpu_index=gpu_index,
+        )
     raise ValueError(f"Unsupported backend: {backend_name}")
 
 
