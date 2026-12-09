@@ -23,10 +23,16 @@ UTC time zone?
 
 UTC time zone?
 
-Meshtastic/Meshcore/Reticulum notifications per camera, exclusions, inclusions, etc. Ideally time schedule.
+Meshcore/Reticulum notifications per camera, exclusions, inclusions, etc. Ideally time schedule.
 
 Choice of jpg or video, OR jpg and video recording of tracked objects to folder, with jpeg grabbed at camera resolution at highest confidence of track. Burst mode?
 
 Improve reliability, known glitch re changing camera resolution on the fly. Once a model starts churning just let it churn at that res. Unattended operation.
 
+Think about junk filter.
+
 Timelapse size limit stops video event detecton
+
+# Done
+
+All apps now load model data from bipod-config.yaml unless user overrides with -m "model" flag.
