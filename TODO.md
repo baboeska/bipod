@@ -15,6 +15,8 @@ Timelapse size limit stops video event detecton? Logical due to HDD limit being 
 
 Ensure auto deletion of old data is working and surgical.
 
+Cloud storage upload caapacity for detections, perhaps a bandwidth limited text or peak confidence snapshot mode.
+
 
 ## Bipod Image
 
