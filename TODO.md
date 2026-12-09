@@ -22,7 +22,7 @@ Fix self-test failure on synthetic junk frame, not an actual problem just looks 
 
 ## Bipod Image
 
-Feature complete for now
+Feature complete for now. Advice: If used for evidentiary purposes please find original pre-processed file and supply that.
 
 
 ## Bipod Video
