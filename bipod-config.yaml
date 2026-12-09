@@ -272,6 +272,10 @@ forensics:
   write_sidecar: true
   sample_frame_hashes: true
   hmac_key_env: "BIPOD_FORENSIC_HMAC_KEY"
+  jpeg_quality: 92
+  sha256:
+    snapshot_hash_enabled: true                     # logged in events.csv
+    source_video_hash_enabled: false                # embedded in XMP + logged in CSVs
 
   origin:
     site: ""
