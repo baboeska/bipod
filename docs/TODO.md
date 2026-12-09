@@ -34,6 +34,6 @@ Add pause button
 
 ## BackEnds
 
-Add Direct_ML and Vulkan and maybe ROCM for AMD and rare gpu support.
+Vulkan for Bipod-Live and maybe ROCM for AMD and rare gpu support.
 
 Add Google Coral support?
