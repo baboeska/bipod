@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Bipod Forensic Provenance Module (Unified)
+Bipod Forensic Provenance Module (Unified + MP4 Chain)
 
-Zero-recompression forensic provenance for exported Bipod JPEG snapshots.
-Merges bipod_forensic.py and forensics.py with a single coherent API.
+Zero-recompression forensic provenance for exported Bipod JPEG snapshots and
+tamper-evident sidecar manifests/ledgers for recorded MP4 videos, while
+preserving full backward compatibility with existing Bipod tools.
 
 Public entry points:
   - load_bipod_config() / ForensicConfig.from_dict() / .from_args()
@@ -11,12 +12,16 @@ Public entry points:
   - build_video_provenance() / compute_file_sha256()
   - apply_forensic_watermark()
   - inject_jpeg_metadata_bytes()  (lossless, direct JPEG byte injection)
-  - export_forensic_snapshot()   (recommended primary pipeline)
-  - process_snapshot_with_forensics()  (backward-compat wrapper)
+  - extract_jpeg_metadata_bytes() / verify_jpeg_snapshot()
+  - export_forensic_snapshot()   (recommended primary JPEG pipeline)
+  - process_snapshot_with_forensics()  (backward-compat JPEG wrapper)
+  - resolve_signing_secret() / sign_manifest_hmac()
+  - sample_video_frame_hashes() / collect_clock_sync_info()
+  - build_video_manifest() / export_video_forensics()
+  - append_forensic_ledger() / process_video_with_forensics()
+  - verify_video_evidence()
   - make_event_id() / generate_event_id()
   - add_forensic_args()  (CLI integration)
-
-Backward-compatible aliases preserve old forensics.py call sites where possible.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import getpass
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -32,6 +38,7 @@ import platform
 import re
 import socket
 import struct
+import subprocess
 import uuid
 from typing import Any, Mapping, Optional, Tuple
 
@@ -61,6 +68,7 @@ XMP_NAMESPACE_URI = "https://github.com/baboeska/bipod-ov/ns/forensic/1.0/"
 XMP_HEADER = b"http://ns.adobe.com/xap/1.0/\x00"
 EXIF_HEADER = b"Exif\x00\x00"
 DEFAULT_CONFIG_FILENAME = "bipod-config.yaml"
+FORENSIC_MANIFEST_VERSION = "1.0"
 
 
 # ---------------------------------------------------------------------------
@@ -88,6 +96,17 @@ class ForensicConfig:
     # Optional extras ported from forensics.py (used only by apply_forensic_watermark)
     watermark_transparency: float = 0.72
     watermark_font_size_scale: float = 0.0   # 0.0 = auto (use bipod_forensic heuristics)
+
+    # Optional MP4 forensic chain settings (all default-safe)
+    videos_enabled: bool = True
+    write_sidecar: bool = True
+    embed_container_metadata: bool = True
+    sample_frame_hashes: bool = True
+    frame_sample_count: int = 8
+    ledger_enabled: bool = True
+    ledger_filename: str = "forensic-ledger.jsonl"
+    hmac_key_env: str = "BIPOD_FORENSIC_HMAC_KEY"
+    hmac_key: Optional[str] = None
 
     # ---- Property aliases (forensics.py compatibility) -------------------
     @property
@@ -151,26 +170,50 @@ class ForensicConfig:
         origin_raw = forensic.get("origin")
         origin_dict: dict = dict(origin_raw) if isinstance(origin_raw, Mapping) else {}
 
+        snap_hash = bool(
+            sha.get(
+                "snapshot_hash_enabled",
+                sha.get("sha256_snapshot_enabled", forensic.get("sha256_snapshot_enabled", True)),
+            )
+        )
+        src_hash = bool(
+            sha.get(
+                "source_video_hash_enabled",
+                sha.get("sha256_source_enabled", forensic.get("sha256_source_enabled", False)),
+            )
+        )
+
+        try:
+            sample_count = max(1, min(128, int(forensic.get("frame_sample_count", 8))))
+        except (TypeError, ValueError):
+            sample_count = 8
+
+        hmac_env = str(forensic.get("hmac_key_env", "BIPOD_FORENSIC_HMAC_KEY")).strip() or "BIPOD_FORENSIC_HMAC_KEY"
+        hmac_raw = forensic.get("hmac_key")
+        hmac_val = str(hmac_raw).strip() if hmac_raw is not None and str(hmac_raw).strip() else None
+
         return cls(
             origin=origin_dict,
             watermark_enabled=bool(forensic.get("watermark_enabled", True)),
             watermark_position=pos,
             watermark_compact=compact,
-            snapshot_hash_enabled=bool(
-                sha.get("snapshot_hash_enabled",
-                        sha.get("sha256_snapshot_enabled",
-                                forensic.get("snapshot_hash_enabled", True)))
-            ),
-            source_video_hash_enabled=bool(
-                sha.get("source_video_hash_enabled",
-                        sha.get("sha256_source_enabled",
-                                forensic.get("source_video_hash_enabled", False)))
-            ),
+            snapshot_hash_enabled=snap_hash,
+            source_video_hash_enabled=src_hash,
             jpeg_quality=max(50, min(100, int(forensic.get("jpeg_quality", 92)))),
             jpeg_metadata_enabled=True,
             processor_metadata_enabled=True,
             watermark_transparency=transparency,
             watermark_font_size_scale=max(0.0, font_scale),
+            videos_enabled=bool(forensic.get("videos_enabled", True)),
+            write_sidecar=bool(forensic.get("write_sidecar", True)),
+            embed_container_metadata=bool(forensic.get("embed_container_metadata", True)),
+            sample_frame_hashes=bool(forensic.get("sample_frame_hashes", True)),
+            frame_sample_count=sample_count,
+            ledger_enabled=bool(forensic.get("ledger_enabled", True)),
+            ledger_filename=str(forensic.get("ledger_filename", "forensic-ledger.jsonl")).strip()
+            or "forensic-ledger.jsonl",
+            hmac_key_env=hmac_env,
+            hmac_key=hmac_val,
         )
 
     @classmethod
@@ -195,6 +238,10 @@ class ForensicConfig:
             )
         except (TypeError, ValueError):
             pass
+        if getattr(args, "forensic_hmac_key_env", None):
+            cfg.hmac_key_env = str(args.forensic_hmac_key_env).strip()
+        if getattr(args, "forensic_no_frame_hashes", False):
+            cfg.sample_frame_hashes = False
         if cfg.watermark_position == "center":
             # bipod_forensic.py has no "center" — map to bottom_left
             cfg.watermark_position = "bottom_left"
@@ -872,7 +919,7 @@ def _build_xmp_app1_segment(meta: Mapping[str, Any]) -> bytes:
         ("ProcessorMachine", meta.get("processor_machine", "unknown")),
         ("ProcessorPython", meta.get("processor_python", "unknown")),
         ("SnapshotSHA256", meta.get("snapshot_sha256", "")),
-        ("OriginSite",     meta.get("origin_site", "")),
+        ("OriginSite", meta.get("origin_site", "")),
         ("OriginOperator", meta.get("origin_operator", "")),
         ("OriginLocation", meta.get("origin_location", "")),
     ]
@@ -914,6 +961,7 @@ def inject_jpeg_metadata_bytes(jpeg_bytes: bytes, meta: Mapping[str, Any]) -> by
         if 2 + 2 + seg_len <= len(jpeg_bytes):
             insert_pos = 2 + 2 + seg_len
     return jpeg_bytes[:insert_pos] + exif_seg + xmp_seg + jpeg_bytes[insert_pos:]
+
 
 # ---------------------------------------------------------------------------
 # Zero-recompression JPEG metadata *extraction* + verification
@@ -990,19 +1038,15 @@ def extract_jpeg_metadata_bytes(jpeg_bytes: bytes) -> dict[str, Any]:
     # --- EXIF UserComment JSON -------------------------------------------
     if exif_payload:
         try:
-            # The UserComment tag (0x9286) payload begins with an 8-byte
-            # character-code header: "ASCII\x00\x00\x00".
             idx = exif_payload.find(b"ASCII\x00\x00\x00")
             if idx >= 0:
                 json_start = exif_payload.find(b"{", idx)
                 if json_start >= 0:
-                    # The JSON is self-delimiting; trim at first NUL.
                     candidate = exif_payload[json_start:].split(b"\x00")[0]
                     result["UserCommentJSON"] = json.loads(
                         candidate.decode("ascii", errors="replace")
                     )
         except Exception:
-            # Malformed UserComment must never break verification
             pass
 
     return result
@@ -1014,18 +1058,6 @@ def verify_jpeg_snapshot(
 ) -> tuple[bool, str]:
     """
     Verify an exported Bipod JPEG snapshot.
-
-    Checks (in order):
-      1. File exists and is a valid JPEG (SOI marker).
-      2. Bipod XMP or EXIF metadata is present.
-      3. If `expected_sha256` is supplied, recomputed file hash matches it.
-      4. If the JPEG embeds a non-empty <bipod:SnapshotSHA256>, it matches.
-
-    `expected_sha256` is meant to come from an external ledger:
-      * bipod-image.py   → sorted_ledger.csv `dest_sha256` column
-      * bipod-video.py   → events.csv `snapshot_sha256` column
-      * bipod-live.py    → SQLite `events.objects` tail or tracks.csv
-
     Returns (ok, message). Message is a single line, human readable.
     """
     p = Path(file_path)
@@ -1043,7 +1075,6 @@ def verify_jpeg_snapshot(
 
     actual_sha = hashlib.sha256(data).hexdigest()
 
-    # External expected hash (from ledger)
     if expected_sha256:
         exp = expected_sha256.strip().lower()
         if exp and exp != actual_sha:
@@ -1052,7 +1083,6 @@ def verify_jpeg_snapshot(
                 f"expected {exp[:16]}… got {actual_sha[:16]}…"
             )
 
-    # Embedded hash (self-consistency)
     embedded = str(meta.get("SnapshotSHA256") or "").strip()
     if embedded and embedded.lower() != actual_sha:
         return False, (
@@ -1060,7 +1090,6 @@ def verify_jpeg_snapshot(
             f"XMP says {embedded[:16]}…, file is {actual_sha[:16]}…"
         )
 
-    # Identity tags — report what we found, don't fail if any are missing
     id_bits = []
     for k in ("ProcessorHostname", "ProcessorUsername", "ProcessorSystem"):
         v = str(meta.get(k) or "").strip()
@@ -1073,6 +1102,544 @@ def verify_jpeg_snapshot(
     id_summary = ", ".join(id_bits) if id_bits else "no identity tags"
 
     return True, f"OK (sha256={actual_sha[:16]}…; {id_summary})"
+
+
+# ---------------------------------------------------------------------------
+# MP4 Forensic Provenance, Frame Sampling, Clock Sync & Chained Ledger
+# ---------------------------------------------------------------------------
+
+def resolve_signing_secret(
+    explicit_secret: Optional[str] = None,
+    env_var: str = "BIPOD_FORENSIC_HMAC_KEY",
+) -> Optional[str]:
+    """Resolve an HMAC signing secret from an explicit value or environment variable."""
+    if explicit_secret is not None and str(explicit_secret).strip():
+        return str(explicit_secret).strip()
+    env_name = str(env_var or "BIPOD_FORENSIC_HMAC_KEY").strip() or "BIPOD_FORENSIC_HMAC_KEY"
+    env_val = os.environ.get(env_name, "").strip()
+    return env_val or None
+
+
+def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def sign_manifest_hmac(manifest: Mapping[str, Any], secret: str) -> str:
+    """Compute a deterministic HMAC-SHA256 over a manifest without its signature field."""
+    unsigned = {k: v for k, v in manifest.items() if k != "hmac_sha256"}
+    mac = hmac.new(secret.encode("utf-8"), _canonical_json_bytes(unsigned), hashlib.sha256)
+    return mac.hexdigest()
+
+
+def collect_clock_sync_info() -> dict[str, Any]:
+    """Collect local/UTC timestamps and best-effort OS time-sync state for court context."""
+    now_local = datetime.now().astimezone()
+    now_utc = datetime.now(timezone.utc)
+    tz_offset = now_local.strftime("%z")
+    if tz_offset and len(tz_offset) == 5:
+        tz_offset = f"{tz_offset[:3]}:{tz_offset[3:]}"
+
+    ntp_status = "unknown"
+    clock_synced: Optional[bool] = None
+
+    if platform.system().lower() == "linux":
+        try:
+            res = subprocess.run(
+                ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            val = res.stdout.strip().lower()
+            if val in {"yes", "true", "1"}:
+                ntp_status = "timedatectl:synchronized"
+                clock_synced = True
+            elif val in {"no", "false", "0"}:
+                ntp_status = "timedatectl:unsynchronized"
+                clock_synced = False
+        except Exception:
+            pass
+
+        if ntp_status == "unknown":
+            for adj_path in ("/etc/adjtime", "/var/lib/chrony/chrony.drift"):
+                if os.path.exists(adj_path):
+                    ntp_status = f"present:{Path(adj_path).name}"
+                    break
+
+    return {
+        "local_iso": now_local.isoformat(timespec="seconds"),
+        "utc_iso": now_utc.isoformat(timespec="seconds"),
+        "timezone_name": now_local.tzname() or "unknown",
+        "timezone_offset": tz_offset or "unknown",
+        "clock_synchronized": clock_synced,
+        "ntp_status": ntp_status,
+    }
+
+
+def sample_video_frame_hashes(
+    video_path: str,
+    sample_count: int = 8,
+) -> dict[str, Any]:
+    """
+    Sample evenly spaced frames across a video (always including first and last
+    readable frames when available) and compute SHA-256 over raw BGR bytes.
+    """
+    target_samples = max(1, min(128, int(sample_count)))
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return {
+            "ok": False,
+            "error": "unable_to_open_video",
+            "frame_count": 0,
+            "fps": 0.0,
+            "width": 0,
+            "height": 0,
+            "duration_sec": 0.0,
+            "samples": [],
+        }
+
+    try:
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+
+        samples: list[dict[str, Any]] = []
+        if total_frames > 0:
+            if total_frames <= target_samples:
+                indices = list(range(total_frames))
+            else:
+                raw_idx = np.linspace(0, total_frames - 1, num=target_samples, dtype=int)
+                indices = sorted({int(i) for i in raw_idx})
+                if indices[0] != 0:
+                    indices = [0] + indices
+                if indices[-1] != total_frames - 1:
+                    indices = indices + [total_frames - 1]
+
+            for idx in indices:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, float(idx))
+                ok, frame = cap.read()
+                if not ok or frame is None or frame.size == 0:
+                    continue
+                if width == 0 or height == 0:
+                    height, width = frame.shape[:2]
+                frame_sha = hashlib.sha256(frame.tobytes()).hexdigest()
+                offset_sec = round(idx / fps, 3) if fps > 0 else None
+                samples.append({
+                    "frame_index": int(idx),
+                    "offset_sec": offset_sec,
+                    "shape": [int(frame.shape[1]), int(frame.shape[0]), int(frame.shape[2] if frame.ndim == 3 else 1)],
+                    "bgr_sha256": frame_sha,
+                })
+        else:
+            idx = 0
+            while len(samples) < target_samples:
+                ok, frame = cap.read()
+                if not ok or frame is None or frame.size == 0:
+                    break
+                if width == 0 or height == 0:
+                    height, width = frame.shape[:2]
+                frame_sha = hashlib.sha256(frame.tobytes()).hexdigest()
+                offset_sec = round(idx / fps, 3) if fps > 0 else None
+                samples.append({
+                    "frame_index": int(idx),
+                    "offset_sec": offset_sec,
+                    "shape": [int(frame.shape[1]), int(frame.shape[0]), int(frame.shape[2] if frame.ndim == 3 else 1)],
+                    "bgr_sha256": frame_sha,
+                })
+                idx += 1
+
+        duration_sec = round(total_frames / fps, 3) if (fps > 0 and total_frames > 0) else None
+        return {
+            "ok": True,
+            "frame_count": total_frames,
+            "fps": round(fps, 3) if fps > 0 else 0.0,
+            "width": width,
+            "height": height,
+            "duration_sec": duration_sec,
+            "samples": samples,
+        }
+    finally:
+        cap.release()
+
+
+def build_video_manifest(
+    video_path: str,
+    *,
+    event_id: Optional[str] = None,
+    camera: str = "",
+    primary_class: str = "",
+    track_id: int = 0,
+    confidence: float = 0.0,
+    started_iso: Optional[str] = None,
+    ended_iso: Optional[str] = None,
+    duration_sec: Optional[float] = None,
+    origin: Optional[Mapping[str, Any]] = None,
+    processor_ctx: Optional[Mapping[str, Any]] = None,
+    sample_frames: bool = True,
+    sample_count: int = 8,
+    signing_secret: Optional[str] = None,
+    key_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build a court-ready forensic provenance manifest for a video file."""
+    p = Path(video_path).resolve()
+    st = p.stat()
+    video_sha256 = compute_file_sha256(str(p))
+    clock_info = collect_clock_sync_info()
+    proc_info = dict(processor_ctx) if processor_ctx else collect_processor_context(
+        backend_name="unknown",
+        model_path="unknown",
+    )
+
+    frame_info = (
+        sample_video_frame_hashes(str(p), sample_count=sample_count)
+        if sample_frames
+        else {
+            "ok": True,
+            "skipped": True,
+            "frame_count": 0,
+            "fps": 0.0,
+            "width": 0,
+            "height": 0,
+            "duration_sec": duration_sec,
+            "samples": [],
+        }
+    )
+
+    orig_dict = dict(origin) if isinstance(origin, Mapping) else {}
+    resolved_event_id = event_id or make_event_id(p.stem, int(track_id or 0), primary_class or "event")
+    effective_duration = duration_sec if duration_sec is not None else frame_info.get("duration_sec")
+
+    manifest: dict[str, Any] = {
+        "schema_version": FORENSIC_MANIFEST_VERSION,
+        "software": proc_info.get("software", BIPOD_SOFTWARE_NAME),
+        "software_version": proc_info.get("software_version", BIPOD_VIDEO_VERSION),
+        "event_id": resolved_event_id,
+        "artifact": {
+            "filename": p.name,
+            "path": str(p),
+            "size_bytes": int(st.st_size),
+            "sha256": video_sha256,
+            "file_mtime_utc": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(timespec="seconds"),
+        },
+        "recording_window": {
+            "started": started_iso or "",
+            "ended": ended_iso or clock_info["local_iso"],
+            "duration_sec": effective_duration,
+        },
+        "detection_summary": {
+            "camera": camera or str(orig_dict.get("camera", "")),
+            "primary_class": primary_class or "",
+            "track_id": int(track_id or 0),
+            "confidence": round(float(confidence or 0.0), 4),
+        },
+        "origin": orig_dict,
+        "clock": clock_info,
+        "processor": proc_info,
+        "media_inspection": frame_info,
+    }
+
+    if signing_secret:
+        manifest["hmac_sha256"] = sign_manifest_hmac(manifest, signing_secret)
+        manifest["hmac_signed"] = True
+        if key_id:
+            manifest["hmac_key_id"] = str(key_id)
+    else:
+        manifest["hmac_sha256"] = ""
+        manifest["hmac_signed"] = False
+
+    return manifest
+
+
+def append_forensic_ledger(
+    ledger_path: str | Path,
+    manifest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """
+    Append a tamper-evident hash-chained entry to a JSONL ledger.
+    Each entry links to `prev_entry_hash` so removing or altering prior
+    records breaks the chain.
+    """
+    lp = Path(ledger_path).resolve()
+    lp.parent.mkdir(parents=True, exist_ok=True)
+
+    prev_hash = "GENESIS"
+    if lp.is_file() and lp.stat().st_size > 0:
+        try:
+            with lp.open("rb") as fh:
+                # Read backwards from end for O(1)-ish tail lookup
+                fh.seek(0, os.SEEK_END)
+                end_pos = fh.tell()
+                scan_start = max(0, end_pos - 65536)
+                fh.seek(scan_start)
+                tail_lines = fh.read().decode("utf-8", errors="replace").splitlines()
+            for line in reversed(tail_lines):
+                line = line.strip()
+                if not line:
+                    continue
+                last_obj = json.loads(line)
+                if isinstance(last_obj, dict) and last_obj.get("entry_hash"):
+                    prev_hash = str(last_obj["entry_hash"])
+                break
+        except Exception:
+            prev_hash = "UNVERIFIED_PRIOR_TAIL"
+
+    artifact = manifest.get("artifact") if isinstance(manifest.get("artifact"), Mapping) else {}
+    rec_win = manifest.get("recording_window") if isinstance(manifest.get("recording_window"), Mapping) else {}
+    det_sum = manifest.get("detection_summary") if isinstance(manifest.get("detection_summary"), Mapping) else {}
+
+    entry: dict[str, Any] = {
+        "recorded_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "prev_entry_hash": prev_hash,
+        "event_id": manifest.get("event_id", ""),
+        "camera": det_sum.get("camera", ""),
+        "filename": artifact.get("filename", ""),
+        "path": artifact.get("path", ""),
+        "size_bytes": artifact.get("size_bytes", 0),
+        "artifact_sha256": artifact.get("sha256", ""),
+        "started": rec_win.get("started", ""),
+        "ended": rec_win.get("ended", ""),
+        "hmac_signed": bool(manifest.get("hmac_signed", False)),
+        "hmac_sha256": manifest.get("hmac_sha256", ""),
+    }
+    entry["entry_hash"] = hashlib.sha256(_canonical_json_bytes(entry)).hexdigest()
+
+    tmp_path = lp.with_name(f".{lp.name}.{os.getpid()}.tmp")
+    existing_bytes = b""
+    if lp.is_file():
+        existing_bytes = lp.read_bytes()
+    new_line = (json.dumps(entry, separators=(",", ":"), ensure_ascii=True) + "\n").encode("utf-8")
+
+    with open(tmp_path, "wb") as out_fh:
+        if existing_bytes:
+            out_fh.write(existing_bytes)
+        out_fh.write(new_line)
+        out_fh.flush()
+        os.fsync(out_fh.fileno())
+    os.replace(tmp_path, lp)
+    return entry
+
+
+def export_video_forensics(
+    video_path: str,
+    *,
+    output_sidecar_path: Optional[str] = None,
+    ledger_path: Optional[str | Path] = None,
+    event_id: Optional[str] = None,
+    camera: str = "",
+    primary_class: str = "",
+    track_id: int = 0,
+    confidence: float = 0.0,
+    started_iso: Optional[str] = None,
+    ended_iso: Optional[str] = None,
+    duration_sec: Optional[float] = None,
+    origin: Optional[Mapping[str, Any]] = None,
+    processor_ctx: Optional[Mapping[str, Any]] = None,
+    write_sidecar: bool = True,
+    sample_frames: bool = True,
+    sample_count: int = 8,
+    signing_secret: Optional[str] = None,
+    key_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Generate MP4 provenance manifest, optionally write sidecar JSON atomically,
+    and optionally append to the hash-chained JSONL ledger.
+    """
+    p = Path(video_path).resolve()
+    manifest = build_video_manifest(
+        str(p),
+        event_id=event_id,
+        camera=camera,
+        primary_class=primary_class,
+        track_id=track_id,
+        confidence=confidence,
+        started_iso=started_iso,
+        ended_iso=ended_iso,
+        duration_sec=duration_sec,
+        origin=origin,
+        processor_ctx=processor_ctx,
+        sample_frames=sample_frames,
+        sample_count=sample_count,
+        signing_secret=signing_secret,
+        key_id=key_id,
+    )
+
+    sidecar_target = Path(output_sidecar_path).resolve() if output_sidecar_path else Path(f"{p}.forensic.json")
+    if write_sidecar:
+        tmp_sidecar = sidecar_target.with_name(f".{sidecar_target.name}.{os.getpid()}.tmp")
+        payload_bytes = (json.dumps(manifest, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
+        with open(tmp_sidecar, "wb") as fh:
+            fh.write(payload_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_sidecar, sidecar_target)
+
+    ledger_entry: Optional[dict[str, Any]] = None
+    if ledger_path is not None:
+        ledger_entry = append_forensic_ledger(ledger_path, manifest)
+
+    artifact = manifest.get("artifact") or {}
+    return {
+        "ok": True,
+        "artifact_sha256": artifact.get("sha256", ""),
+        "sidecar_path": str(sidecar_target) if write_sidecar else None,
+        "ledger_entry_hash": ledger_entry.get("entry_hash") if ledger_entry else None,
+        "hmac_signed": bool(manifest.get("hmac_sha256")),
+        "manifest": manifest,
+    }
+
+
+def process_video_with_forensics(
+    video_path: str,
+    output_video_path: Optional[str] = None,
+    *,
+    watermark_enabled: bool = True,
+    watermark_position: str = "bottom_left",
+    watermark_compact: str | bool = "auto",
+    watermark_transparency: float = 0.72,
+    primary_class: str = "",
+    track_id: int = 0,
+    confidence: float = 0.0,
+    event_id: Optional[str] = None,
+    origin: Optional[Mapping[str, Any]] = None,
+    embed_container_tags: bool = True,
+    write_sidecar: bool = True,
+    signing_secret: Optional[str] = None,
+    sample_frame_hashes: bool = True,
+    ledger_path: Optional[str | Path] = None,
+    started_iso: Optional[str] = None,
+    ended_iso: Optional[str] = None,
+    duration_sec: Optional[float] = None,
+    config: Optional[ForensicConfig] = None,
+) -> dict[str, Any]:
+    """
+    Non-destructive MP4 forensic hook: never re-encodes or mutates the video
+    bitstream, writes `<video>.forensic.json` sidecar (when enabled), and
+    appends to the chained forensic ledger when `ledger_path` is provided.
+    """
+    _ = (watermark_enabled, watermark_position, watermark_compact, watermark_transparency, embed_container_tags)
+    target_video = output_video_path or video_path
+    cfg_obj = config if config is not None else ForensicConfig()
+    effective_secret = signing_secret or resolve_signing_secret(cfg_obj.hmac_key, env_var=cfg_obj.hmac_key_env)
+    effective_ledger = ledger_path
+    if effective_ledger is None and cfg_obj.ledger_enabled:
+        parent_dir = Path(target_video).resolve().parent
+        # Default ledger at archive root if a parent named Bipod_Events exists, else video dir
+        for anc in [parent_dir, *parent_dir.parents]:
+            if anc.name.lower().startswith("bipod_events"):
+                effective_ledger = anc / cfg_obj.ledger_filename
+                break
+        if effective_ledger is None:
+            effective_ledger = parent_dir / cfg_obj.ledger_filename
+
+    camera_name = ""
+    if isinstance(origin, Mapping):
+        camera_name = str(origin.get("camera") or "")
+
+    return export_video_forensics(
+        target_video,
+        output_sidecar_path=f"{Path(target_video).resolve()}.forensic.json",
+        ledger_path=effective_ledger,
+        event_id=event_id,
+        camera=camera_name,
+        primary_class=primary_class,
+        track_id=track_id,
+        confidence=confidence,
+        started_iso=started_iso,
+        ended_iso=ended_iso,
+        duration_sec=duration_sec,
+        origin=origin,
+        write_sidecar=write_sidecar and cfg_obj.write_sidecar,
+        sample_frames=sample_frame_hashes and cfg_obj.sample_frame_hashes,
+        sample_count=cfg_obj.frame_sample_count,
+        signing_secret=effective_secret,
+    )
+
+
+def verify_video_evidence(
+    video_path: str,
+    sidecar_path: Optional[str] = None,
+    *,
+    signing_secret: Optional[str] = None,
+    verify_sampled_frames: bool = True,
+) -> tuple[bool, str]:
+    """
+    Verify a video file against its `.forensic.json` sidecar manifest:
+      1. Video exists and SHA-256 matches `artifact.sha256`.
+      2. Sidecar exists, parses as JSON, and (if signed) HMAC-SHA256 matches.
+      3. Sampled frame hashes (if present and requested) match current video frames.
+    Returns (ok, summary_line).
+    """
+    vp = Path(video_path).resolve()
+    if not vp.is_file():
+        return False, f"FAIL: video file not found: {vp}"
+
+    sp = Path(sidecar_path).resolve() if sidecar_path else Path(f"{vp}.forensic.json")
+    if not sp.is_file():
+        return False, f"FAIL: forensic sidecar missing: {sp}"
+
+    try:
+        manifest = json.loads(sp.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, f"FAIL: invalid sidecar JSON ({sp}): {exc}"
+
+    if not isinstance(manifest, dict):
+        return False, "FAIL: sidecar JSON root is not an object"
+
+    artifact = manifest.get("artifact") if isinstance(manifest.get("artifact"), dict) else {}
+    expected_sha = str(artifact.get("sha256") or "").strip().lower()
+    if not expected_sha:
+        return False, "FAIL: sidecar missing artifact.sha256"
+
+    actual_sha = compute_file_sha256(str(vp)).lower()
+    if actual_sha != expected_sha:
+        return False, f"FAIL: MP4 SHA-256 mismatch (expected {expected_sha[:16]}…, got {actual_sha[:16]}…)"
+
+    sig_status = "unsigned"
+    embedded_sig = str(manifest.get("hmac_sha256") or "").strip()
+    if embedded_sig:
+        if signing_secret:
+            expected_sig = sign_manifest_hmac(manifest, signing_secret)
+            if not hmac.compare_digest(embedded_sig.lower(), expected_sig.lower()):
+                return False, "FAIL: HMAC-SHA256 manifest signature mismatch (tampered or wrong key)"
+            sig_status = "HMAC-verified"
+        else:
+            sig_status = "HMAC-present(no-key-supplied)"
+
+    frame_status = "frames-not-checked"
+    media_info = manifest.get("media_inspection") if isinstance(manifest.get("media_inspection"), dict) else {}
+    samples = media_info.get("samples") if isinstance(media_info.get("samples"), list) else []
+    if verify_sampled_frames and samples:
+        cap = cv2.VideoCapture(str(vp))
+        if not cap.isOpened():
+            return False, "FAIL: could not open video for sampled frame verification"
+        try:
+            checked = 0
+            for s in samples:
+                if not isinstance(s, dict):
+                    continue
+                f_idx = int(s.get("frame_index", -1))
+                exp_f_sha = str(s.get("bgr_sha256") or "").strip().lower()
+                if f_idx < 0 or not exp_f_sha:
+                    continue
+                cap.set(cv2.CAP_PROP_POS_FRAMES, float(f_idx))
+                ok, frame = cap.read()
+                if not ok or frame is None or frame.size == 0:
+                    return False, f"FAIL: could not read sampled frame #{f_idx} during verification"
+                act_f_sha = hashlib.sha256(frame.tobytes()).hexdigest().lower()
+                if act_f_sha != exp_f_sha:
+                    return False, f"FAIL: sampled frame #{f_idx} hash mismatch"
+                checked += 1
+            frame_status = f"frames-ok({checked}/{len(samples)})"
+        finally:
+            cap.release()
+
+    rec_win = manifest.get("recording_window") if isinstance(manifest.get("recording_window"), dict) else {}
+    started = rec_win.get("started") or "unknown"
+    return True, f"PASS (sha256={actual_sha[:16]}…; started={started}; {sig_status}; {frame_status})"
+
+
 # ---------------------------------------------------------------------------
 # Event ID helpers (both naming conventions)
 # ---------------------------------------------------------------------------
@@ -1175,8 +1742,6 @@ def export_forensic_snapshot(
     temp_path = final_path + f".{os.getpid()}.tmp.jpg"
     updated_meta = dict(provenance)
 
-    # Merge user-supplied origin (site/operator/location) into meta so XMP
-    # tags <bipod:Origin*> are populated.
     origin = getattr(config, "origin", None) or {}
     if isinstance(origin, Mapping):
         for key in ("site", "operator", "location"):
@@ -1269,10 +1834,6 @@ def process_snapshot_with_forensics(
 ) -> Tuple[bool, str, Optional[str]]:
     """
     Backward-compatible wrapper. Returns (success, snapshot_path_or_hash, hash).
-
-    NOTE: Return signature preserved as (ok, message, hash) — 'message' on
-    success is the snapshot hash for legacy compatibility; on failure it is
-    an error string. Prefer export_forensic_snapshot() for new code.
     """
     if config is None:
         config = ForensicConfig()
@@ -1374,6 +1935,47 @@ def add_forensic_args(parser: Any) -> None:
         type=float, default=0.0,
         help="Watermark font size scaling factor (0.0 = auto)",
     )
+    parser.add_argument(
+        "--forensic-hmac-key-env",
+        type=str, default="BIPOD_FORENSIC_HMAC_KEY",
+        help="Environment variable holding optional HMAC signing secret",
+    )
+    parser.add_argument(
+        "--forensic-no-frame-hashes",
+        action="store_true", default=False,
+        help="Skip sampled frame SHA-256 calculation during MP4 forensic export",
+    )
+
+
+def _cli_main(argv: Optional[list[str]] = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Bipod Forensic Provenance & Verification Tool")
+    add_forensic_args(parser)
+    parser.add_argument("--verify-jpeg", type=str, default=None, help="Verify a Bipod JPEG snapshot")
+    parser.add_argument("--expected-sha256", type=str, default=None, help="Expected SHA-256 for --verify-jpeg")
+    parser.add_argument("--verify-video", type=str, default=None, help="Verify an MP4 video against its sidecar manifest")
+    parser.add_argument("--sidecar", type=str, default=None, help="Explicit path to .forensic.json sidecar")
+    parser.add_argument("--hmac-key", type=str, default=None, help="Explicit HMAC signing key for verification")
+    args = parser.parse_args(argv)
+
+    if args.verify_jpeg:
+        ok, msg = verify_jpeg_snapshot(args.verify_jpeg, expected_sha256=args.expected_sha256)
+        print(f"[{'OK' if ok else 'FAIL'}] {msg}")
+        return 0 if ok else 1
+
+    if args.verify_video:
+        secret = resolve_signing_secret(args.hmac_key, env_var=args.forensic_hmac_key_env)
+        ok, msg = verify_video_evidence(args.verify_video, sidecar_path=args.sidecar, signing_secret=secret)
+        print(msg)
+        return 0 if ok else 1
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())
 
 
 # ---------------------------------------------------------------------------
@@ -1383,7 +1985,7 @@ def add_forensic_args(parser: Any) -> None:
 __all__ = [
     # Constants
     "BIPOD_SOFTWARE_NAME", "BIPOD_BRAND_NAME", "BIPOD_VIDEO_VERSION",
-    "XMP_NAMESPACE_URI", "DEFAULT_CONFIG_FILENAME",
+    "XMP_NAMESPACE_URI", "DEFAULT_CONFIG_FILENAME", "FORENSIC_MANIFEST_VERSION",
     # Config
     "ForensicConfig", "load_bipod_config", "resolve_config_path",
     "extract_model_settings_from_config",
@@ -1402,11 +2004,21 @@ __all__ = [
     "build_snapshot_provenance",
     "export_forensic_snapshot",
     "process_snapshot_with_forensics",
+    # MP4 forensic chain
+    "resolve_signing_secret",
+    "sign_manifest_hmac",
+    "collect_clock_sync_info",
+    "sample_video_frame_hashes",
+    "build_video_manifest",
+    "append_forensic_ledger",
+    "export_video_forensics",
+    "process_video_with_forensics",
+    "verify_video_evidence",
     # Event IDs
     "make_event_id", "generate_event_id",
     # CLI
     "add_forensic_args",
-      # Extraction / verification
+    # Extraction / verification
     "extract_jpeg_metadata_bytes",
     "verify_jpeg_snapshot",
 ]
