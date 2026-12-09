@@ -225,8 +225,13 @@ autoinstall_bipod.bat
 
 Activate VENV
 ```
-source bipod-env/bin/activate
-call bipod-env\Scripts\activate
+source bipod-ov-env/bin/activate
+call bipod-ov-env\Scripts\activate
+```
+OR
+```
+source bipod-rtx-env/bin/activate
+call bipod-rtx-env\Scripts\activate
 ```
 
 ---
