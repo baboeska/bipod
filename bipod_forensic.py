@@ -7,7 +7,7 @@ JPEG snapshots:
   1. Unconditional full metadata capture (processor hostname, FQDN, username,
      OS/platform, architecture, Python/Bipod version, backend, device, model,
      precision, model input size).
-  2. Source video creation timestamp & timezone extraction (PyAV container/stream
+  2. Source video creation timestamp &amp; timezone extraction (PyAV container/stream
      metadata, filename timestamp fallback, explicit unknown fallback — never
      confusing filesystem mtime with creation time).
   3. Toggleable, subject-aware visible forensic watermark scaling cleanly down to
@@ -65,7 +65,7 @@ class ForensicConfig:
     processor_metadata_enabled: bool = True
 
     @classmethod
-    def from_dict(cls, raw: Mapping[str, Any] | None) -> "ForensicConfig":
+    def from_dict(cls, raw: Mapping[str, Any] | None) -&gt; "ForensicConfig":
         if not raw or not isinstance(raw, Mapping):
             return cls()
         forensic = raw.get("forensic", raw)
@@ -105,7 +105,7 @@ class ForensicConfig:
         )
 
 
-def resolve_config_path(explicit_path: str | None) -> Path | None:
+def resolve_config_path(explicit_path: str | None) -&gt; Path | None:
     """Resolve --config path or auto-discover ./bipod-config.yaml if present."""
     if explicit_path:
         p = Path(os.path.expandvars(os.path.expanduser(explicit_path)))
@@ -122,7 +122,7 @@ def resolve_config_path(explicit_path: str | None) -> Path | None:
     return None
 
 
-def load_bipod_config(config_path: str | None) -> tuple[dict[str, Any], ForensicConfig, Path | None]:
+def load_bipod_config(config_path: str | None) -&gt; tuple[dict[str, Any], ForensicConfig, Path | None]:
     """Load bipod-config.yaml (explicit or auto-discovered) and return (raw_dict, ForensicConfig, resolved_path)."""
     resolved = resolve_config_path(config_path)
     if resolved is None:
@@ -143,7 +143,7 @@ def load_bipod_config(config_path: str | None) -> tuple[dict[str, Any], Forensic
     return loaded, ForensicConfig.from_dict(loaded), resolved
 
 
-def extract_model_settings_from_config(raw_cfg: Mapping[str, Any]) -> dict[str, str]:
+def extract_model_settings_from_config(raw_cfg: Mapping[str, Any]) -&gt; dict[str, str]:
     """
     Extract optional model, backend, and device settings from bipod-config.yaml.
     Supports both scalar `model: /path/to/model` and mapping `model: {path: ..., backend: ..., device: ...}`.
@@ -175,7 +175,7 @@ def extract_model_settings_from_config(raw_cfg: Mapping[str, Any]) -> dict[str, 
 
 
 # ---------------------------------------------------------------------------
-# System / processor & model runtime provenance (always active)
+# System / processor &amp; model runtime provenance (always active)
 # ---------------------------------------------------------------------------
 
 def collect_processor_context(
@@ -186,7 +186,7 @@ def collect_processor_context(
     max_edge: int = 1920,
     mode: str = "auto",
     model_info: Mapping[str, Any] | None = None,
-) -> dict[str, str]:
+) -&gt; dict[str, str]:
     """Unconditionally capture host, operator, OS, and model/backend provenance."""
     info = dict(model_info or {})
     try:
@@ -243,7 +243,7 @@ def collect_processor_context(
     }
 
 
-def _infer_model_precision(model_file: Path) -> str:
+def _infer_model_precision(model_file: Path) -&gt; str:
     stem = model_file.stem.lower()
     for token, label in (
         ("int8", "INT8"),
@@ -267,7 +267,7 @@ def _infer_model_precision(model_file: Path) -> str:
 
 def introspect_detector_metadata(
     detector: Any, backend_name: str, model_path: str, default_size: int
-) -> dict[str, str]:
+) -&gt; dict[str, str]:
     """Best-effort, non-intrusive inspection of loaded backend model attributes."""
     meta: dict[str, str] = {
         "backend": backend_name,
@@ -288,12 +288,12 @@ def introspect_detector_metadata(
                 break
         for attr in ("input_size", "imgsz", "input_shape"):
             val = getattr(detector, attr, None)
-            if isinstance(val, int) and val > 0:
+            if isinstance(val, int) and val &gt; 0:
                 meta["input_size"] = f"{val}x{val}"
                 break
-            if isinstance(val, (tuple, list)) and len(val) >= 2:
-                nums = [int(x) for x in val if isinstance(x, (int, np.integer)) and int(x) > 32]
-                if len(nums) >= 2:
+            if isinstance(val, (tuple, list)) and len(val) &gt;= 2:
+                nums = [int(x) for x in val if isinstance(x, (int, np.integer)) and int(x) &gt; 32]
+                if len(nums) &gt;= 2:
                     meta["input_size"] = f"{nums[-2]}x{nums[-1]}"
                     break
     except Exception:
@@ -302,7 +302,7 @@ def introspect_detector_metadata(
 
 
 # ---------------------------------------------------------------------------
-# Source video creation timestamp & hashing
+# Source video creation timestamp &amp; hashing
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -320,26 +320,26 @@ class VideoProvenance:
 
 _ISO_TS_PATTERNS = [
     re.compile(
-        r"^(?P<dt>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)"
-        r"(?P<tz>Z|[+-]\d{2}:?\d{2})?$",
+        r"^(?P&lt;dt&gt;\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)"
+        r"(?P&lt;tz&gt;Z|[+-]\d{2}:?\d{2})?$",
         re.IGNORECASE,
     ),
     re.compile(
-        r"^(?P<y>\d{4})(?P<m>\d{2})(?P<d>\d{2})[T ](?P<H>\d{2})(?P<M>\d{2})(?P<S>\d{2})"
-        r"(?P<tz>Z|[+-]\d{2}:?\d{2})?$",
+        r"^(?P&lt;y&gt;\d{4})(?P&lt;m&gt;\d{2})(?P&lt;d&gt;\d{2})[T ](?P&lt;H&gt;\d{2})(?P&lt;M&gt;\d{2})(?P&lt;S&gt;\d{2})"
+        r"(?P&lt;tz&gt;Z|[+-]\d{2}:?\d{2})?$",
         re.IGNORECASE,
     ),
 ]
 
 _FILENAME_TS_PATTERNS = [
     re.compile(
-        r"(?<!\d)(?P<y>20\d{2})[-_]?(?P<m>0[1-9]|1[0-2])[-_]?(?P<d>[0-2]\d|3[01])"
-        r"[T _-](?P<H>[01]\d|2[0-3])[-_:]?(?P<M>[0-5]\d)[-_:]?(?P<S>[0-5]\d)(?!\d)"
+        r"(?&lt;!\d)(?P&lt;y&gt;20\d{2})[-_]?(?P&lt;m&gt;0[1-9]|1[0-2])[-_]?(?P&lt;d&gt;[0-2]\d|3[01])"
+        r"[T _-](?P&lt;H&gt;[01]\d|2[0-3])[-_:]?(?P&lt;M&gt;[0-5]\d)[-_:]?(?P&lt;S&gt;[0-5]\d)(?!\d)"
     ),
 ]
 
 
-def parse_timestamp_string(raw: str) -> tuple[str, str, str] | None:
+def parse_timestamp_string(raw: str) -&gt; tuple[str, str, str] | None:
     if not raw or not isinstance(raw, str):
         return None
     text = raw.strip()
@@ -355,7 +355,7 @@ def parse_timestamp_string(raw: str) -> tuple[str, str, str] | None:
             dt = datetime.fromisoformat(iso_candidate)
         except ValueError:
             return None
-        if dt.year < 1980 or dt.year > 2100:
+        if dt.year &lt; 1980 or dt.year &gt; 2100:
             return None
         if dt.tzinfo is not None:
             utc_dt = dt.astimezone(timezone.utc)
@@ -378,7 +378,7 @@ def extract_video_creation_timestamp(
     container: Any,
     stream: Any,
     video_path: str,
-) -> tuple[str, str, str, str]:
+) -&gt; tuple[str, str, str, str]:
     """Extract original video creation timestamp from trusted metadata sources only."""
     candidate_keys = (
         "com.apple.quicktime.creationdate",
@@ -413,7 +413,7 @@ def extract_video_creation_timestamp(
                     int(m.group("y")), int(m.group("m")), int(m.group("d")),
                     int(m.group("H")), int(m.group("M")), int(m.group("S")),
                 )
-                if 1980 <= dt.year <= 2100:
+                if 1980 &lt;= dt.year &lt;= 2100:
                     return dt.strftime("%Y-%m-%dT%H:%M:%S"), "unknown", "unspecified", "filename_pattern"
             except ValueError:
                 pass
@@ -421,7 +421,7 @@ def extract_video_creation_timestamp(
     return "unknown", "unknown", "unknown", "unknown"
 
 
-def compute_file_sha256(file_path: str, chunk_size: int = 1024 * 1024) -> str:
+def compute_file_sha256(file_path: str, chunk_size: int = 1024 * 1024) -&gt; str:
     h = hashlib.sha256()
     with open(file_path, "rb") as f:
         while True:
@@ -439,7 +439,7 @@ def build_video_provenance(
     video_rel: str,
     duration_sec: float | None,
     hash_source_video: bool = False,
-) -> VideoProvenance:
+) -&gt; VideoProvenance:
     orig_ts, utc_ts, tz_label, ts_source = extract_video_creation_timestamp(
         container, stream, video_path
     )
@@ -465,7 +465,7 @@ def build_video_provenance(
     )
 
 
-def format_video_offset(seconds: float) -> str:
+def format_video_offset(seconds: float) -&gt; str:
     sec = max(0.0, float(seconds))
     hours = int(sec // 3600)
     minutes = int((sec % 3600) // 60)
@@ -482,7 +482,7 @@ def _choose_watermark_corner(
     img_h: int,
     preferred: str,
     subject_box: tuple[int, int, int, int] | None,
-) -> str:
+) -&gt; str:
     if subject_box is None:
         return preferred
     sx1, sy1, sx2, sy2 = subject_box
@@ -495,12 +495,12 @@ def _choose_watermark_corner(
         "top_left": sy1 + sx1,
         "top_right": sy1 + (img_w - sx2),
     }
-    if abs(cx - img_w * 0.5) < img_w * 0.15 and abs(cy - img_h * 0.5) < img_h * 0.15:
+    if abs(cx - img_w * 0.5) &lt; img_w * 0.15 and abs(cy - img_h * 0.5) &lt; img_h * 0.15:
         return preferred
 
     pref_score = clearances.get(preferred, 0)
     best_corner = max(clearances, key=clearances.get)
-    if clearances[best_corner] > pref_score + max(12, int(min(img_w, img_h) * 0.12)):
+    if clearances[best_corner] &gt; pref_score + max(12, int(min(img_w, img_h) * 0.12)):
         return best_corner
     return preferred
 
@@ -510,18 +510,18 @@ def apply_forensic_watermark(
     meta: Mapping[str, Any],
     config: ForensicConfig,
     subject_box: tuple[int, int, int, int] | None = None,
-) -> np.ndarray:
+) -&gt; np.ndarray:
     if not config.watermark_enabled:
         return image_bgr
 
     canvas = image_bgr.copy()
     h, w = canvas.shape[:2]
-    if w < 48 or h < 24:
+    if w &lt; 48 or h &lt; 24:
         return canvas
 
     short_edge = min(w, h)
     if config.watermark_compact == "auto":
-        compact = w < 360 or h < 220
+        compact = w &lt; 360 or h &lt; 220
     else:
         compact = bool(config.watermark_compact)
 
@@ -534,11 +534,11 @@ def apply_forensic_watermark(
     det_ts = str(meta.get("detection_timestamp", "00:00:00.00"))
     det_sec = float(meta.get("detection_timestamp_sec", 0.0))
 
-    short_event = event_id[:12] if len(event_id) > 12 else event_id
-    short_file = src_file if len(src_file) <= 28 else f"{src_file[:25]}..."
+    short_event = event_id[:12] if len(event_id) &gt; 12 else event_id
+    short_file = src_file if len(src_file) &lt;= 28 else f"{src_file[:25]}..."
 
     if compact:
-        if w < 180 or h < 110:
+        if w &lt; 180 or h &lt; 110:
             lines = [
                 f"BIPOD {cls_name} #{tid} {conf:.2f} @{det_sec:.1f}s",
                 f"{short_event}",
@@ -558,7 +558,7 @@ def apply_forensic_watermark(
 
     font = cv2.FONT_HERSHEY_SIMPLEX
     base_scale = max(0.28, min(0.62, short_edge / 720.0))
-    thickness = 1 if base_scale < 0.52 else 2
+    thickness = 1 if base_scale &lt; 0.52 else 2
     pad_x = max(4, int(round(base_scale * 12)))
     pad_y = max(3, int(round(base_scale * 10)))
     line_gap = max(2, int(round(base_scale * 7)))
@@ -571,7 +571,7 @@ def apply_forensic_watermark(
         sizes = [cv2.getTextSize(line, font, scale, thickness)[0] for line in lines]
         needed_w = max(sz[0] for sz in sizes) + 2 * pad_x
         needed_h = sum(sz[1] for sz in sizes) + line_gap * (len(lines) - 1) + 2 * pad_y
-        if needed_w <= max_box_w and needed_h <= max(20, int(h * 0.45)):
+        if needed_w &lt;= max_box_w and needed_h &lt;= max(20, int(h * 0.45)):
             break
         scale *= 0.86
         thickness = 1
@@ -580,11 +580,11 @@ def apply_forensic_watermark(
         line_gap = max(2, int(round(scale * 6)))
 
     sizes = [cv2.getTextSize(line, font, scale, thickness)[0] for line in lines]
-    if max(sz[0] for sz in sizes) + 2 * pad_x > max_box_w:
+    if max(sz[0] for sz in sizes) + 2 * pad_x &gt; max_box_w:
         trimmed = []
         for line in lines:
             cur = line
-            while len(cur) > 4 and cv2.getTextSize(cur, font, scale, thickness)[0][0] + 2 * pad_x > max_box_w:
+            while len(cur) &gt; 4 and cv2.getTextSize(cur, font, scale, thickness)[0][0] + 2 * pad_x &gt; max_box_w:
                 cur = cur[:-1]
             trimmed.append(cur)
         lines = trimmed
@@ -592,7 +592,7 @@ def apply_forensic_watermark(
 
     box_w = min(w - 2 * margin, max(sz[0] for sz in sizes) + 2 * pad_x)
     box_h = min(h - 2 * margin, sum(sz[1] for sz in sizes) + line_gap * (len(lines) - 1) + 2 * pad_y)
-    if box_w <= 4 or box_h <= 4:
+    if box_w &lt;= 4 or box_h &lt;= 4:
         return canvas
 
     corner = _choose_watermark_corner(w, h, config.watermark_position, subject_box)
@@ -633,7 +633,7 @@ def apply_forensic_watermark(
 # Zero-recompression JPEG APP1 EXIF + XMP segment injection (always active)
 # ---------------------------------------------------------------------------
 
-def _build_exif_app1_segment(meta: Mapping[str, Any]) -> bytes:
+def _build_exif_app1_segment(meta: Mapping[str, Any]) -&gt; bytes:
     software = str(meta.get("software", BIPOD_SOFTWARE_NAME))
     brand = str(meta.get("brand", BIPOD_BRAND_NAME))
     proc_dt_exif = str(meta.get("processing_timestamp_exif", "1970:01:01 00:00:00"))
@@ -676,7 +676,7 @@ def _build_exif_app1_segment(meta: Mapping[str, Any]) -> bytes:
         ensure_ascii=True,
     )
 
-    tiff_header = b"II" + struct.pack("<HI", 42, 8)
+    tiff_header = b"II" + struct.pack("&lt;HI", 42, 8)
 
     ifd0_specs = [
         (0x010E, 2, summary_desc.encode("ascii", errors="replace") + b"\x00"),
@@ -699,21 +699,21 @@ def _build_exif_app1_segment(meta: Mapping[str, Any]) -> bytes:
     ifd0_entries = []
     for tag, ftype, payload in sorted(ifd0_specs, key=lambda item: item[0]):
         count = len(payload)
-        if count <= 4:
+        if count &lt;= 4:
             val_bytes = payload.ljust(4, b"\x00")
         else:
             ptr = ifd0_data_offset + len(ifd0_data)
-            val_bytes = struct.pack("<I", ptr)
+            val_bytes = struct.pack("&lt;I", ptr)
             ifd0_data.extend(payload)
             if len(ifd0_data) % 2:
                 ifd0_data.append(0)
-        ifd0_entries.append(struct.pack("<HHI", tag, ftype, count) + val_bytes)
+        ifd0_entries.append(struct.pack("&lt;HHI", tag, ftype, count) + val_bytes)
 
     exif_sub_offset = ifd0_data_offset + len(ifd0_data)
-    ifd0_entries.append(struct.pack("<HHII", 0x8769, 4, 1, exif_sub_offset))
-    ifd0_entries.sort(key=lambda raw_entry: struct.unpack("<H", raw_entry[:2])[0])
+    ifd0_entries.append(struct.pack("&lt;HHII", 0x8769, 4, 1, exif_sub_offset))
+    ifd0_entries.sort(key=lambda raw_entry: struct.unpack("&lt;H", raw_entry[:2])[0])
 
-    ifd0_bytes = struct.pack("<H", num_ifd0) + b"".join(ifd0_entries) + struct.pack("<I", 0)
+    ifd0_bytes = struct.pack("&lt;H", num_ifd0) + b"".join(ifd0_entries) + struct.pack("&lt;I", 0)
 
     num_sub = len(exif_sub_specs)
     sub_size = 2 + num_sub * 12 + 4
@@ -722,25 +722,25 @@ def _build_exif_app1_segment(meta: Mapping[str, Any]) -> bytes:
     sub_entries = []
     for tag, ftype, payload in sorted(exif_sub_specs, key=lambda item: item[0]):
         count = len(payload)
-        if count <= 4:
+        if count &lt;= 4:
             val_bytes = payload.ljust(4, b"\x00")
         else:
             ptr = sub_data_offset + len(sub_data)
-            val_bytes = struct.pack("<I", ptr)
+            val_bytes = struct.pack("&lt;I", ptr)
             sub_data.extend(payload)
             if len(sub_data) % 2:
                 sub_data.append(0)
-        sub_entries.append(struct.pack("<HHI", tag, ftype, count) + val_bytes)
+        sub_entries.append(struct.pack("&lt;HHI", tag, ftype, count) + val_bytes)
 
-    sub_bytes = struct.pack("<H", num_sub) + b"".join(sub_entries) + struct.pack("<I", 0)
+    sub_bytes = struct.pack("&lt;H", num_sub) + b"".join(sub_entries) + struct.pack("&lt;I", 0)
     tiff_payload = tiff_header + ifd0_bytes + bytes(ifd0_data) + sub_bytes + bytes(sub_data)
     app1_body = EXIF_HEADER + tiff_payload
-    if len(app1_body) + 2 > 65535:
+    if len(app1_body) + 2 &gt; 65535:
         raise ValueError("EXIF APP1 segment exceeds 64KB JPEG limit")
-    return b"\xff\xe1" + struct.pack(">H", len(app1_body) + 2) + app1_body
+    return b"\xff\xe1" + struct.pack("&gt;H", len(app1_body) + 2) + app1_body
 
 
-def _build_xmp_app1_segment(meta: Mapping[str, Any]) -> bytes:
+def _build_xmp_app1_segment(meta: Mapping[str, Any]) -&gt; bytes:
     ordered_fields = [
         ("Software", meta.get("software", BIPOD_SOFTWARE_NAME)),
         ("Brand", meta.get("brand", BIPOD_BRAND_NAME)),
@@ -776,61 +776,61 @@ def _build_xmp_app1_segment(meta: Mapping[str, Any]) -> bytes:
     ]
 
     xml_tags = "\n".join(
-        f"      <bipod:{tag}>{xml_escape(str(val))}</bipod:{tag}>"
+        f"      &lt;bipod:{tag}&gt;{xml_escape(str(val))}&lt;/bipod:{tag}&gt;"
         for tag, val in ordered_fields
         if val is not None and str(val) != ""
     )
 
     xmp_xml = (
-        '<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
-        '<x:xmpmeta xmlns:x="adobe:ns:meta/">\n'
-        '  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
-        '    <rdf:Description rdf:about=""\n'
+        '&lt;?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?&gt;\n'
+        '&lt;x:xmpmeta xmlns:x="adobe:ns:meta/"&gt;\n'
+        '  &lt;rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"&gt;\n'
+        '    &lt;rdf:Description rdf:about=""\n'
         '        xmlns:xmp="http://ns.adobe.com/xap/1.0/"\n'
         '        xmlns:dc="http://purl.org/dc/elements/1.1/"\n'
-        f'        xmlns:bipod="{XMP_NAMESPACE_URI}">\n'
-        f'      <xmp:CreatorTool>{xml_escape(str(meta.get("software", BIPOD_SOFTWARE_NAME)))}</xmp:CreatorTool>\n'
-        f'      <xmp:CreateDate>{xml_escape(str(meta.get("processing_timestamp", "")))}</xmp:CreateDate>\n'
+        f'        xmlns:bipod="{XMP_NAMESPACE_URI}"&gt;\n'
+        f'      &lt;xmp:CreatorTool&gt;{xml_escape(str(meta.get("software", BIPOD_SOFTWARE_NAME)))}&lt;/xmp:CreatorTool&gt;\n'
+        f'      &lt;xmp:CreateDate&gt;{xml_escape(str(meta.get("processing_timestamp", "")))}&lt;/xmp:CreateDate&gt;\n'
         f'{xml_tags}\n'
-        '    </rdf:Description>\n'
-        '  </rdf:RDF>\n'
-        '</x:xmpmeta>\n'
-        '<?xpacket end="w"?>'
+        '    &lt;/rdf:Description&gt;\n'
+        '  &lt;/rdf:RDF&gt;\n'
+        '&lt;/x:xmpmeta&gt;\n'
+        '&lt;?xpacket end="w"?&gt;'
     ).encode("utf-8")
 
     app1_body = XMP_HEADER + xmp_xml
-    if len(app1_body) + 2 > 65535:
+    if len(app1_body) + 2 &gt; 65535:
         raise ValueError("XMP APP1 segment exceeds 64KB JPEG limit")
-    return b"\xff\xe1" + struct.pack(">H", len(app1_body) + 2) + app1_body
+    return b"\xff\xe1" + struct.pack("&gt;H", len(app1_body) + 2) + app1_body
 
 
-def inject_jpeg_metadata_bytes(jpeg_bytes: bytes, meta: Mapping[str, Any]) -> bytes:
-    if len(jpeg_bytes) < 4 or jpeg_bytes[:2] != b"\xff\xd8":
+def inject_jpeg_metadata_bytes(jpeg_bytes: bytes, meta: Mapping[str, Any]) -&gt; bytes:
+    if len(jpeg_bytes) &lt; 4 or jpeg_bytes[:2] != b"\xff\xd8":
         raise ValueError("Invalid JPEG bitstream: missing SOI marker")
 
     exif_seg = _build_exif_app1_segment(meta)
     xmp_seg = _build_xmp_app1_segment(meta)
 
     insert_pos = 2
-    if len(jpeg_bytes) >= 6 and jpeg_bytes[2:4] == b"\xff\xe0":
-        seg_len = struct.unpack(">H", jpeg_bytes[4:6])[0]
-        if 2 + 2 + seg_len <= len(jpeg_bytes):
+    if len(jpeg_bytes) &gt;= 6 and jpeg_bytes[2:4] == b"\xff\xe0":
+        seg_len = struct.unpack("&gt;H", jpeg_bytes[4:6])[0]
+        if 2 + 2 + seg_len &lt;= len(jpeg_bytes):
             insert_pos = 2 + 2 + seg_len
 
     return jpeg_bytes[:insert_pos] + exif_seg + xmp_seg + jpeg_bytes[insert_pos:]
 
 
 # ---------------------------------------------------------------------------
-# Event ID & Export Pipeline
+# Event ID &amp; Export Pipeline
 # ---------------------------------------------------------------------------
 
-def make_event_id(video_prefix: str, track_id: int, class_name: str) -> str:
+def make_event_id(video_prefix: str, track_id: int, class_name: str) -&gt; str:
     raw = f"{video_prefix}:{int(track_id)}:{class_name}".encode("utf-8")
     short_digest = hashlib.sha256(raw).hexdigest()[:12]
     return f"bipod-{video_prefix}-t{int(track_id)}-{short_digest}"
 
 
-def _iso_to_exif_datetime(iso_str: str) -> str | None:
+def _iso_to_exif_datetime(iso_str: str) -&gt; str | None:
     if not iso_str or iso_str == "unknown":
         return None
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})", iso_str)
@@ -849,7 +849,7 @@ def build_snapshot_provenance(
     confidence: float,
     detection_timestamp_sec: float,
     snapshot_shape: tuple[int, ...],
-) -> dict[str, Any]:
+) -&gt; dict[str, Any]:
     snap_h, snap_w = int(snapshot_shape[0]), int(snapshot_shape[1])
     now_local = datetime.now().astimezone()
     proc_iso = now_local.isoformat(timespec="seconds")
@@ -886,7 +886,7 @@ def export_forensic_snapshot(
     config: ForensicConfig,
     subject_box_in_crop: tuple[int, int, int, int] | None = None,
     logger: Any = None,
-) -> tuple[bool, str, dict[str, Any]]:
+) -&gt; tuple[bool, str, dict[str, Any]]:
     """
     Render watermark (if enabled), encode JPEG once, unconditionally inject XMP/EXIF
     metadata without recompression, atomically commit to disk, and compute SHA-256 of
@@ -896,7 +896,7 @@ def export_forensic_snapshot(
     temp_path = final_path + f".{os.getpid()}.tmp.jpg"
     updated_meta = dict(provenance)
 
-    def _warn(msg: str) -> None:
+    def _warn(msg: str) -&gt; None:
         if logger is not None:
             logger(msg)
 
@@ -955,3 +955,4 @@ def export_forensic_snapshot(
                 os.remove(temp_path)
         except OSError:
             pass
+
