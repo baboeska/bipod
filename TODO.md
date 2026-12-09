@@ -7,7 +7,7 @@ Meshcore/Reticulum notifications per camera, exclusions, inclusions, etc. Ideall
 
 Choice of jpg or video, OR jpg and video recording of tracked objects to folder, with jpeg grabbed at camera resolution at highest confidence of track. Burst mode?
 
-Improve reliability, known glitch re changing camera resolution on the fly. Once a model starts churning just let it churn at that res. If you want to change camera output res, restart bipod-live after. Unattended operation. Double check inference engine restart criteria and filters re input.
+Improve reliability, known glitch re changing camera resolution on the fly. Once a model starts churning just let it churn at that res. If camera output res changed, restart bipod-live after. Unattended operation. Double check inference engine restart criteria and filters re input.
 
 Think about junk filter.
 
