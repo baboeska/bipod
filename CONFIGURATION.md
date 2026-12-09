@@ -309,6 +309,40 @@ Bipod will pause new recordings if available disk space falls below this value.
 
 ---
 
+### Inference Frame Modes (`frame_mode` & `auto_max`)
+
+`bipod-live` supports configurable frame pre-processing globally under `detection` and per camera under `cameras.<name>` (per-camera settings override the global defaults):
+
+* **`frame_mode`** (`auto` | `resize` | `tile`, default: `auto`):
+  * **`auto`**: Caps oversized frames to `auto_max` (when set), then uses overlapping `tile_size` tiles if the frame is still larger than `tile_size`; otherwise resizes to `imgsz`.
+  * **`resize`**: Scales the full frame directly to `imgsz x imgsz` in a single inference pass.
+  * **`tile`**: Splits the frame into overlapping `tile_size` windows (`tile_overlap`, merged with `tile_nms_threshold`).
+* **`auto_max`** (integer pixels, default: `0`): Maximum width/height cap applied in `auto` mode before tiling or resizing (useful for downscaling 4K streams before tiling; `0` disables the cap).
+
+#### Example YAML
+
+```yaml
+detection:
+  backend: auto               # auto | ov | rtx | rknn
+  frame_mode: auto            # auto | resize | tile
+  auto_max: 1920              # max frame side in auto mode before tiling/resizing (0 = uncapped)
+  imgsz: 640                  # target size for resize mode (and auto fallback)
+  tile_size: 640              # tile size in px (0 disables tiling)
+  tile_overlap: 128           # pixel overlap between adjacent tiles
+  tile_nms_threshold: 0.5
+
+cameras:
+  cam_4k_yard:
+    source: "rtsp://user:pass@192.0.2.10:554/stream1"
+    frame_mode: auto          # overrides global frame_mode
+    auto_max: 2560            # downscales 4K before tiling
+    tile_size: 640
+
+  cam_fast_npu:
+    source: "rtsp://user:pass@192.0.2.11:554/stream1"
+    frame_mode: resize        # single resized pass
+    imgsz: 512
+
 # Advanced Configuration
 
 Most users can safely leave the following sections unchanged:
@@ -384,3 +418,25 @@ Most users should leave this at:
 ```yaml
 level: INFO
 ```
+
+
+
+Forensic Watermarking, Provenance & Signing (forensics)When forensics.py is present, bipod-live can watermark finalized event clips and timelapse frames, embed container/XMP/EXIF provenance metadata, compute SHA-256 hashes, and sign sidecar manifests (.forensic.json) with HMAC-SHA256.KeyDefaultDescriptionenabledtrueMaster toggle for forensic processing.videos_enabledtrueWatermarks finalized .mp4 event clips, embeds ffmpeg container tags (when available), and writes <stem>.forensic.json.snapshots_enabledtrueWatermarks timelapse .jpg frames and embeds XMP/EXIF provenance metadata.watermark_positionbottom_leftbottom_left, bottom_right, top_left, top_right, or center.watermark_compactautoauto, small, or large font scaling.hmac_key_envBIPOD_FORENSIC_HMAC_KEYEnvironment variable holding the HMAC signing secret (or path to a key file).origin{}Optional site, operator, and location fields recorded in provenance metadata.Example YAMLYAMLforensics:
+  enabled: true
+  videos_enabled: true
+  snapshots_enabled: true
+  watermark_enabled: true
+  watermark_position: "bottom_left"
+  watermark_compact: "auto"
+  watermark_transparency: 0.85
+  jpeg_metadata_enabled: true
+  sha256_snapshot_enabled: true
+  embed_container_metadata: true
+  write_sidecar: true
+  sample_frame_hashes: true
+  hmac_key_env: "BIPOD_FORENSIC_HMAC_KEY"
+  origin:
+    site: "Workshop-North"
+    operator: "field_ops"
+    location: "Gate & Yard"
+Verifying Exported ClipsBashBIPOD_FORENSIC_HMAC_KEY="your-secret" python3 verify_forensic_clip.py Bipod_Events/person/2026-12-09/cam_yard/clip.mp4
