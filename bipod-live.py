@@ -423,7 +423,7 @@ def force_kill_tree(proc: mp.Process | None) -> None:
             )
         except Exception:
             LOG.debug("taskkill failed for pid %s", pid, exc_info=True)
-     elif pid is not None:
+    elif pid is not None:
         try:
             pgid = os.getpgid(pid)
             if pgid != os.getpgrp():
