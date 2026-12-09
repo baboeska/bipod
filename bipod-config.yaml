@@ -11,6 +11,9 @@
 #   OpenVINO : ./yolo26s_openvino_model
 #   RTX      : ./rfdetr_trt_model/rfdetr-large_fp16.trt
 #   RK3568   : yolo26s-rk3568-int8.rknn
+#
+# Backup this file before editing it.
+#
 # ============================================================================
 
 timezone: "NZST-12NZDT,M9.5.0,M4.1.0/3"  # local timezone
