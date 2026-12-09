@@ -243,23 +243,49 @@ def extract_model_settings_from_config(raw_cfg: Mapping[str, Any]) -> dict[str, 
     out: dict[str, str] = {}
     if not raw_cfg:
         return out
-    model_entry = raw_cfg.get("model")
-    if isinstance(model_entry, str) and model_entry.strip():
-        out["model"] = model_entry.strip()
-    elif isinstance(model_entry, Mapping):
-        for key in ("path", "file", "weights", "name"):
-            val = model_entry.get(key)
-            if isinstance(val, str) and val.strip():
-                out["model"] = val.strip()
-                break
-        if isinstance(model_entry.get("backend"), str) and model_entry["backend"].strip():
-            out["backend"] = model_entry["backend"].strip().lower()
-        if isinstance(model_entry.get("device"), str) and model_entry["device"].strip():
-            out["device"] = model_entry["device"].strip()
+
+    # NEW: also honour detection: block (AIO compatibility)
+    det = raw_cfg.get("detection")
+    if isinstance(det, Mapping):
+        det_model = det.get("model")
+        if isinstance(det_model, str) and det_model.strip():
+            out["model"] = det_model.strip()
+        elif isinstance(det_model, Mapping):
+            for key in ("path", "file", "weights", "name"):
+                val = det_model.get(key)
+                if isinstance(val, str) and val.strip():
+                    out["model"] = val.strip()
+                    break
+            if isinstance(det_model.get("backend"), str) and det_model["backend"].strip():
+                out["backend"] = det_model["backend"].strip().lower()
+            if isinstance(det_model.get("device"), str) and det_model["device"].strip():
+                out["device"] = det_model["device"].strip()
+        if "backend" not in out and isinstance(det.get("backend"), str) and det["backend"].strip():
+            out["backend"] = det["backend"].strip().lower()
+        if "device" not in out and isinstance(det.get("device"), str) and det["device"].strip():
+            out["device"] = det["device"].strip()
+
+    # Existing top-level logic (only fills what detection: didn't set)
+    if "model" not in out:
+        model_entry = raw_cfg.get("model")
+        if isinstance(model_entry, str) and model_entry.strip():
+            out["model"] = model_entry.strip()
+        elif isinstance(model_entry, Mapping):
+            for key in ("path", "file", "weights", "name"):
+                val = model_entry.get(key)
+                if isinstance(val, str) and val.strip():
+                    out["model"] = val.strip()
+                    break
+            if "backend" not in out and isinstance(model_entry.get("backend"), str) and model_entry["backend"].strip():
+                out["backend"] = model_entry["backend"].strip().lower()
+            if "device" not in out and isinstance(model_entry.get("device"), str) and model_entry["device"].strip():
+                out["device"] = model_entry["device"].strip()
+
     if "backend" not in out and isinstance(raw_cfg.get("backend"), str) and raw_cfg["backend"].strip():
         out["backend"] = raw_cfg["backend"].strip().lower()
     if "device" not in out and isinstance(raw_cfg.get("device"), str) and raw_cfg["device"].strip():
         out["device"] = raw_cfg["device"].strip()
+
     return out
 
 
