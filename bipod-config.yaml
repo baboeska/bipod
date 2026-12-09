@@ -26,6 +26,8 @@ cameras:
 
   driveway:
     source: "rtsp://user:password@192.168.1.100:554/stream1"
+    frame_mode: tile        # optional per-camera override
+    auto_max: 2560          # optional per-camera cap
 
   backyard:
     source: "rtsp://user:password@192.168.1.101:554/stream1"
@@ -46,6 +48,9 @@ cameras:
 # ============================================================================
 
 detection:
+
+  frame_mode: auto          # auto | resize | tile
+  auto_max: 1920            # max width/height in auto mode before tiling/resizing (0 = off)
 
   backend: auto  # auto | ov | rtx | rknn
 
