@@ -1,0 +1,957 @@
+#!/usr/bin/env python3
+"""
+Bipod Forensic Provenance Module
+
+Provides modular, zero-recompression forensic provenance for exported Bipod
+JPEG snapshots:
+  1. Unconditional full metadata capture (processor hostname, FQDN, username,
+     OS/platform, architecture, Python/Bipod version, backend, device, model,
+     precision, model input size).
+  2. Source video creation timestamp & timezone extraction (PyAV container/stream
+     metadata, filename timestamp fallback, explicit unknown fallback — never
+     confusing filesystem mtime with creation time).
+  3. Toggleable, subject-aware visible forensic watermark scaling cleanly down to
+     tiny crops.
+  4. Unconditional lossless JPEG APP1 EXIF + APP1 Standard XMP segment injection
+     directly into encoded JPEG bytes (no decode/re-encode pass, zero quality loss).
+  5. Post-write SHA-256 integrity hashing of the exact exported JPEG bytes (stored
+     in the event log), plus optional streaming SHA-256 of the source video
+     (embedded in XMP and stored in event/summary logs).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import socket
+import struct
+from typing import Any, Mapping
+from xml.sax.saxutils import escape as xml_escape
+
+import cv2
+import numpy as np
+
+
+BIPOD_SOFTWARE_NAME = "Bipod"
+BIPOD_BRAND_NAME = "Bipod"
+BIPOD_VIDEO_VERSION = "4.24-forensic"
+XMP_NAMESPACE_URI = "https://github.com/baboeska/bipod-ov/ns/forensic/1.0/"
+XMP_HEADER = b"http://ns.adobe.com/xap/1.0/\x00"
+EXIF_HEADER = b"Exif\x00\x00"
+DEFAULT_CONFIG_FILENAME = "bipod-config.yaml"
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ForensicConfig:
+    watermark_enabled: bool = True
+    watermark_position: str = "bottom_left"  # bottom_left, bottom_right, top_left, top_right
+    watermark_compact: str | bool = "auto"   # "auto", True, False
+    snapshot_hash_enabled: bool = True
+    source_video_hash_enabled: bool = False
+    jpeg_quality: int = 92
+    # Unconditionally enabled per forensic provenance policy:
+    jpeg_metadata_enabled: bool = True
+    processor_metadata_enabled: bool = True
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> "ForensicConfig":
+        if not raw or not isinstance(raw, Mapping):
+            return cls()
+        forensic = raw.get("forensic", raw)
+        if not isinstance(forensic, Mapping):
+            return cls()
+        sha = forensic.get("sha256", {}) if isinstance(forensic.get("sha256"), Mapping) else {}
+
+        pos = str(forensic.get("watermark_position", "bottom_left")).strip().lower()
+        if pos not in {"bottom_left", "bottom_right", "top_left", "top_right"}:
+            pos = "bottom_left"
+
+        compact_raw = forensic.get("watermark_compact", "auto")
+        if isinstance(compact_raw, str):
+            val = compact_raw.strip().lower()
+            if val in {"true", "1", "yes", "always"}:
+                compact: str | bool = True
+            elif val in {"false", "0", "no", "never"}:
+                compact = False
+            else:
+                compact = "auto"
+        else:
+            compact = bool(compact_raw)
+
+        return cls(
+            watermark_enabled=bool(forensic.get("watermark_enabled", True)),
+            watermark_position=pos,
+            watermark_compact=compact,
+            snapshot_hash_enabled=bool(
+                sha.get("snapshot_hash_enabled", forensic.get("snapshot_hash_enabled", True))
+            ),
+            source_video_hash_enabled=bool(
+                sha.get("source_video_hash_enabled", forensic.get("source_video_hash_enabled", False))
+            ),
+            jpeg_quality=max(50, min(100, int(forensic.get("jpeg_quality", 92)))),
+            jpeg_metadata_enabled=True,
+            processor_metadata_enabled=True,
+        )
+
+
+def resolve_config_path(explicit_path: str | None) -> Path | None:
+    """Resolve --config path or auto-discover ./bipod-config.yaml if present."""
+    if explicit_path:
+        p = Path(os.path.expandvars(os.path.expanduser(explicit_path)))
+        if not p.is_file():
+            raise FileNotFoundError(f"Config file not found: {p}")
+        return p
+
+    for candidate in (
+        Path.cwd() / DEFAULT_CONFIG_FILENAME,
+        Path(__file__).resolve().parent / DEFAULT_CONFIG_FILENAME,
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def load_bipod_config(config_path: str | None) -> tuple[dict[str, Any], ForensicConfig, Path | None]:
+    """Load bipod-config.yaml (explicit or auto-discovered) and return (raw_dict, ForensicConfig, resolved_path)."""
+    resolved = resolve_config_path(config_path)
+    if resolved is None:
+        return {}, ForensicConfig(), None
+
+    try:
+        import yaml
+    except ImportError as exc:
+        raise RuntimeError(
+            f"PyYAML is required to read {resolved} (pip install pyyaml)"
+        ) from exc
+
+    with open(resolved, "r", encoding="utf-8") as f:
+        loaded = yaml.safe_load(f) or {}
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Invalid YAML root in {resolved}: expected mapping")
+
+    return loaded, ForensicConfig.from_dict(loaded), resolved
+
+
+def extract_model_settings_from_config(raw_cfg: Mapping[str, Any]) -> dict[str, str]:
+    """
+    Extract optional model, backend, and device settings from bipod-config.yaml.
+    Supports both scalar `model: /path/to/model` and mapping `model: {path: ..., backend: ..., device: ...}`.
+    """
+    out: dict[str, str] = {}
+    if not raw_cfg:
+        return out
+
+    model_entry = raw_cfg.get("model")
+    if isinstance(model_entry, str) and model_entry.strip():
+        out["model"] = model_entry.strip()
+    elif isinstance(model_entry, Mapping):
+        for key in ("path", "file", "weights", "name"):
+            val = model_entry.get(key)
+            if isinstance(val, str) and val.strip():
+                out["model"] = val.strip()
+                break
+        if isinstance(model_entry.get("backend"), str) and model_entry["backend"].strip():
+            out["backend"] = model_entry["backend"].strip().lower()
+        if isinstance(model_entry.get("device"), str) and model_entry["device"].strip():
+            out["device"] = model_entry["device"].strip()
+
+    if "backend" not in out and isinstance(raw_cfg.get("backend"), str) and raw_cfg["backend"].strip():
+        out["backend"] = raw_cfg["backend"].strip().lower()
+    if "device" not in out and isinstance(raw_cfg.get("device"), str) and raw_cfg["device"].strip():
+        out["device"] = raw_cfg["device"].strip()
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# System / processor & model runtime provenance (always active)
+# ---------------------------------------------------------------------------
+
+def collect_processor_context(
+    backend_name: str,
+    model_path: str,
+    device: str = "AUTO",
+    tile_size: int = 640,
+    max_edge: int = 1920,
+    mode: str = "auto",
+    model_info: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """Unconditionally capture host, operator, OS, and model/backend provenance."""
+    info = dict(model_info or {})
+    try:
+        hostname = socket.gethostname() or platform.node() or "unknown"
+    except Exception:
+        hostname = "unknown"
+    try:
+        fqdn = socket.getfqdn() or hostname
+    except Exception:
+        fqdn = hostname
+    try:
+        username = (
+            getpass.getuser()
+            or os.environ.get("USER")
+            or os.environ.get("USERNAME")
+            or "unknown"
+        )
+    except Exception:
+        username = "unknown"
+
+    now_local = datetime.now().astimezone()
+    tz_name = now_local.tzname() or "unknown"
+    tz_offset = now_local.strftime("%z")
+    if tz_offset and len(tz_offset) == 5:
+        tz_offset = f"{tz_offset[:3]}:{tz_offset[3:]}"
+    tz_display = f"{tz_name} (UTC{tz_offset})" if tz_offset else tz_name
+
+    model_file = Path(model_path)
+    model_name = str(info.get("model_name") or model_file.name or "unknown")
+    precision = str(info.get("precision") or _infer_model_precision(model_file))
+    input_size = str(info.get("input_size") or f"{tile_size}x{tile_size}")
+
+    return {
+        "software": BIPOD_SOFTWARE_NAME,
+        "brand": BIPOD_BRAND_NAME,
+        "software_version": BIPOD_VIDEO_VERSION,
+        "backend": str(info.get("backend") or backend_name),
+        "device": str(info.get("device") or device),
+        "model": model_name,
+        "model_path": str(model_file),
+        "precision": precision,
+        "model_input_size": input_size,
+        "inference_mode": str(mode),
+        "max_edge": str(max_edge),
+        "processor_hostname": hostname,
+        "processor_fqdn": fqdn,
+        "processor_username": username,
+        "processor_system": platform.system() or "unknown",
+        "processor_release": platform.release() or "unknown",
+        "processor_machine": platform.machine() or "unknown",
+        "processor_python": platform.python_version(),
+        "processing_timezone": tz_display,
+        "processing_timezone_offset": tz_offset or "unknown",
+    }
+
+
+def _infer_model_precision(model_file: Path) -> str:
+    stem = model_file.stem.lower()
+    for token, label in (
+        ("int8", "INT8"),
+        ("fp16", "FP16"),
+        ("f16", "FP16"),
+        ("fp32", "FP32"),
+        ("f32", "FP32"),
+        ("bf16", "BF16"),
+        ("int4", "INT4"),
+    ):
+        if token in stem:
+            return label
+    if model_file.is_dir():
+        for xml_file in model_file.glob("*.xml"):
+            xml_stem = xml_file.stem.lower()
+            for token, label in (("int8", "INT8"), ("fp16", "FP16"), ("fp32", "FP32")):
+                if token in xml_stem:
+                    return label
+    return "unknown"
+
+
+def introspect_detector_metadata(
+    detector: Any, backend_name: str, model_path: str, default_size: int
+) -> dict[str, str]:
+    """Best-effort, non-intrusive inspection of loaded backend model attributes."""
+    meta: dict[str, str] = {
+        "backend": backend_name,
+        "model_name": Path(model_path).name,
+        "precision": _infer_model_precision(Path(model_path)),
+        "input_size": f"{default_size}x{default_size}",
+    }
+    try:
+        for attr in ("model_name", "name"):
+            val = getattr(detector, attr, None)
+            if isinstance(val, str) and val.strip():
+                meta["model_name"] = val.strip()
+                break
+        for attr in ("precision", "dtype", "quantization"):
+            val = getattr(detector, attr, None)
+            if isinstance(val, str) and val.strip():
+                meta["precision"] = val.strip().upper()
+                break
+        for attr in ("input_size", "imgsz", "input_shape"):
+            val = getattr(detector, attr, None)
+            if isinstance(val, int) and val > 0:
+                meta["input_size"] = f"{val}x{val}"
+                break
+            if isinstance(val, (tuple, list)) and len(val) >= 2:
+                nums = [int(x) for x in val if isinstance(x, (int, np.integer)) and int(x) > 32]
+                if len(nums) >= 2:
+                    meta["input_size"] = f"{nums[-2]}x{nums[-1]}"
+                    break
+    except Exception:
+        pass
+    return meta
+
+
+# ---------------------------------------------------------------------------
+# Source video creation timestamp & hashing
+# ---------------------------------------------------------------------------
+
+@dataclass
+class VideoProvenance:
+    source_filename: str
+    source_relpath: str
+    source_creation_time: str = "unknown"
+    source_creation_time_utc: str = "unknown"
+    source_creation_timezone: str = "unknown"
+    source_creation_source: str = "unknown"
+    source_video_sha256: str = ""
+    container_format: str = "unknown"
+    duration_sec: float | None = None
+
+
+_ISO_TS_PATTERNS = [
+    re.compile(
+        r"^(?P<dt>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)"
+        r"(?P<tz>Z|[+-]\d{2}:?\d{2})?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?P<y>\d{4})(?P<m>\d{2})(?P<d>\d{2})[T ](?P<H>\d{2})(?P<M>\d{2})(?P<S>\d{2})"
+        r"(?P<tz>Z|[+-]\d{2}:?\d{2})?$",
+        re.IGNORECASE,
+    ),
+]
+
+_FILENAME_TS_PATTERNS = [
+    re.compile(
+        r"(?<!\d)(?P<y>20\d{2})[-_]?(?P<m>0[1-9]|1[0-2])[-_]?(?P<d>[0-2]\d|3[01])"
+        r"[T _-](?P<H>[01]\d|2[0-3])[-_:]?(?P<M>[0-5]\d)[-_:]?(?P<S>[0-5]\d)(?!\d)"
+    ),
+]
+
+
+def parse_timestamp_string(raw: str) -> tuple[str, str, str] | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or text.startswith("0000-00-00") or text.startswith("1904-01-01T00:00:00"):
+        return None
+
+    m = _ISO_TS_PATTERNS[0].match(text)
+    if m:
+        dt_part = m.group("dt").replace(" ", "T")
+        tz_part = m.group("tz")
+        iso_candidate = f"{dt_part}{'+00:00' if tz_part and tz_part.upper() == 'Z' else (tz_part or '')}"
+        try:
+            dt = datetime.fromisoformat(iso_candidate)
+        except ValueError:
+            return None
+        if dt.year < 1980 or dt.year > 2100:
+            return None
+        if dt.tzinfo is not None:
+            utc_dt = dt.astimezone(timezone.utc)
+            tz_label = "UTC" if tz_part and tz_part.upper() == "Z" else (tz_part or dt.tzname() or "unknown")
+            orig_fmt = dt.isoformat(timespec="seconds")
+            utc_fmt = utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            return orig_fmt, utc_fmt, tz_label
+        return dt.strftime("%Y-%m-%dT%H:%M:%S"), "unknown", "unspecified"
+
+    m2 = _ISO_TS_PATTERNS[1].match(text)
+    if m2:
+        tz_part = m2.group("tz")
+        base = f"{m2.group('y')}-{m2.group('m')}-{m2.group('d')}T{m2.group('H')}:{m2.group('M')}:{m2.group('S')}"
+        return parse_timestamp_string(f"{base}{tz_part or ''}")
+
+    return None
+
+
+def extract_video_creation_timestamp(
+    container: Any,
+    stream: Any,
+    video_path: str,
+) -> tuple[str, str, str, str]:
+    """Extract original video creation timestamp from trusted metadata sources only."""
+    candidate_keys = (
+        "com.apple.quicktime.creationdate",
+        "creation_time",
+        "creation_date",
+        "date",
+        "datetime",
+    )
+
+    container_meta = {str(k).lower(): str(v) for k, v in (getattr(container, "metadata", None) or {}).items()}
+    for key in candidate_keys:
+        if key in container_meta:
+            parsed = parse_timestamp_string(container_meta[key])
+            if parsed is not None:
+                orig, utc, tz = parsed
+                return orig, utc, tz, f"container_metadata:{key}"
+
+    stream_meta = {str(k).lower(): str(v) for k, v in (getattr(stream, "metadata", None) or {}).items()}
+    for key in candidate_keys:
+        if key in stream_meta:
+            parsed = parse_timestamp_string(stream_meta[key])
+            if parsed is not None:
+                orig, utc, tz = parsed
+                return orig, utc, tz, f"stream_metadata:{key}"
+
+    stem = Path(video_path).stem
+    for pat in _FILENAME_TS_PATTERNS:
+        m = pat.search(stem)
+        if m:
+            try:
+                dt = datetime(
+                    int(m.group("y")), int(m.group("m")), int(m.group("d")),
+                    int(m.group("H")), int(m.group("M")), int(m.group("S")),
+                )
+                if 1980 <= dt.year <= 2100:
+                    return dt.strftime("%Y-%m-%dT%H:%M:%S"), "unknown", "unspecified", "filename_pattern"
+            except ValueError:
+                pass
+
+    return "unknown", "unknown", "unknown", "unknown"
+
+
+def compute_file_sha256(file_path: str, chunk_size: int = 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_video_provenance(
+    container: Any,
+    stream: Any,
+    video_path: str,
+    video_rel: str,
+    duration_sec: float | None,
+    hash_source_video: bool = False,
+) -> VideoProvenance:
+    orig_ts, utc_ts, tz_label, ts_source = extract_video_creation_timestamp(
+        container, stream, video_path
+    )
+    fmt_name = "unknown"
+    try:
+        if getattr(container, "format", None) and getattr(container.format, "name", None):
+            fmt_name = str(container.format.name)
+    except Exception:
+        pass
+
+    video_hash = compute_file_sha256(video_path) if hash_source_video else ""
+
+    return VideoProvenance(
+        source_filename=os.path.basename(video_path),
+        source_relpath=video_rel,
+        source_creation_time=orig_ts,
+        source_creation_time_utc=utc_ts,
+        source_creation_timezone=tz_label,
+        source_creation_source=ts_source,
+        source_video_sha256=video_hash,
+        container_format=fmt_name,
+        duration_sec=duration_sec,
+    )
+
+
+def format_video_offset(seconds: float) -> str:
+    sec = max(0.0, float(seconds))
+    hours = int(sec // 3600)
+    minutes = int((sec % 3600) // 60)
+    rem = sec - (hours * 3600 + minutes * 60)
+    return f"{hours:02d}:{minutes:02d}:{rem:05.2f}"
+
+
+# ---------------------------------------------------------------------------
+# Visible forensic watermark (toggleable, applied only to exported snapshots)
+# ---------------------------------------------------------------------------
+
+def _choose_watermark_corner(
+    img_w: int,
+    img_h: int,
+    preferred: str,
+    subject_box: tuple[int, int, int, int] | None,
+) -> str:
+    if subject_box is None:
+        return preferred
+    sx1, sy1, sx2, sy2 = subject_box
+    cx = 0.5 * (sx1 + sx2)
+    cy = 0.5 * (sy1 + sy2)
+
+    clearances = {
+        "bottom_left": (img_h - sy2) + sx1,
+        "bottom_right": (img_h - sy2) + (img_w - sx2),
+        "top_left": sy1 + sx1,
+        "top_right": sy1 + (img_w - sx2),
+    }
+    if abs(cx - img_w * 0.5) < img_w * 0.15 and abs(cy - img_h * 0.5) < img_h * 0.15:
+        return preferred
+
+    pref_score = clearances.get(preferred, 0)
+    best_corner = max(clearances, key=clearances.get)
+    if clearances[best_corner] > pref_score + max(12, int(min(img_w, img_h) * 0.12)):
+        return best_corner
+    return preferred
+
+
+def apply_forensic_watermark(
+    image_bgr: np.ndarray,
+    meta: Mapping[str, Any],
+    config: ForensicConfig,
+    subject_box: tuple[int, int, int, int] | None = None,
+) -> np.ndarray:
+    if not config.watermark_enabled:
+        return image_bgr
+
+    canvas = image_bgr.copy()
+    h, w = canvas.shape[:2]
+    if w < 48 or h < 24:
+        return canvas
+
+    short_edge = min(w, h)
+    if config.watermark_compact == "auto":
+        compact = w < 360 or h < 220
+    else:
+        compact = bool(config.watermark_compact)
+
+    cls_name = str(meta.get("detection_class", "unknown"))
+    tid = meta.get("track_id", "?")
+    conf = float(meta.get("confidence", 0.0))
+    event_id = str(meta.get("event_id", ""))
+    src_file = str(meta.get("source_filename", "unknown"))
+    src_created = str(meta.get("source_creation_time", "unknown"))
+    det_ts = str(meta.get("detection_timestamp", "00:00:00.00"))
+    det_sec = float(meta.get("detection_timestamp_sec", 0.0))
+
+    short_event = event_id[:12] if len(event_id) > 12 else event_id
+    short_file = src_file if len(src_file) <= 28 else f"{src_file[:25]}..."
+
+    if compact:
+        if w < 180 or h < 110:
+            lines = [
+                f"BIPOD {cls_name} #{tid} {conf:.2f} @{det_sec:.1f}s",
+                f"{short_event}",
+            ]
+        else:
+            created_tag = src_created if src_created != "unknown" else "ts:unknown"
+            lines = [
+                f"BIPOD | {cls_name} #{tid} ({conf:.2f}) | {short_event}",
+                f"{short_file} | @{det_ts} | {created_tag}",
+            ]
+    else:
+        created_tag = f"Created: {src_created}" if src_created != "unknown" else "Created: unknown"
+        lines = [
+            f"BIPOD | {cls_name.upper()} | Track #{tid} | Conf {conf:.2f} | ID {event_id}",
+            f"Src: {short_file} | Offset: {det_ts} ({det_sec:.2f}s) | {created_tag}",
+        ]
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    base_scale = max(0.28, min(0.62, short_edge / 720.0))
+    thickness = 1 if base_scale < 0.52 else 2
+    pad_x = max(4, int(round(base_scale * 12)))
+    pad_y = max(3, int(round(base_scale * 10)))
+    line_gap = max(2, int(round(base_scale * 7)))
+    margin = max(3, int(round(short_edge * 0.015)))
+
+    max_box_w = max(40, w - 2 * margin)
+    scale = base_scale
+
+    for _ in range(16):
+        sizes = [cv2.getTextSize(line, font, scale, thickness)[0] for line in lines]
+        needed_w = max(sz[0] for sz in sizes) + 2 * pad_x
+        needed_h = sum(sz[1] for sz in sizes) + line_gap * (len(lines) - 1) + 2 * pad_y
+        if needed_w <= max_box_w and needed_h <= max(20, int(h * 0.45)):
+            break
+        scale *= 0.86
+        thickness = 1
+        pad_x = max(3, int(round(scale * 10)))
+        pad_y = max(2, int(round(scale * 8)))
+        line_gap = max(2, int(round(scale * 6)))
+
+    sizes = [cv2.getTextSize(line, font, scale, thickness)[0] for line in lines]
+    if max(sz[0] for sz in sizes) + 2 * pad_x > max_box_w:
+        trimmed = []
+        for line in lines:
+            cur = line
+            while len(cur) > 4 and cv2.getTextSize(cur, font, scale, thickness)[0][0] + 2 * pad_x > max_box_w:
+                cur = cur[:-1]
+            trimmed.append(cur)
+        lines = trimmed
+        sizes = [cv2.getTextSize(line, font, scale, thickness)[0] for line in lines]
+
+    box_w = min(w - 2 * margin, max(sz[0] for sz in sizes) + 2 * pad_x)
+    box_h = min(h - 2 * margin, sum(sz[1] for sz in sizes) + line_gap * (len(lines) - 1) + 2 * pad_y)
+    if box_w <= 4 or box_h <= 4:
+        return canvas
+
+    corner = _choose_watermark_corner(w, h, config.watermark_position, subject_box)
+    if corner == "top_left":
+        x1, y1 = margin, margin
+    elif corner == "top_right":
+        x1, y1 = max(margin, w - margin - box_w), margin
+    elif corner == "bottom_right":
+        x1, y1 = max(margin, w - margin - box_w), max(margin, h - margin - box_h)
+    else:
+        x1, y1 = margin, max(margin, h - margin - box_h)
+
+    x2 = min(w, x1 + box_w)
+    y2 = min(h, y1 + box_h)
+
+    roi = canvas[y1:y2, x1:x2]
+    dark = np.full_like(roi, (14, 16, 20), dtype=np.uint8)
+    cv2.addWeighted(dark, 0.72, roi, 0.28, 0.0, dst=roi)
+    cv2.rectangle(canvas, (x1, y1), (x2 - 1, y2 - 1), (80, 210, 255), 1, lineType=cv2.LINE_AA)
+
+    cursor_y = y1 + pad_y
+    for line, (_, line_h) in zip(lines, sizes):
+        baseline_y = min(y2 - 2, cursor_y + line_h)
+        cv2.putText(
+            canvas, line, (x1 + pad_x + 1, baseline_y + 1),
+            font, scale, (0, 0, 0), thickness, lineType=cv2.LINE_AA,
+        )
+        cv2.putText(
+            canvas, line, (x1 + pad_x, baseline_y),
+            font, scale, (245, 248, 252), thickness, lineType=cv2.LINE_AA,
+        )
+        cursor_y += line_h + line_gap
+
+    return canvas
+
+
+# ---------------------------------------------------------------------------
+# Zero-recompression JPEG APP1 EXIF + XMP segment injection (always active)
+# ---------------------------------------------------------------------------
+
+def _build_exif_app1_segment(meta: Mapping[str, Any]) -> bytes:
+    software = str(meta.get("software", BIPOD_SOFTWARE_NAME))
+    brand = str(meta.get("brand", BIPOD_BRAND_NAME))
+    proc_dt_exif = str(meta.get("processing_timestamp_exif", "1970:01:01 00:00:00"))
+    orig_dt_exif = str(meta.get("source_creation_time_exif") or proc_dt_exif)
+
+    summary_desc = (
+        f"Bipod Forensic | event={meta.get('event_id', '')} | "
+        f"class={meta.get('detection_class', '')} | track={meta.get('track_id', '')} | "
+        f"conf={meta.get('confidence', '')} | src={meta.get('source_filename', '')} | "
+        f"offset={meta.get('detection_timestamp', '')}"
+    )
+    user_comment_json = json.dumps(
+        {
+            "software": software,
+            "brand": brand,
+            "event_id": meta.get("event_id"),
+            "source_filename": meta.get("source_filename"),
+            "source_creation_time": meta.get("source_creation_time"),
+            "source_creation_time_utc": meta.get("source_creation_time_utc"),
+            "detection_timestamp": meta.get("detection_timestamp"),
+            "processing_timestamp": meta.get("processing_timestamp"),
+            "processing_timezone": meta.get("processing_timezone"),
+            "detection_class": meta.get("detection_class"),
+            "track_id": meta.get("track_id"),
+            "confidence": meta.get("confidence"),
+            "backend": meta.get("backend"),
+            "model": meta.get("model"),
+            "precision": meta.get("precision"),
+            "model_input_size": meta.get("model_input_size"),
+            "snapshot_dimensions": meta.get("snapshot_dimensions"),
+            "processor_hostname": meta.get("processor_hostname"),
+            "processor_fqdn": meta.get("processor_fqdn"),
+            "processor_username": meta.get("processor_username"),
+            "processor_system": meta.get("processor_system"),
+            "processor_release": meta.get("processor_release"),
+            "processor_machine": meta.get("processor_machine"),
+            "processor_python": meta.get("processor_python"),
+        },
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+
+    tiff_header = b"II" + struct.pack("<HI", 42, 8)
+
+    ifd0_specs = [
+        (0x010E, 2, summary_desc.encode("ascii", errors="replace") + b"\x00"),
+        (0x010F, 2, brand.encode("ascii", errors="replace") + b"\x00"),
+        (0x0110, 2, f"{software} {meta.get('model', '')}".strip().encode("ascii", errors="replace") + b"\x00"),
+        (0x0131, 2, f"{software} {meta.get('software_version', '')}".strip().encode("ascii", errors="replace") + b"\x00"),
+        (0x0132, 2, proc_dt_exif.encode("ascii", errors="replace") + b"\x00"),
+    ]
+    exif_sub_specs = [
+        (0x9003, 2, orig_dt_exif.encode("ascii", errors="replace") + b"\x00"),
+        (0x9004, 2, proc_dt_exif.encode("ascii", errors="replace") + b"\x00"),
+        (0x9286, 7, b"ASCII\x00\x00\x00" + user_comment_json.encode("ascii", errors="replace")),
+    ]
+
+    num_ifd0 = len(ifd0_specs) + 1
+    ifd0_size = 2 + num_ifd0 * 12 + 4
+    ifd0_data_offset = 8 + ifd0_size
+
+    ifd0_data = bytearray()
+    ifd0_entries = []
+    for tag, ftype, payload in sorted(ifd0_specs, key=lambda item: item[0]):
+        count = len(payload)
+        if count <= 4:
+            val_bytes = payload.ljust(4, b"\x00")
+        else:
+            ptr = ifd0_data_offset + len(ifd0_data)
+            val_bytes = struct.pack("<I", ptr)
+            ifd0_data.extend(payload)
+            if len(ifd0_data) % 2:
+                ifd0_data.append(0)
+        ifd0_entries.append(struct.pack("<HHI", tag, ftype, count) + val_bytes)
+
+    exif_sub_offset = ifd0_data_offset + len(ifd0_data)
+    ifd0_entries.append(struct.pack("<HHII", 0x8769, 4, 1, exif_sub_offset))
+    ifd0_entries.sort(key=lambda raw_entry: struct.unpack("<H", raw_entry[:2])[0])
+
+    ifd0_bytes = struct.pack("<H", num_ifd0) + b"".join(ifd0_entries) + struct.pack("<I", 0)
+
+    num_sub = len(exif_sub_specs)
+    sub_size = 2 + num_sub * 12 + 4
+    sub_data_offset = exif_sub_offset + sub_size
+    sub_data = bytearray()
+    sub_entries = []
+    for tag, ftype, payload in sorted(exif_sub_specs, key=lambda item: item[0]):
+        count = len(payload)
+        if count <= 4:
+            val_bytes = payload.ljust(4, b"\x00")
+        else:
+            ptr = sub_data_offset + len(sub_data)
+            val_bytes = struct.pack("<I", ptr)
+            sub_data.extend(payload)
+            if len(sub_data) % 2:
+                sub_data.append(0)
+        sub_entries.append(struct.pack("<HHI", tag, ftype, count) + val_bytes)
+
+    sub_bytes = struct.pack("<H", num_sub) + b"".join(sub_entries) + struct.pack("<I", 0)
+    tiff_payload = tiff_header + ifd0_bytes + bytes(ifd0_data) + sub_bytes + bytes(sub_data)
+    app1_body = EXIF_HEADER + tiff_payload
+    if len(app1_body) + 2 > 65535:
+        raise ValueError("EXIF APP1 segment exceeds 64KB JPEG limit")
+    return b"\xff\xe1" + struct.pack(">H", len(app1_body) + 2) + app1_body
+
+
+def _build_xmp_app1_segment(meta: Mapping[str, Any]) -> bytes:
+    ordered_fields = [
+        ("Software", meta.get("software", BIPOD_SOFTWARE_NAME)),
+        ("Brand", meta.get("brand", BIPOD_BRAND_NAME)),
+        ("SoftwareVersion", meta.get("software_version", BIPOD_VIDEO_VERSION)),
+        ("EventID", meta.get("event_id", "")),
+        ("SourceFilename", meta.get("source_filename", "unknown")),
+        ("SourceRelativePath", meta.get("source_relpath", "unknown")),
+        ("SourceCreationTime", meta.get("source_creation_time", "unknown")),
+        ("SourceCreationTimeUTC", meta.get("source_creation_time_utc", "unknown")),
+        ("SourceCreationTimezone", meta.get("source_creation_timezone", "unknown")),
+        ("SourceCreationTimestampSource", meta.get("source_creation_source", "unknown")),
+        ("SourceVideoSHA256", meta.get("source_video_sha256", "")),
+        ("DetectionTimestamp", meta.get("detection_timestamp", "00:00:00.00")),
+        ("DetectionTimestampSec", meta.get("detection_timestamp_sec", "")),
+        ("ProcessingTimestamp", meta.get("processing_timestamp", "")),
+        ("ProcessingTimezone", meta.get("processing_timezone", "")),
+        ("DetectionClass", meta.get("detection_class", "unknown")),
+        ("TrackID", meta.get("track_id", "")),
+        ("Confidence", meta.get("confidence", "")),
+        ("Backend", meta.get("backend", "unknown")),
+        ("Device", meta.get("device", "AUTO")),
+        ("Model", meta.get("model", "unknown")),
+        ("Precision", meta.get("precision", "unknown")),
+        ("ModelInputSize", meta.get("model_input_size", "unknown")),
+        ("SnapshotDimensions", meta.get("snapshot_dimensions", "unknown")),
+        ("ProcessorHostname", meta.get("processor_hostname", "unknown")),
+        ("ProcessorFQDN", meta.get("processor_fqdn", "unknown")),
+        ("ProcessorUsername", meta.get("processor_username", "unknown")),
+        ("ProcessorSystem", meta.get("processor_system", "unknown")),
+        ("ProcessorRelease", meta.get("processor_release", "unknown")),
+        ("ProcessorMachine", meta.get("processor_machine", "unknown")),
+        ("ProcessorPython", meta.get("processor_python", "unknown")),
+    ]
+
+    xml_tags = "\n".join(
+        f"      <bipod:{tag}>{xml_escape(str(val))}</bipod:{tag}>"
+        for tag, val in ordered_fields
+        if val is not None and str(val) != ""
+    )
+
+    xmp_xml = (
+        '<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/">\n'
+        '  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
+        '    <rdf:Description rdf:about=""\n'
+        '        xmlns:xmp="http://ns.adobe.com/xap/1.0/"\n'
+        '        xmlns:dc="http://purl.org/dc/elements/1.1/"\n'
+        f'        xmlns:bipod="{XMP_NAMESPACE_URI}">\n'
+        f'      <xmp:CreatorTool>{xml_escape(str(meta.get("software", BIPOD_SOFTWARE_NAME)))}</xmp:CreatorTool>\n'
+        f'      <xmp:CreateDate>{xml_escape(str(meta.get("processing_timestamp", "")))}</xmp:CreateDate>\n'
+        f'{xml_tags}\n'
+        '    </rdf:Description>\n'
+        '  </rdf:RDF>\n'
+        '</x:xmpmeta>\n'
+        '<?xpacket end="w"?>'
+    ).encode("utf-8")
+
+    app1_body = XMP_HEADER + xmp_xml
+    if len(app1_body) + 2 > 65535:
+        raise ValueError("XMP APP1 segment exceeds 64KB JPEG limit")
+    return b"\xff\xe1" + struct.pack(">H", len(app1_body) + 2) + app1_body
+
+
+def inject_jpeg_metadata_bytes(jpeg_bytes: bytes, meta: Mapping[str, Any]) -> bytes:
+    if len(jpeg_bytes) < 4 or jpeg_bytes[:2] != b"\xff\xd8":
+        raise ValueError("Invalid JPEG bitstream: missing SOI marker")
+
+    exif_seg = _build_exif_app1_segment(meta)
+    xmp_seg = _build_xmp_app1_segment(meta)
+
+    insert_pos = 2
+    if len(jpeg_bytes) >= 6 and jpeg_bytes[2:4] == b"\xff\xe0":
+        seg_len = struct.unpack(">H", jpeg_bytes[4:6])[0]
+        if 2 + 2 + seg_len <= len(jpeg_bytes):
+            insert_pos = 2 + 2 + seg_len
+
+    return jpeg_bytes[:insert_pos] + exif_seg + xmp_seg + jpeg_bytes[insert_pos:]
+
+
+# ---------------------------------------------------------------------------
+# Event ID & Export Pipeline
+# ---------------------------------------------------------------------------
+
+def make_event_id(video_prefix: str, track_id: int, class_name: str) -> str:
+    raw = f"{video_prefix}:{int(track_id)}:{class_name}".encode("utf-8")
+    short_digest = hashlib.sha256(raw).hexdigest()[:12]
+    return f"bipod-{video_prefix}-t{int(track_id)}-{short_digest}"
+
+
+def _iso_to_exif_datetime(iso_str: str) -> str | None:
+    if not iso_str or iso_str == "unknown":
+        return None
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})", iso_str)
+    if not m:
+        return None
+    return f"{m.group(1)}:{m.group(2)}:{m.group(3)} {m.group(4)}:{m.group(5)}:{m.group(6)}"
+
+
+def build_snapshot_provenance(
+    *,
+    event_id: str,
+    video_prov: VideoProvenance,
+    processor_ctx: Mapping[str, str],
+    detection_class: str,
+    track_id: int,
+    confidence: float,
+    detection_timestamp_sec: float,
+    snapshot_shape: tuple[int, ...],
+) -> dict[str, Any]:
+    snap_h, snap_w = int(snapshot_shape[0]), int(snapshot_shape[1])
+    now_local = datetime.now().astimezone()
+    proc_iso = now_local.isoformat(timespec="seconds")
+    proc_exif = now_local.strftime("%Y:%m:%d %H:%M:%S")
+
+    record: dict[str, Any] = dict(processor_ctx)
+    record.update({
+        "event_id": event_id,
+        "source_filename": video_prov.source_filename,
+        "source_relpath": video_prov.source_relpath,
+        "source_creation_time": video_prov.source_creation_time,
+        "source_creation_time_utc": video_prov.source_creation_time_utc,
+        "source_creation_timezone": video_prov.source_creation_timezone,
+        "source_creation_source": video_prov.source_creation_source,
+        "source_creation_time_exif": _iso_to_exif_datetime(video_prov.source_creation_time),
+        "source_video_sha256": video_prov.source_video_sha256,
+        "detection_timestamp": format_video_offset(detection_timestamp_sec),
+        "detection_timestamp_sec": round(float(detection_timestamp_sec), 2),
+        "processing_timestamp": proc_iso,
+        "processing_timestamp_exif": proc_exif,
+        "detection_class": str(detection_class),
+        "track_id": int(track_id),
+        "confidence": round(float(confidence), 4),
+        "snapshot_dimensions": f"{snap_w}x{snap_h}",
+    })
+    return record
+
+
+def export_forensic_snapshot(
+    snapshot_dir: str,
+    filename: str,
+    crop_bgr: np.ndarray,
+    provenance: Mapping[str, Any],
+    config: ForensicConfig,
+    subject_box_in_crop: tuple[int, int, int, int] | None = None,
+    logger: Any = None,
+) -> tuple[bool, str, dict[str, Any]]:
+    """
+    Render watermark (if enabled), encode JPEG once, unconditionally inject XMP/EXIF
+    metadata without recompression, atomically commit to disk, and compute SHA-256 of
+    the exact final JPEG file bytes.
+    """
+    final_path = os.path.join(snapshot_dir, filename)
+    temp_path = final_path + f".{os.getpid()}.tmp.jpg"
+    updated_meta = dict(provenance)
+
+    def _warn(msg: str) -> None:
+        if logger is not None:
+            logger(msg)
+
+    try:
+        render_img = crop_bgr
+        if config.watermark_enabled:
+            try:
+                render_img = apply_forensic_watermark(
+                    crop_bgr, updated_meta, config, subject_box=subject_box_in_crop
+                )
+            except Exception as wm_exc:
+                _warn(f"[FORENSIC] Watermark failed for {filename}: {wm_exc}")
+                render_img = crop_bgr
+
+        ok, encoded = cv2.imencode(
+            ".jpg", render_img, [cv2.IMWRITE_JPEG_QUALITY, config.jpeg_quality]
+        )
+        if not ok or encoded is None or encoded.size == 0:
+            return False, "", updated_meta
+
+        jpeg_bytes = encoded.tobytes()
+
+        # Unconditionally embed full EXIF + XMP metadata
+        try:
+            jpeg_bytes = inject_jpeg_metadata_bytes(jpeg_bytes, updated_meta)
+        except Exception as meta_exc:
+            _warn(f"[FORENSIC] JPEG metadata embedding failed for {filename}: {meta_exc}")
+
+        with open(temp_path, "wb") as f:
+            f.write(jpeg_bytes)
+            f.flush()
+            os.fsync(f.fileno())
+
+        if not os.path.isfile(temp_path) or os.path.getsize(temp_path) == 0:
+            return False, "", updated_meta
+
+        os.replace(temp_path, final_path)
+
+        snap_sha256 = ""
+        if config.snapshot_hash_enabled:
+            try:
+                snap_sha256 = compute_file_sha256(final_path)
+            except Exception as hash_exc:
+                _warn(f"[FORENSIC] SHA-256 hashing failed for {filename}: {hash_exc}")
+                snap_sha256 = ""
+
+        updated_meta["snapshot_sha256"] = snap_sha256
+        return True, snap_sha256, updated_meta
+
+    except Exception as exc:
+        _warn(f"[FORENSIC] Snapshot export failed for {filename}: {exc}")
+        return False, "", updated_meta
+    finally:
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except OSError:
+            pass
