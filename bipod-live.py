@@ -369,59 +369,83 @@ def put_latest(target: mp.Queue, item: Any) -> Any | None:
     return evicted
 
 
-def close_mp_queue(q: Any) -> None:
+def close_mp_queue(q: Any, timeout_sec: float = 1.0) -> None:
     """Safely close and detach a multiprocessing queue without hanging shutdown."""
     if q is None:
         return
-    try:
-        while True:
-            q.get_nowait()
-    except Exception:
-        pass
-    try:
-        q.cancel_join_thread()
-    except Exception:
-        pass
-    try:
-        q.close()
-    except Exception:
-        pass
+
+    def _drain_bounded() -> None:
+        for _ in range(128):
+            try:
+                q.get_nowait()
+            except Exception:
+                break
+
+    def _detach_and_close() -> None:
+        try:
+            q.cancel_join_thread()
+        except Exception:
+            pass
+        try:
+            q.close()
+        except Exception:
+            pass
+
+    t_drain = threading.Thread(target=_drain_bounded, daemon=True)
+    t_drain.start()
+    t_drain.join(timeout=min(0.25, timeout_sec))
+
+    t_close = threading.Thread(target=_detach_and_close, daemon=True)
+    t_close.start()
+    t_close.join(timeout=max(0.2, timeout_sec))
 
 
 def force_kill_tree(proc: mp.Process | None) -> None:
     """Kill a process and all its descendants, bypassing graceful shutdown."""
-    if proc is None or not proc.is_alive():
+    if proc is None:
         return
     pid = proc.pid
-    if pid is None:
+    alive = False
+    try:
+        alive = bool(proc.is_alive())
+    except Exception:
+        alive = False
+    if not alive and pid is None:
         return
-    if sys.platform.startswith("win"):
+
+    if sys.platform.startswith("win") and pid is not None:
         try:
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(pid)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=5,
+                timeout=3,
                 check=False,
             )
         except Exception:
             LOG.debug("taskkill failed for pid %s", pid, exc_info=True)
-    else:
+    elif pid is not None:
         try:
             os.killpg(os.getpgid(pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
+        except (ProcessLookupError, PermissionError, OSError):
             try:
-                proc.kill()
+                if hasattr(proc, "kill"):
+                    proc.kill()
             except Exception:
                 pass
     try:
-        proc.join(timeout=2.0)
+        proc.join(timeout=1.0)
     except Exception:
         pass
 
 
-def terminate_process(proc: mp.Process | None, stop_ev: Any = None, grace_sec: float = 5.0) -> None:
-    """Gracefully stop a child process, escalating to SIGTERM then SIGKILL."""
+def terminate_process(
+    proc: mp.Process | None,
+    stop_ev: Any = None,
+    grace_sec: float = 2.0,
+    force_immediately: bool = False,
+) -> None:
+    """Stop a child process cleanly with bounded waits and SIGKILL fallback."""
     if proc is None:
         return
     if stop_ev is not None:
@@ -429,18 +453,25 @@ def terminate_process(proc: mp.Process | None, stop_ev: Any = None, grace_sec: f
             stop_ev.set()
         except Exception:
             pass
+
     try:
+        if force_immediately:
+            force_kill_tree(proc)
+            return
+
         if proc.is_alive():
-            proc.join(timeout=grace_sec)
+            proc.join(timeout=max(0.2, float(grace_sec)))
         if proc.is_alive():
             if sys.platform.startswith("win"):
                 force_kill_tree(proc)
-            else:
+                return
+            try:
                 proc.terminate()
-                proc.join(timeout=3.0)
-        if proc.is_alive() and hasattr(proc, "kill"):
-            proc.kill()
-            proc.join(timeout=2.0)
+            except Exception:
+                pass
+            proc.join(timeout=1.5)
+        if proc.is_alive():
+            force_kill_tree(proc)
     except Exception:
         LOG.debug("Error terminating child process", exc_info=True)
 
