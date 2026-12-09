@@ -1032,7 +1032,7 @@ def main() -> int:
             f"sha256={'on' if forensics_cfg.get('sha256_enabled', True) else 'off'}"
         )
 
-    origin_ctx = _collect_origin_context() if forensic_enabled else {}
+    origin_ctx = _collect_origin_context(forensics_cfg) if forensic_enabled else {}
 
     detector = None
     try:
