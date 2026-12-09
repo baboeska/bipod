@@ -9,7 +9,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-python -m venv bipod-yolo26s-ov
+python -m venv bipod-ov
 call bipod-ov\Scripts\activate.bat
 
 python -m pip install --upgrade pip
