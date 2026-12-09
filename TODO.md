@@ -19,6 +19,8 @@ Cloud storage upload caapacity for detections etc, perhaps a bandwidth limited t
 
 Fix self-test failure on synthetic junk frame, not an actual problem just looks nicer.
 
+Email/SMS/Telegram/Signal notifications of object detection?
+
 
 ## Bipod Image
 
