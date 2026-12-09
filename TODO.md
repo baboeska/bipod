@@ -17,6 +17,8 @@ Ensure auto deletion of old data is working and surgical.
 
 Cloud storage upload caapacity for detections etc, perhaps a bandwidth limited text or peak confidence snapshot mode.
 
+Fix self-test failure on synthetic junk frame, not an actual problem just looks nicer.
+
 
 ## Bipod Image
 
