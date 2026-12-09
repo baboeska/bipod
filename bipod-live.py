@@ -423,9 +423,13 @@ def force_kill_tree(proc: mp.Process | None) -> None:
             )
         except Exception:
             LOG.debug("taskkill failed for pid %s", pid, exc_info=True)
-    elif pid is not None:
+     elif pid is not None:
         try:
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
+            pgid = os.getpgid(pid)
+            if pgid != os.getpgrp():
+                os.killpg(pgid, signal.SIGKILL)
+            elif hasattr(proc, "kill"):
+                proc.kill()
         except (ProcessLookupError, PermissionError, OSError):
             try:
                 if hasattr(proc, "kill"):
@@ -566,6 +570,14 @@ def _ignore_worker_sigint() -> None:
     except Exception:
         pass
 
+def _isolate_process_group() -> None:
+    """Detach child from parent PGID on POSIX so os.killpg only targets this worker tree."""
+    if not sys.platform.startswith("win"):
+        try:
+            os.setpgrp()
+        except OSError:
+            LOG.debug("Could not set process group for child worker", exc_info=True)
+
 
 def camera_process(
     name: str,
@@ -578,6 +590,7 @@ def camera_process(
 ) -> None:
     """Isolated camera capture/reconnect loop with optional junk-frame prefilter."""
     _ignore_worker_sigint()
+    _isolate_process_group()
     logging.basicConfig(
         level=getattr(logging, str(cfg.get("logging", {}).get("level", "INFO")).upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(processName)s %(message)s",
@@ -2994,7 +3007,7 @@ class Supervisor:
                                     proc,
                                     self.camera_stop.get(name),
                                     grace_sec=1.0,
-                                    force_immediately=camera_stale,
+                                    force_immediately=False,
                                 )
                             self.camera_restart_backoff[name] = min(60.0, self.camera_restart_backoff[name] * 2.0)
                             self.start_camera(name)
