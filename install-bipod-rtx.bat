@@ -26,9 +26,9 @@ REM -------------------------------------------------
 echo.
 echo STEP 1: Creating Virtual Environment...
 
-py -3.12 -m venv rfdetr-env
+py -3.12 -m venv bipod-rtx-env
 
-call rfdetr-env\Scripts\activate.bat
+call bipod-rtx-env\Scripts\activate.bat
 
 python -m pip install --upgrade pip
 
@@ -104,7 +104,7 @@ echo =================================================
 echo.
 echo To run Bipod:
 echo.
-echo call rfdetr-env\Scripts\activate.bat
+echo call bipod-rtx\Scripts\activate.bat
 echo python bipod-video-rtx.py -i Videos -o Video_Events -m rfdetr_trt_model\rfdetr-large_fp16.trt
 echo.
 
