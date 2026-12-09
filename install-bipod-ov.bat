@@ -9,8 +9,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
-python -m venv bipod-ov
-call bipod-ov\Scripts\activate.bat
+python -m venv bipod-ov-env
+call bipod-ov-env\Scripts\activate.bat
 
 python -m pip install --upgrade pip
 pip install ultralytics openvino opencv-python tqdm supervision av trackers
