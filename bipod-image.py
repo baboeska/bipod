@@ -865,16 +865,21 @@ def write_sorted_image(
     }
 
 
-def _collect_origin_context() -> dict:
-    """Best-effort processor context (only if fmod exposes it)."""
-    if fmod is None or not hasattr(fmod, "collect_processor_context"):
-        return {}
-    try:
-        return fmod.collect_processor_context(
-            backend_name="", model_path="", device="AUTO",
-        )
-    except Exception:
-        return {}
+def _collect_origin_context(forensics_cfg: dict) -> dict:
+    ctx: dict = {}
+    if fmod is not None and hasattr(fmod, "collect_processor_context"):
+        try:
+            ctx = dict(fmod.collect_processor_context(
+                backend_name="", model_path="", device="AUTO",
+            ))
+        except Exception:
+            ctx = {}
+    origin = forensics_cfg.get("origin") if isinstance(forensics_cfg.get("origin"), dict) else {}
+    for key in ("site", "operator", "location"):
+        val = origin.get(key)
+        if isinstance(val, str) and val.strip():
+            ctx[f"origin_{key}"] = val.strip()
+    return ctx
 
 
 # ---------------------------------------------------------------------------
