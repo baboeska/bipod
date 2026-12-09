@@ -915,7 +915,164 @@ def inject_jpeg_metadata_bytes(jpeg_bytes: bytes, meta: Mapping[str, Any]) -> by
             insert_pos = 2 + 2 + seg_len
     return jpeg_bytes[:insert_pos] + exif_seg + xmp_seg + jpeg_bytes[insert_pos:]
 
+# ---------------------------------------------------------------------------
+# Zero-recompression JPEG metadata *extraction* + verification
+# ---------------------------------------------------------------------------
 
+def extract_jpeg_metadata_bytes(jpeg_bytes: bytes) -> dict[str, Any]:
+    """
+    Parse APP1 EXIF + XMP segments out of a JPEG bitstream.
+
+    Returns a flat dict with two flavours of key:
+      * XMP <bipod:Tag> values, keyed by tag name (e.g. "ProcessorHostname").
+      * "UserCommentJSON" — the parsed EXIF UserComment JSON, if present.
+
+    Returns {} if the JPEG is malformed or carries no Bipod metadata.
+    Safe on arbitrary JPEGs — never raises.
+    """
+    result: dict[str, Any] = {}
+    if not jpeg_bytes or len(jpeg_bytes) < 4 or jpeg_bytes[:2] != b"\xff\xd8":
+        return result
+
+    pos = 2
+    n = len(jpeg_bytes)
+    exif_payload: bytes | None = None
+    xmp_payload: bytes | None = None
+
+    while pos + 4 <= n:
+        if jpeg_bytes[pos] != 0xFF:
+            break
+        marker = jpeg_bytes[pos + 1]
+        if marker in (0xD8, 0xD9):          # SOI/EOI
+            pos += 2
+            continue
+        if marker == 0xDA:                   # SOS — image data starts
+            break
+        seg_len = struct.unpack(">H", jpeg_bytes[pos + 2:pos + 4])[0]
+        seg_start = pos + 4
+        seg_end = seg_start + seg_len - 2
+        if seg_len < 2 or seg_end > n:
+            break
+        payload = jpeg_bytes[seg_start:seg_end]
+        if marker == 0xE1:
+            if payload.startswith(EXIF_HEADER):
+                exif_payload = payload[len(EXIF_HEADER):]
+            elif payload.startswith(XMP_HEADER):
+                xmp_payload = payload[len(XMP_HEADER):]
+        pos = seg_end
+
+    # --- XMP extraction ---------------------------------------------------
+    if xmp_payload:
+        text = xmp_payload.decode("utf-8", errors="replace")
+        tags = (
+            "Software", "Brand", "SoftwareVersion", "EventID",
+            "SourceFilename", "SourceRelativePath",
+            "SourceCreationTime", "SourceCreationTimeUTC",
+            "SourceCreationTimezone", "SourceCreationTimestampSource",
+            "SourceVideoSHA256",
+            "DetectionTimestamp", "DetectionTimestampSec",
+            "ProcessingTimestamp", "ProcessingTimezone",
+            "DetectionClass", "TrackID", "Confidence",
+            "Backend", "Device", "Model", "Precision",
+            "ModelInputSize", "SnapshotDimensions", "SnapshotSHA256",
+            "ProcessorHostname", "ProcessorFQDN", "ProcessorUsername",
+            "ProcessorSystem", "ProcessorRelease", "ProcessorMachine",
+            "ProcessorPython",
+            "OriginSite", "OriginOperator", "OriginLocation",
+        )
+        for tag in tags:
+            m = re.search(
+                rf"<bipod:{tag}>(.*?)</bipod:{tag}>", text, re.DOTALL
+            )
+            if m:
+                result[tag] = m.group(1)
+
+    # --- EXIF UserComment JSON -------------------------------------------
+    if exif_payload:
+        try:
+            # The UserComment tag (0x9286) payload begins with an 8-byte
+            # character-code header: "ASCII\x00\x00\x00".
+            idx = exif_payload.find(b"ASCII\x00\x00\x00")
+            if idx >= 0:
+                json_start = exif_payload.find(b"{", idx)
+                if json_start >= 0:
+                    # The JSON is self-delimiting; trim at first NUL.
+                    candidate = exif_payload[json_start:].split(b"\x00")[0]
+                    result["UserCommentJSON"] = json.loads(
+                        candidate.decode("ascii", errors="replace")
+                    )
+        except Exception:
+            # Malformed UserComment must never break verification
+            pass
+
+    return result
+
+
+def verify_jpeg_snapshot(
+    file_path: str,
+    expected_sha256: Optional[str] = None,
+) -> tuple[bool, str]:
+    """
+    Verify an exported Bipod JPEG snapshot.
+
+    Checks (in order):
+      1. File exists and is a valid JPEG (SOI marker).
+      2. Bipod XMP or EXIF metadata is present.
+      3. If `expected_sha256` is supplied, recomputed file hash matches it.
+      4. If the JPEG embeds a non-empty <bipod:SnapshotSHA256>, it matches.
+
+    `expected_sha256` is meant to come from an external ledger:
+      * bipod-image.py   → sorted_ledger.csv `dest_sha256` column
+      * bipod-video.py   → events.csv `snapshot_sha256` column
+      * bipod-live.py    → SQLite `events.objects` tail or tracks.csv
+
+    Returns (ok, message). Message is a single line, human readable.
+    """
+    p = Path(file_path)
+    try:
+        data = p.read_bytes()
+    except OSError as exc:
+        return False, f"cannot read file: {exc}"
+
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        return False, "not a JPEG (missing SOI marker)"
+
+    meta = extract_jpeg_metadata_bytes(data)
+    if not meta:
+        return False, "no Bipod XMP/EXIF metadata found"
+
+    actual_sha = hashlib.sha256(data).hexdigest()
+
+    # External expected hash (from ledger)
+    if expected_sha256:
+        exp = expected_sha256.strip().lower()
+        if exp and exp != actual_sha:
+            return False, (
+                f"sha256 mismatch vs ledger: "
+                f"expected {exp[:16]}… got {actual_sha[:16]}…"
+            )
+
+    # Embedded hash (self-consistency)
+    embedded = str(meta.get("SnapshotSHA256") or "").strip()
+    if embedded and embedded.lower() != actual_sha:
+        return False, (
+            f"embedded SnapshotSHA256 mismatch: "
+            f"XMP says {embedded[:16]}…, file is {actual_sha[:16]}…"
+        )
+
+    # Identity tags — report what we found, don't fail if any are missing
+    id_bits = []
+    for k in ("ProcessorHostname", "ProcessorUsername", "ProcessorSystem"):
+        v = str(meta.get(k) or "").strip()
+        if v:
+            id_bits.append(f"{k}={v}")
+    for k in ("OriginSite", "OriginOperator", "OriginLocation"):
+        v = str(meta.get(k) or "").strip()
+        if v:
+            id_bits.append(f"{k}={v}")
+    id_summary = ", ".join(id_bits) if id_bits else "no identity tags"
+
+    return True, f"OK (sha256={actual_sha[:16]}…; {id_summary})"
 # ---------------------------------------------------------------------------
 # Event ID helpers (both naming conventions)
 # ---------------------------------------------------------------------------
