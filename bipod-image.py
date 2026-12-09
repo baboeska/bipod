@@ -748,6 +748,9 @@ def _build_sort_meta(
         "processor_release": origin.get("release", ""),
         "processor_machine": origin.get("machine", ""),
         "processor_python": origin.get("python", ""),
+        "origin_site":     origin.get("origin_site", ""),
+        "origin_operator": origin.get("origin_operator", ""),
+        "origin_location": origin.get("origin_location", ""),
     }
 
 
