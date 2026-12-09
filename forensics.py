@@ -28,6 +28,7 @@ from typing import Optional, Tuple, Dict, Any
 
 import cv2
 import numpy as np
+import shutil
 
 # Try to import PIL, fall back gracefully
 try:
