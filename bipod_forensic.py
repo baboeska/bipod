@@ -961,14 +961,22 @@ def _iter_jpeg_segments(jpeg_bytes: bytes):
         return
     pos = 2
     n = len(jpeg_bytes)
-    while pos + 4 <= n:
+    while pos + 2 <= n:
         if jpeg_bytes[pos] != 0xFF:
             return
+        # Skip any 0xFF fill bytes before the marker code
+        while pos + 1 < n and jpeg_bytes[pos + 1] == 0xFF:
+            pos += 1
+        if pos + 2 > n:
+            return
         marker = jpeg_bytes[pos + 1]
+        if marker == 0x00:
+            pos += 2
+            continue
         if marker in (0xD8, 0xD9) or marker == 0x01 or 0xD0 <= marker <= 0xD7:
             pos += 2
             continue
-        if marker == 0xDA:
+        if marker == 0xDA or pos + 4 > n:
             return
         seg_len = struct.unpack(">H", jpeg_bytes[pos + 2:pos + 4])[0]
         seg_start = pos + 4
@@ -977,6 +985,7 @@ def _iter_jpeg_segments(jpeg_bytes: bytes):
             return
         yield marker, pos, seg_end, jpeg_bytes[seg_start:seg_end]
         pos = seg_end
+
 
 
 def _strip_bipod_app1_segments(jpeg_bytes: bytes) -> tuple[bytes, int]:
