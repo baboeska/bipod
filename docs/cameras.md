@@ -106,7 +106,7 @@ The smallest possible camera definition contains only a `source`. Everything els
 ```yaml
 cameras:
   cam_10:
-    source: "http://192.168.50.10:81/stream"
+    source: "http://192.168.1.10:81/stream"
 ```
 
 ---
@@ -121,12 +121,12 @@ cameras:
 
 * **HTTP MJPEG Stream** *(Common on ESP32-CAM devices)*
   ```yaml
-  source: "http://192.168.50.10:81/stream"
+  source: "http://192.168.1.10:81/stream"
   ```
 
 * **RTSP Stream** *(Common on IP cameras and NVRs)*
   ```yaml
-  source: "rtsp://user:password@192.168.50.10:554/stream1"
+  source: "rtsp://user:password@192.168.1.10:554/stream1"
   ```
 
 * **Local Webcam** *(Uses the first local camera device)*
@@ -152,7 +152,7 @@ These settings control how detection runs for a specific camera.
 
 ```yaml
 cam_front:
-  source: "http://192.168.50.10:81/stream"
+  source: "http://192.168.1.10:81/stream"
   confidence: 0.55
 ```
 
@@ -381,7 +381,7 @@ timelapse:
 **Camera override:**
 ```yaml
 cam_front:
-  source: "http://192.168.50.10:81/stream"
+  source: "http://192.168.1.10:81/stream"
 
   timelapse:
     interval_seconds: 30
@@ -433,7 +433,7 @@ junk_filter:
 Useful for night-vision cameras, very dark scenes, or cameras intentionally aimed into low-light areas:
 ```yaml
 cam_dark_shed:
-  source: "http://192.168.50.40:81/stream"
+  source: "http://192.168.1.40:81/stream"
 
   junk_filter:
     enabled: false
@@ -442,7 +442,7 @@ cam_dark_shed:
 #### Stricter Camera
 ```yaml
 cam_hd_gate:
-  source: "http://192.168.50.50:81/stream"
+  source: "http://192.168.1.50:81/stream"
 
   junk_filter:
     enabled: true
@@ -464,7 +464,7 @@ cameras:
 
   # Front Door Camera
   cam_front:
-    source: "http://192.168.50.10:81/stream"
+    source: "http://192.168.1.10:81/stream"
 
     confidence: 0.45
 
@@ -489,7 +489,7 @@ cameras:
 
   # Backyard Camera
   cam_back:
-    source: "http://192.168.50.20:81/stream"
+    source: "http://192.168.1.20:81/stream"
 
     confidence: 0.60
 
@@ -506,7 +506,7 @@ cameras:
 
   # Paddock Camera
   cam_paddock:
-    source: "http://192.168.50.30:81/stream"
+    source: "http://192.168.1.30:81/stream"
 
     confidence: 0.55
 
