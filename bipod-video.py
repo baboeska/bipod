@@ -229,12 +229,14 @@ def is_within(path: str | Path, parent: str | Path) -> bool:
 def pick_primary(names: set[str], priority_rank: dict[str, int] = PRIORITY_RANK) -> str:
     if not names:
         return "empty_or_unknown"
-    return min(names, key=lambda n: (priority_rank.get(n, len(priority_rank)), n))
+    ordered = sorted(names, key=lambda n: (priority_rank.get(n, len(priority_rank)), n))
+    return "+".join(ordered)
 
 
 def safe_component(value: str, max_len: int = 100) -> str:
-    value = re.sub(r"[^A-Za-z0-9_-]+", "_", value).strip("_")
+    value = re.sub(r"[^A-Za-z0-9_+-]+", "_", value).strip("_+")
     return (value or "unknown")[:max_len]
+
 
 
 def unique_video_prefix(video_rel: str) -> str:
@@ -726,7 +728,7 @@ def video_worker(
         primary_class = pick_primary(set(class_counts), priority_rank)
         status = "interrupted" if stop_event.is_set() else "completed"
 
-        primary_dir = safe_component(primary_class, 24)
+        primary_dir = safe_component(primary_class, 80)
         date_dir = extract_date_folder(video_prov)
         target_snap_dir = os.path.join(snapshot_dir, primary_dir, date_dir)
         if tracks:
