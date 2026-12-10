@@ -32,7 +32,8 @@
 ---
 
 ## 🎬 Bipod Video
-- [ ] **Add pause button** to playback controls.
+- [ ] **Add working pause button** to playback controls.
+- [ ] Sort snapshots into category and time stamp folders during processing
 
 ---
 
