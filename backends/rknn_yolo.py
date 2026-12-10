@@ -7,8 +7,8 @@ Design notes:
 - Letterboxes BGR -> RGB frames to `(input_size, input_size)` and maps boxes
   back to the original unpadded image coordinates so downstream consumers
   receive consistent pixel boxes.
-- Supports YOLOv5, YOLO11 / end-to-end / raw outputs, and YOLO26 split-head
-  output layouts.
+- Supports split `(1, 4, N)` + `(1, nc, N)` heads, YOLOv5, YOLO11 / end-to-end /
+  raw outputs, and YOLO26 split-head output layouts.
 - Implements `close()` to release the RKNN NPU runtime cleanly.
 """
 
@@ -110,6 +110,46 @@ def _unletterbox_xyxy(
     return out
 
 
+def _nms_xyxy(
+    boxes_xyxy: np.ndarray,
+    scores: np.ndarray,
+    class_ids: np.ndarray,
+    conf_thresh: float,
+    nms_thresh: float = 0.45,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Run NMS on `xyxy` boxes in letterboxed image space."""
+    if len(boxes_xyxy) == 0:
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0,), dtype=np.float32),
+            np.empty((0,), dtype=int),
+        )
+
+    xywh_list = [
+        [
+            float(b[0]),
+            float(b[1]),
+            max(0.0, float(b[2] - b[0])),
+            max(0.0, float(b[3] - b[1])),
+        ]
+        for b in boxes_xyxy
+    ]
+    indices = cv2.dnn.NMSBoxes(xywh_list, scores.tolist(), conf_thresh, nms_thresh)
+    if len(indices) == 0:
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0,), dtype=np.float32),
+            np.empty((0,), dtype=int),
+        )
+
+    keep = np.asarray(indices).flatten().astype(int)
+    return (
+        boxes_xyxy[keep].astype(np.float32),
+        scores[keep].astype(np.float32),
+        class_ids[keep].astype(int),
+    )
+
+
 class RknnYoloBackend(ImageDetector):
     """Runs YOLO object detection on Rockchip NPU hardware via `rknnlite.api.RKNNLite`."""
 
@@ -118,6 +158,7 @@ class RknnYoloBackend(ImageDetector):
         model_path: str,
         input_size: int = 640,
         class_names: list[str] | None = None,
+        nms_thresh: float = 0.45,
     ):
         from rknnlite.api import RKNNLite
 
@@ -126,6 +167,7 @@ class RknnYoloBackend(ImageDetector):
         self.class_names = (
             list(class_names) if class_names is not None else list(COCO_80_CLASSES)
         )
+        self.nms_thresh = float(nms_thresh)
         self._rknn = RKNNLite()
 
         if self._rknn.load_rknn(model_path) != 0:
@@ -156,6 +198,61 @@ class RknnYoloBackend(ImageDetector):
             np.empty((0, 4), dtype=np.float32),
             np.empty((0,), dtype=np.float32),
             np.empty((0,), dtype=int),
+        )
+
+    def _decode_split_box_cls(
+        self, outputs: list[np.ndarray], conf_thresh: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """Decode split `(1, 4, N)` box + `(1, nc, N)` class tensors."""
+        if len(outputs) != 2:
+            return None
+
+        num_classes = len(self.class_names)
+        squeezed = [np.squeeze(np.asarray(o)) for o in outputs]
+        box_idx = next(
+            (i for i, arr in enumerate(squeezed) if arr.ndim == 2 and 4 in arr.shape and num_classes not in arr.shape),
+            None,
+        )
+        cls_idx = next(
+            (i for i, arr in enumerate(squeezed) if arr.ndim == 2 and num_classes in arr.shape),
+            None,
+        )
+        if box_idx is None or cls_idx is None or box_idx == cls_idx:
+            return None
+
+        b = squeezed[box_idx]
+        c = squeezed[cls_idx]
+        if b.shape[0] == 4 and b.shape[1] != 4:
+            b = b.T
+        if c.shape[0] == num_classes and c.shape[1] != num_classes:
+            c = c.T
+        if b.shape[0] != c.shape[0] or c.shape[1] != num_classes:
+            return None
+
+        probs = _sigmoid(c) if (c.max() > 1.0 or c.min() < 0.0) else c
+        class_ids = np.argmax(probs, axis=1)
+        scores = probs[np.arange(len(probs)), class_ids]
+
+        mask = scores >= conf_thresh
+        if not np.any(mask):
+            return self._empty_arrays()
+
+        boxes_xywh = b[mask].astype(np.float32)
+        if boxes_xywh.size > 0 and boxes_xywh.max() <= 1.5:
+            boxes_xywh *= float(self.input_size)
+
+        boxes_xyxy = np.stack(
+            [
+                boxes_xywh[:, 0] - boxes_xywh[:, 2] * 0.5,
+                boxes_xywh[:, 1] - boxes_xywh[:, 3] * 0.5,
+                boxes_xywh[:, 0] + boxes_xywh[:, 2] * 0.5,
+                boxes_xywh[:, 1] + boxes_xywh[:, 3] * 0.5,
+            ],
+            axis=1,
+        ).astype(np.float32)
+
+        return _nms_xyxy(
+            boxes_xyxy, scores[mask], class_ids[mask], conf_thresh, self.nms_thresh
         )
 
     def _decode_v26_split(
@@ -202,10 +299,12 @@ class RknnYoloBackend(ImageDetector):
         if not boxes_list:
             return self._empty_arrays()
 
-        return (
+        return _nms_xyxy(
             np.vstack(boxes_list),
             np.concatenate(scores_list),
             np.concatenate(cids_list),
+            conf_thresh,
+            self.nms_thresh,
         )
 
     def _decode_v5(
@@ -253,10 +352,12 @@ class RknnYoloBackend(ImageDetector):
         if not boxes_list:
             return self._empty_arrays()
 
-        return (
+        return _nms_xyxy(
             np.vstack(boxes_list),
             np.concatenate(scores_list),
             np.concatenate(cids_list),
+            conf_thresh,
+            self.nms_thresh,
         )
 
     def _decode_detections_2d(
@@ -270,10 +371,9 @@ class RknnYoloBackend(ImageDetector):
             arr = np.asarray(out)
             if arr.ndim == 3 and arr.shape[0] == 1:
                 arr = arr[0]
-            if arr.ndim != 2 or arr.shape[1] < 6:
+            if arr.ndim != 2 or not (6 <= arr.shape[1] <= 16):
                 continue
 
-            # Common layouts: [x1, y1, x2, y2, score, class_id] or [cx, cy, w, h, score, class_id]
             scores = arr[:, 4].astype(np.float32)
             keep = scores >= conf_thresh
             if not np.any(keep):
@@ -290,7 +390,6 @@ class RknnYoloBackend(ImageDetector):
                 continue
 
             raw_boxes = sub[:, :4].astype(np.float32)
-            # If x2 <= x1 or y2 <= y1, treat as cx, cy, w, h
             cxcywh_mask = (raw_boxes[:, 2] <= raw_boxes[:, 0]) | (raw_boxes[:, 3] <= raw_boxes[:, 1])
             if np.any(cxcywh_mask):
                 b = raw_boxes[cxcywh_mask]
@@ -325,17 +424,22 @@ class RknnYoloBackend(ImageDetector):
         # RKNNLite with NHWC input expects [1, H, W, C]
         inp = np.expand_dims(rgb, axis=0)
 
-        outputs = self._rknn.inference(inputs=[inp])
+        outputs = self._rknn.inference(inputs=[inp], data_format="nhwc")
         if not outputs:
             return sv.Detections.empty()
 
-        boxes, scores, cids = self._decode_detections_2d(outputs, conf_thresh)
-        if len(boxes) == 0:
-            boxes, scores, cids = self._decode_v5(outputs, conf_thresh)
-        if len(boxes) == 0:
-            boxes, scores, cids = self._decode_v26_split(
-                outputs, conf_thresh, lb_shape=(self.input_size, self.input_size)
-            )
+        split_res = self._decode_split_box_cls(outputs, conf_thresh)
+        if split_res is not None:
+            boxes, scores, cids = split_res
+        else:
+            boxes, scores, cids = self._decode_detections_2d(outputs, conf_thresh)
+            if len(boxes) == 0:
+                boxes, scores, cids = self._decode_v5(outputs, conf_thresh)
+            if len(boxes) == 0:
+                boxes, scores, cids = self._decode_v26_split(
+                    outputs, conf_thresh, lb_shape=(self.input_size, self.input_size)
+                )
+
         if len(boxes) == 0:
             return sv.Detections.empty()
 
