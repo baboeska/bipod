@@ -1139,13 +1139,27 @@ def _build_origin_for_camera(cfg: dict[str, Any], fmod: Any, cam_name: str) -> d
     return origin
 
 
+def _parse_vulkan_gpu_index(device: str | None) -> int:
+    """Parse optional device string into a Vulkan GPU index (default: 0)."""
+    if device is None:
+        return 0
+    text = str(device).strip()
+    if text.isdigit():
+        return int(text)
+    if ":" in text:
+        tail = text.rsplit(":", 1)[-1].strip()
+        if tail.isdigit():
+            return int(tail)
+    return 0
+
+
 def _build_live_backend(
     backend_choice: str,
     model_path: str,
     device: str | None,
     tile_size: int,
 ):
-    """Resolve and instantiate one of `backends/` (`ov`, `rtx`, or `rknn`) lazily."""
+    """Resolve and instantiate one of `backends/` (`ov`, `rtx`, `rknn`, or `vulkan`) lazily."""
     p = Path(model_path)
     choice = (backend_choice or "auto").lower()
 
@@ -1153,6 +1167,8 @@ def _build_live_backend(
         ext = p.suffix.lower()
         if ext == ".rknn":
             choice = "rknn"
+        elif ext in {".param", ".bin", ".ncnn"}:
+            choice = "vulkan"
         elif p.is_dir() or ext in {".xml", ".onnx"}:
             choice = "ov"
         elif ext in {".trt", ".engine"}:
@@ -1179,6 +1195,14 @@ def _build_live_backend(
     if choice == "rknn":
         from backends.rknn_yolo import RknnYoloBackend
         return RknnYoloBackend(model_path=model_path, input_size=tile_size)
+
+    if choice == "vulkan":
+        from backends.vulkan_yolo import VulkanYoloBackend
+        return VulkanYoloBackend(
+            model_path=model_path,
+            input_size=tile_size,
+            gpu_index=_parse_vulkan_gpu_index(device),
+        )
 
     raise ValueError(f"Unsupported backend: {choice}")
 
@@ -3690,7 +3714,7 @@ def run_self_test() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=f"Bipod Live v{VERSION} supervised event recorder")
     parser.add_argument("-c", "--config", default="bipod-config.yaml")
-    parser.add_argument("--backend", choices=["auto", "ov", "rtx", "rknn"], default=None, help="override detection.backend")
+    parser.add_argument("--backend", choices=["auto", "ov", "rtx", "rknn", "vulkan"], default=None, help="override detection.backend")
     parser.add_argument("--check-config", action="store_true", help="validate config and model path then exit")
     parser.add_argument("--self-test", action="store_true", help="run built-in reliability self-tests then exit")
     parser.add_argument("--version", action="version", version=f"Bipod Live {VERSION}")
