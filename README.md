@@ -26,32 +26,42 @@ BIPOD supports multiple hardware platforms including:
 
 # What Can BIPOD Do?
 
-## 📷 Image Sorting
 
-Scan large image collections and automatically sort photos into folders based on detected objects.
+## 📹 Live Camera Monitoring
 
-<img width="1353" height="441" alt="picturefolders" src="https://github.com/user-attachments/assets/d5f55e6e-7f0b-47b3-b317-0a962548b844" />
+Monitor multiple cameras in real time and record only meaningful activity.
 
-
-Example:
-
-```text
-Pictures_Sorted/
-├── person/
-├── dog/
-├── cat/
-├── bird/
-├── car/
-└── truck/
-```
+Instead of continuously recording empty footage, BIPOD records events and maintains searchable records.
 
 Typical uses:
 
-- Wildlife photography
-- Security snapshots
-- Trail cameras
-- Time-lapse image collections
-- MotionEye image archives
+- Home security
+- Farms and rural properties
+- Workshops and sheds
+- Wildlife observation
+- Remote infrastructure monitoring
+
+---
+
+# Key Features
+
+- Hardware-accelerated inference (TensorRT, OpenVINO, RKNN)
+- ByteTrack object tracking
+- Automatic image sorting
+- Searchable event databases
+- Snapshot extraction
+- SQLite indexing
+- <img width="1451" height="370" alt="camerasql" src="https://github.com/user-attachments/assets/fa1397a2-34cb-4c57-849f-2760b7b03813" />
+
+- Event-based recording
+- Corruption handling and fault tolerance
+- Automatic camera reconnects
+- Recovery of interrupted recordings
+- Local-first operation
+- No cloud dependency
+- Meshtastic support for remote notifications
+- <img width="1876" height="280" alt="cameralogs" src="https://github.com/user-attachments/assets/39f2f480-7f58-4908-93b1-31e0d4deec5b" />
+
 
 ---
 
@@ -97,44 +107,6 @@ Typical uses:
 
 ---
 
-## 📹 Live Camera Monitoring
-
-Monitor multiple cameras in real time and record only meaningful activity.
-
-Instead of continuously recording empty footage, BIPOD records events and maintains searchable records.
-
-Typical uses:
-
-- Home security
-- Farms and rural properties
-- Workshops and sheds
-- Wildlife observation
-- Remote infrastructure monitoring
-
----
-
-# Key Features
-
-- Hardware-accelerated inference (TensorRT, OpenVINO, RKNN)
-- ByteTrack object tracking
-- Automatic image sorting
-- Searchable event databases
-- Snapshot extraction
-- SQLite indexing
-- <img width="1451" height="370" alt="camerasql" src="https://github.com/user-attachments/assets/fa1397a2-34cb-4c57-849f-2760b7b03813" />
-
-- Event-based recording
-- Corruption handling and fault tolerance
-- Automatic camera reconnects
-- Recovery of interrupted recordings
-- Local-first operation
-- No cloud dependency
-- Meshtastic support for remote notifications
-- <img width="1876" height="280" alt="cameralogs" src="https://github.com/user-attachments/assets/39f2f480-7f58-4908-93b1-31e0d4deec5b" />
-
-
----
-
 # Supported Backends
 
 | Backend | Hardware | Typical Use |
@@ -144,6 +116,35 @@ Typical uses:
 | RKNN | RK3588, RK3588S, RK3568 | Edge AI devices |
 
 <img width="1536" height="1024" alt="Designer (1)" src="https://github.com/user-attachments/assets/d2f545c6-20f4-41f2-87fa-1c0f6dc82098" />
+
+---
+
+## 📷 Image Sorting
+
+Scan large image collections and automatically sort photos into folders based on detected objects.
+
+<img width="1353" height="441" alt="picturefolders" src="https://github.com/user-attachments/assets/d5f55e6e-7f0b-47b3-b317-0a962548b844" />
+
+
+Example:
+
+```text
+Pictures_Sorted/
+├── person/
+├── dog/
+├── cat/
+├── bird/
+├── car/
+└── truck/
+```
+
+Typical uses:
+
+- Wildlife photography
+- Security snapshots
+- Trail cameras
+- Time-lapse image collections
+- MotionEye image archives
 
 ---
 
