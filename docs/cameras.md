@@ -1,5 +1,19 @@
 # BIPOD Live Camera Configuration Reference
 
+## Recommended Approach
+
+For most users:
+
+1. Start with `source`.
+2. Confirm detections are working.
+3. Add `classes`.
+4. Add `exclude` if required.
+5. Enable `tile` mode only if distant-object detection is needed.
+6. Configure `timelapse`.
+7. Tune `junk_filter`.
+
+> A simple working configuration is almost always better than a complex configuration that has not yet been validated. 😄
+
 Complete reference for all per-camera configuration options currently supported by `bipod-live.py`.
 
 This guide focuses on practical usage rather than implementation details. Every option documented here is read by the current BIPOD Live configuration system and may be defined on a per-camera basis.
@@ -542,16 +556,4 @@ cameras:
 
 ---
 
-## Recommended Approach
 
-For most users:
-
-1. Start with `source`.
-2. Confirm detections are working.
-3. Add `classes`.
-4. Add `exclude` if required.
-5. Enable `tile` mode only if distant-object detection is needed.
-6. Configure `timelapse`.
-7. Tune `junk_filter`.
-
-> A simple working configuration is almost always better than a complex configuration that has not yet been validated. 😄
