@@ -254,45 +254,87 @@ class RknnYoloBackend(ImageDetector):
         return _nms_xyxy(
             boxes_xyxy, scores[mask], class_ids[mask], conf_thresh, self.nms_thresh
         )
-
+      
     def _decode_v26_split(
         self,
         outputs: list[np.ndarray],
         conf_thresh: float,
         lb_shape: tuple[int, int],
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Decode split-head YOLO26 outputs using peak-filtered class maps."""
-        boxes_list, scores_list, cids_list = [], [], []
+        """Decode YOLO26 split-head outputs.
+
+        YOLO26 RKNN exports produce 6 tensors, ordered as:
+            outputs[0] = (1, 4, 80, 80)  box head, stride  8
+            outputs[1] = (1, 4, 40, 40)  box head, stride 16
+            outputs[2] = (1, 4, 20, 20)  box head, stride 32
+            outputs[3] = (1, C, 80, 80)  class head, stride  8
+            outputs[4] = (1, C, 40, 40)  class head, stride 16
+            outputs[5] = (1, C, 20, 20)  class head, stride 32
+
+        Box channels are (left, top, right, bottom) distances in
+        STRIDE units, relative to the anchor cell centre. Multiply
+        by stride to get pixel distances.
+
+        Class head contains raw logits; sigmoid is applied here.
+        A peak filter reduces the per-object anchor halo to a
+        small number of representative anchors before NMS.
+        """
+        if len(outputs) != 6:
+            return self._empty_arrays()
+
         num_classes = len(self.class_names)
         lb_h, lb_w = lb_shape
+        boxes_list, scores_list, cids_list = [], [], []
 
-        for out in outputs:
-            o = np.squeeze(out)
-            if o.ndim != 3 or o.shape[0] != num_classes:
+        # Process each of the three scales
+        for i in range(3):
+            box = np.squeeze(outputs[i])         # (4, H, W)
+            cls = np.squeeze(outputs[i + 3])     # (C, H, W)
+
+            # Guard against malformed outputs
+            if box.ndim != 3 or box.shape[0] != 4:
+                continue
+            if cls.ndim != 3 or cls.shape[0] != num_classes:
                 continue
 
-            probs = _sigmoid(o) if (o.max() > 1.0 or o.min() < 0.0) else o
-            max_scores = np.max(probs, axis=0)
-            class_ids = np.argmax(probs, axis=0)
+            _, H, W = box.shape
+            stride_y = lb_h / float(H)
+            stride_x = lb_w / float(W)
+
+            # Class head: raw logits -> sigmoid
+            probs = _sigmoid(cls) if (cls.max() > 1.0 or cls.min() < 0.0) else cls
+
+            # Per-anchor: max class score and its class
+            max_scores = np.max(probs, axis=0)   # (H, W)
+            class_ids = np.argmax(probs, axis=0) # (H, W)
+
+            # Peak filter: keep only local maxima in the score map.
+            # This turns a 5×5 anchor halo around one object into a
+            # handful of representative anchors, drastically reducing
+            # NMS workload and false positives.
             peak = _peak_filter(max_scores)
             ys, xs = np.where((max_scores >= conf_thresh) & peak)
 
             if len(ys) == 0:
                 continue
 
-            feat_h, feat_w = max_scores.shape
-            stride_y = lb_h / max(1, feat_h)
-            stride_x = lb_w / max(1, feat_w)
-            cx = (xs + 0.5) * stride_x
-            cy = (ys + 0.5) * stride_y
-            half_w = stride_x * 1.5
-            half_h = stride_y * 1.5
+            # Gather box channels for the surviving anchors: (N, 4)
+            # Layout is (left, top, right, bottom) in stride units.
+            ltrb = box[:, ys, xs].T.astype(np.float32)
 
-            cell_boxes = np.stack(
-                [cx - half_w, cy - half_h, cx + half_w, cy + half_h],
-                axis=1,
+            # Anchor centre in letterboxed pixel space
+            gx = (xs.astype(np.float32) + 0.5) * stride_x
+            gy = (ys.astype(np.float32) + 0.5) * stride_y
+
+            # Convert ltrb distances to pixel-space xyxy
+            x1 = gx - ltrb[:, 0] * stride_x
+            y1 = gy - ltrb[:, 1] * stride_y
+            x2 = gx + ltrb[:, 2] * stride_x
+            y2 = gy + ltrb[:, 3] * stride_y
+
+            boxes_list.append(
+                np.stack([x1, y1, x2, y2], axis=1).astype(np.float32)
             )
-            boxes_list.append(cell_boxes.astype(np.float32))
             scores_list.append(max_scores[ys, xs].astype(np.float32))
             cids_list.append(class_ids[ys, xs].astype(int))
 
@@ -306,7 +348,6 @@ class RknnYoloBackend(ImageDetector):
             conf_thresh,
             self.nms_thresh,
         )
-
     def _decode_v5(
         self, outputs: list[np.ndarray], conf_thresh: float
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
