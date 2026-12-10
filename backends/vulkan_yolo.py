@@ -15,6 +15,11 @@ python -m pip install --upgrade pip
 python -m pip install ncnn-vulkan
 pip install numpy opencv-python supervision PyYAML
 
+from ultralytics import YOLO
+
+model = YOLO("yolo26s.pt")
+model.export(format="ncnn")
+
 """
 
 from __future__ import annotations
