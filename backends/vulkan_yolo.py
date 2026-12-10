@@ -1,3 +1,22 @@
+#!/usr/bin/env python3
+"""
+Vulkan inference backend for Bipod (experimental)
+
+This backend aims to run YOLO models through Tencent's ncnn inference
+framework with Vulkan GPU acceleration. Vulkan support depends on the
+installed GPU driver and the ncnn build.
+
+Python environment: 3.11
+
+py -3.11 -m venv bipod-vulkan
+bipod-vulkan\Scripts\activate.bat
+python --version
+python -m pip install --upgrade pip
+python -m pip install ncnn-vulkan
+pip install numpy opencv-python supervision PyYAML
+
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
