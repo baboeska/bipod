@@ -7,8 +7,6 @@ Design notes:
 - Letterboxes BGR -> RGB frames to `(input_size, input_size)` and maps boxes
   back to the original unpadded image coordinates so downstream consumers
   receive consistent pixel boxes.
-- Supports YOLOv5, YOLO11 / end-to-end / raw outputs, and YOLO26 split-head
-  output layouts.
 - Supports split `(1, 4, N)` + `(1, nc, N)` heads, YOLOv5, YOLO11 / end-to-end /
   raw outputs, and YOLO26 split-head output layouts.
 - Implements `close()` to release the RKNN NPU runtime cleanly.
@@ -301,7 +299,6 @@ class RknnYoloBackend(ImageDetector):
         if not boxes_list:
             return self._empty_arrays()
 
-        return (
         return _nms_xyxy(
             np.vstack(boxes_list),
             np.concatenate(scores_list),
@@ -355,7 +352,6 @@ class RknnYoloBackend(ImageDetector):
         if not boxes_list:
             return self._empty_arrays()
 
-        return (
         return _nms_xyxy(
             np.vstack(boxes_list),
             np.concatenate(scores_list),
@@ -375,11 +371,9 @@ class RknnYoloBackend(ImageDetector):
             arr = np.asarray(out)
             if arr.ndim == 3 and arr.shape[0] == 1:
                 arr = arr[0]
-            if arr.ndim != 2 or arr.shape[1] < 6:
             if arr.ndim != 2 or not (6 <= arr.shape[1] <= 16):
                 continue
 
-            # Common layouts: [x1, y1, x2, y2, score, class_id] or [cx, cy, w, h, score, class_id]
             scores = arr[:, 4].astype(np.float32)
             keep = scores >= conf_thresh
             if not np.any(keep):
@@ -396,7 +390,6 @@ class RknnYoloBackend(ImageDetector):
                 continue
 
             raw_boxes = sub[:, :4].astype(np.float32)
-            # If x2 <= x1 or y2 <= y1, treat as cx, cy, w, h
             cxcywh_mask = (raw_boxes[:, 2] <= raw_boxes[:, 0]) | (raw_boxes[:, 3] <= raw_boxes[:, 1])
             if np.any(cxcywh_mask):
                 b = raw_boxes[cxcywh_mask]
@@ -431,18 +424,10 @@ class RknnYoloBackend(ImageDetector):
         # RKNNLite with NHWC input expects [1, H, W, C]
         inp = np.expand_dims(rgb, axis=0)
 
-        outputs = self._rknn.inference(inputs=[inp])
         outputs = self._rknn.inference(inputs=[inp], data_format="nhwc")
         if not outputs:
             return sv.Detections.empty()
 
-        boxes, scores, cids = self._decode_detections_2d(outputs, conf_thresh)
-        if len(boxes) == 0:
-            boxes, scores, cids = self._decode_v5(outputs, conf_thresh)
-        if len(boxes) == 0:
-            boxes, scores, cids = self._decode_v26_split(
-                outputs, conf_thresh, lb_shape=(self.input_size, self.input_size)
-            )
         split_res = self._decode_split_box_cls(outputs, conf_thresh)
         if split_res is not None:
             boxes, scores, cids = split_res
