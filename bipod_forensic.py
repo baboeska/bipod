@@ -981,7 +981,7 @@ def _iter_jpeg_segments(jpeg_bytes: bytes):
 
 def _strip_bipod_app1_segments(jpeg_bytes: bytes) -> tuple[bytes, int]:
     """Remove existing EXIF/XMP APP1 segments so fresh metadata is authoritative."""
-    out = bytearray()
+    out = bytearray(jpeg_bytes[:2])
     pos = 2
     removed = 0
     for marker, seg_start, seg_end, payload in _iter_jpeg_segments(jpeg_bytes):
