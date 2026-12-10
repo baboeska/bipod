@@ -1521,6 +1521,31 @@ def inference_process(
                         trigger_classes_set.add(class_name)
                         trigger_count += 1
 
+            track_details: list[tuple[int, str, float, list[float], bool]] = []
+            if len(tracked):
+                tracker_ids = getattr(tracked, "tracker_id", None)
+                confs = getattr(tracked, "confidence", None)
+                now_ts = time.monotonic()
+                frame_w = frame.shape[1]
+                for idx in range(len(tracked)):
+                    c_id = int(tracked.class_id[idx])
+                    class_name = id_to_name.get(c_id, str(c_id))
+                    conf_val = float(confs[idx]) if confs is not None and idx < len(confs) else 0.0
+                    raw_tid = tracker_ids[idx] if tracker_ids is not None else None
+                    tid = int(raw_tid) if raw_tid is not None and int(raw_tid) >= 0 else -1
+                    should_fire = True
+                    if stationary_enabled and tid >= 0:
+                        should_fire = stationary_filter.should_trigger(
+                            cam_name=name,
+                            track_id=tid,
+                            class_name=class_name,
+                            xyxy=tracked.xyxy[idx],
+                            frame_width=frame_w,
+                            now_ts=now_ts,
+                        )
+                    box_list = [float(v) for v in tracked.xyxy[idx]]
+                    track_details.append((tid, class_name, conf_val, box_list, should_fire))
+
             trigger_classes = sorted(trigger_classes_set)
             done_at = time.monotonic()
             last_heartbeat = done_at
@@ -1533,6 +1558,7 @@ def inference_process(
                 trigger_count,
                 tracks_out,
                 max_confidence,
+                track_details,
             )
             try:
                 output_queue.put(result, timeout=5.0)
@@ -2130,6 +2156,7 @@ class CameraRecorder:
         self.active_classes: set[str] = set()
         self.peak_confidence: float = 0.0
         self.primary_track_id: int = 0
+        self._best_track_candidates: dict[int, dict[str, Any]] = {}
         self.writer: cv2.VideoWriter | None = None
         self.tmp: Path | None = None
         self.final: Path | None = None
@@ -2152,7 +2179,8 @@ class CameraRecorder:
     def note_inference(self, generation: int, current_generation: int, result: tuple) -> None:
         if generation != current_generation:
             return
-        _name, _gen, _seq, _result_time, trigger_classes, trigger_count, tracks, max_conf = result
+        track_details = result[8] if len(result) >= 9 else []
+        _name, _gen, _seq, _result_time, trigger_classes, trigger_count, tracks, max_conf = result[:8]
         now = time.monotonic()
         self.inference_at = now
         self.inference_count += 1
@@ -2170,6 +2198,8 @@ class CameraRecorder:
                         self.primary_track_id = int(tracks[0][0])
                     except (TypeError, ValueError):
                         pass
+        if self.writer is not None and track_details:
+            self._update_best_track_candidates(_gen, _seq, _result_time, track_details)
 
     def _start(self, packet: FramePacket) -> None:
         try:
@@ -2291,6 +2321,166 @@ class CameraRecorder:
                     self._close("prebuffer_write_error")
                     return
 
+
+    def _update_best_track_candidates(
+        self,
+        generation: int,
+        sequence: int,
+        result_time: float,
+        track_details: list[tuple[int, str, float, list[float], bool]],
+    ) -> None:
+        fcfg = self.cfg.get("forensics", {}) if isinstance(self.cfg, dict) else {}
+        if not bool(fcfg.get("enabled", True)) or not bool(fcfg.get("snapshots_enabled", True)):
+            return
+        if not bool(fcfg.get("best_track_snapshots_enabled", False)):
+            return
+        min_conf = float(fcfg.get("best_track_min_confidence", 0.0) or 0.0)
+        pkt = None
+        for item in reversed(self.buffer):
+            if item.generation == generation and item.sequence == sequence:
+                pkt = item
+                break
+        if pkt is None or pkt.frame is None or pkt.frame.size == 0:
+            return
+
+        for tid, class_name, conf_val, xyxy, should_fire in track_details:
+            if tid < 0 or not should_fire:
+                continue
+            if conf_val < min_conf:
+                continue
+            existing = self._best_track_candidates.get(tid)
+            if existing is None or conf_val > existing["confidence"]:
+                self._best_track_candidates[tid] = {
+                    "track_id": int(tid),
+                    "class_name": str(class_name),
+                    "confidence": float(conf_val),
+                    "xyxy": list(xyxy),
+                    "frame": pkt.frame.copy(),
+                    "timestamp": float(pkt.timestamp),
+                    "offset_sec": max(0.0, float(pkt.timestamp - self.event_start)),
+                }
+
+    def _export_best_track_snapshots(
+        self,
+        event_id: str,
+        target_final: Path,
+        started_iso: str,
+        ended_iso: str,
+        duration_sec: float,
+    ) -> None:
+        if not self._best_track_candidates:
+            return
+        fcfg = self.cfg.get("forensics", {}) if isinstance(self.cfg, dict) else {}
+        if not bool(fcfg.get("enabled", True)) or not bool(fcfg.get("snapshots_enabled", True)):
+            return
+        if not bool(fcfg.get("best_track_snapshots_enabled", False)):
+            return
+        fmod = _load_forensics_module(self.cfg)
+        if fmod is None or not hasattr(fmod, "export_forensic_snapshot"):
+            return
+
+        mode = str(fcfg.get("best_track_snapshot_mode", "crop")).strip().lower()
+        padding = max(0.0, float(fcfg.get("best_track_crop_padding", 0.15) or 0.0))
+        f_cfg_obj = _build_forensic_config(self.cfg, fmod)
+        det_cfg = self.cfg.get("detection", {}) if isinstance(self.cfg.get("detection"), dict) else {}
+        model_path_str = str(det_cfg.get("model", "unknown"))
+        backend_str = str(det_cfg.get("backend", "unknown"))
+        tile_sz = int(det_cfg.get("tile_size", 640) or 640)
+        max_edge = int(det_cfg.get("auto_max", 1920) or 1920)
+
+        proc_ctx = (
+            fmod.collect_processor_context(
+                backend_name=backend_str,
+                model_path=model_path_str,
+                device=str(det_cfg.get("device") or "AUTO"),
+                tile_size=tile_sz,
+                max_edge=max_edge,
+                mode=str(det_cfg.get("frame_mode") or "auto"),
+            )
+            if hasattr(fmod, "collect_processor_context")
+            else {}
+        )
+        video_prov = (
+            fmod.VideoProvenance(
+                source_filename=target_final.name,
+                source_relpath=str(target_final),
+                container_format=target_final.suffix.lstrip(".").lower() or "mp4",
+                duration_sec=duration_sec,
+            )
+            if hasattr(fmod, "VideoProvenance")
+            else None
+        )
+
+        snap_dir = target_final.parent / "snapshots"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+
+        for tid, cand in sorted(self._best_track_candidates.items()):
+            full_frame = cand["frame"]
+            if full_frame is None or full_frame.size == 0:
+                continue
+            xyxy = cand["xyxy"]
+            if mode == "full_frame" or not hasattr(fmod, "crop_from_full_frame"):
+                img_to_save = full_frame
+                subj_box = (
+                    int(round(xyxy[0])),
+                    int(round(xyxy[1])),
+                    int(round(xyxy[2])),
+                    int(round(xyxy[3])),
+                )
+            else:
+                img_to_save, subj_box = fmod.crop_from_full_frame(
+                    full_frame,
+                    xyxy,
+                    padding=padding,
+                    min_size=16,
+                    fallback_full_frame=True,
+                )
+
+            conf_tag = f"{cand['confidence']:.4f}".replace(".", "p")
+            safe_cls = _sanitise_label(cand["class_name"])
+            fname = f"{target_final.stem}_t{tid}_{safe_cls}_conf{conf_tag}.jpg"
+
+            if hasattr(fmod, "build_snapshot_provenance") and video_prov is not None:
+                prov = fmod.build_snapshot_provenance(
+                    event_id=event_id,
+                    video_prov=video_prov,
+                    processor_ctx=proc_ctx,
+                    detection_class=cand["class_name"],
+                    track_id=tid,
+                    confidence=cand["confidence"],
+                    detection_timestamp_sec=cand["offset_sec"],
+                    snapshot_shape=img_to_save.shape,
+                )
+            else:
+                prov = {
+                    "event_id": event_id,
+                    "source_filename": target_final.name,
+                    "detection_class": cand["class_name"],
+                    "track_id": tid,
+                    "confidence": round(float(cand["confidence"]), 4),
+                    "detection_timestamp_sec": round(float(cand["offset_sec"]), 2),
+                }
+
+            ok_s, sha_s, _ = fmod.export_forensic_snapshot(
+                snapshot_dir=str(snap_dir),
+                filename=fname,
+                crop_bgr=img_to_save,
+                provenance=prov,
+                config=f_cfg_obj,
+                subject_box_in_crop=subj_box,
+                logger=LOG.warning,
+            )
+            if ok_s:
+                LOG.info(
+                    "Saved best track snapshot event=%s track=%d class=%s conf=%.4f file=%s sha256=%s",
+                    event_id,
+                    tid,
+                    cand["class_name"],
+                    cand["confidence"],
+                    fname,
+                    (sha_s or "")[:12],
+                )
+
     def _close(self, reason: str) -> None:
         if self.writer is None:
             return
@@ -2331,6 +2521,16 @@ class CameraRecorder:
 
                     if target_final is not None:
                         os.replace(tmp, target_final)
+                        try:
+                            self._export_best_track_snapshots(
+                                event_id=event_id or target_final.stem,
+                                target_final=target_final,
+                                started_iso=event_start_iso,
+                                ended_iso=ended_iso,
+                                duration_sec=duration_sec,
+                            )
+                        except Exception:
+                            LOG.exception("Best-track snapshot export failed for %s", target_final.name)
                         forensic_sha = None
                         fcfg = self.cfg.get("forensics", {}) if isinstance(self.cfg.get("forensics"), dict) else {}
                         if bool(fcfg.get("enabled", True)) and bool(fcfg.get("videos_enabled", True)):
@@ -2421,6 +2621,7 @@ class CameraRecorder:
             self.last_written = -1.0
             self.peak_confidence = 0.0
             self.primary_track_id = 0
+            self._best_track_candidates.clear()
             self.active_classes.clear()
             self.ledger.clear_recording_classes(self.name, session)
 
@@ -2495,11 +2696,13 @@ class CameraRecorder:
         self.active_classes.clear()
         self.peak_confidence = 0.0
         self.primary_track_id = 0
+        self._best_track_candidates.clear()
 
     def close(self) -> None:
         self._close("shutdown")
         self.buffer.clear()
         self.buffer_bytes = 0
+        self._best_track_candidates.clear()
 
 
 class TimelapseScheduler:

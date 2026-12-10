@@ -105,6 +105,10 @@ class ForensicConfig:
     embed_container_metadata: bool = True
     sample_frame_hashes: bool = True
     frame_sample_count: int = 8
+    best_track_snapshots_enabled: bool = False
+    best_track_snapshot_mode: str = "crop"     # "crop" or "full_frame"
+    best_track_crop_padding: float = 0.15
+    best_track_min_confidence: float = 0.0
     ledger_enabled: bool = True
     ledger_filename: str = "forensic-ledger.jsonl"
     hmac_key_env: str = "BIPOD_FORENSIC_HMAC_KEY"
@@ -215,6 +219,16 @@ class ForensicConfig:
             ledger_enabled=bool(forensic.get("ledger_enabled", True)),
             ledger_filename=str(forensic.get("ledger_filename", "forensic-ledger.jsonl")).strip()
             or "forensic-ledger.jsonl",
+            best_track_snapshots_enabled=bool(forensic.get("best_track_snapshots_enabled", False)),
+            best_track_snapshot_mode=(
+                str(forensic.get("best_track_snapshot_mode", "crop")).strip().lower()
+                if str(forensic.get("best_track_snapshot_mode", "crop")).strip().lower() in {"crop", "full_frame"}
+                else "crop"
+            ),
+            best_track_crop_padding=max(0.0, float(forensic.get("best_track_crop_padding", 0.15) or 0.0)),
+            best_track_min_confidence=max(
+                0.0, min(1.0, float(forensic.get("best_track_min_confidence", 0.0) or 0.0))
+            ),
             hmac_key_env=hmac_env,
             hmac_key=hmac_val,
         )
@@ -245,6 +259,19 @@ class ForensicConfig:
             cfg.hmac_key_env = str(args.forensic_hmac_key_env).strip()
         if getattr(args, "forensic_no_frame_hashes", False):
             cfg.sample_frame_hashes = False
+        cfg.best_track_snapshots_enabled = bool(
+            getattr(args, "forensic_best_track_snapshots", False)
+        )
+        snap_mode = str(getattr(args, "forensic_best_track_snapshot_mode", "crop")).strip().lower()
+        cfg.best_track_snapshot_mode = snap_mode if snap_mode in {"crop", "full_frame"} else "crop"
+        try:
+            cfg.best_track_crop_padding = max(0.0, float(getattr(args, "forensic_best_track_crop_padding", 0.15)))
+        except (TypeError, ValueError):
+            pass
+        try:
+            cfg.best_track_min_confidence = max(0.0, min(1.0, float(getattr(args, "forensic_best_track_min_confidence", 0.0))))
+        except (TypeError, ValueError):
+            pass
         if cfg.watermark_position == "center":
             # bipod_forensic.py has no "center" — map to bottom_left
             cfg.watermark_position = "bottom_left"
@@ -2073,6 +2100,86 @@ def build_snapshot_provenance(
 
 
 # ---------------------------------------------------------------------------
+# Full-frame subject cropping
+# ---------------------------------------------------------------------------
+
+def crop_from_full_frame(
+    frame_bgr: np.ndarray,
+    xyxy: tuple[float, float, float, float] | list[float] | np.ndarray,
+    padding: float = 0.15,
+    min_size: int = 16,
+    fallback_full_frame: bool = True,
+) -> tuple[np.ndarray, tuple[int, int, int, int] | None]:
+    """Crop a subject box from the full frame using full-frame pixel coordinates.
+
+    Safe when detections were produced by tiled inference because xyxy is already
+    in full-frame coordinates. Returns `(crop_bgr, shifted_box_in_crop)`.
+    """
+    if frame_bgr is None or frame_bgr.size == 0:
+        raise ValueError("Empty full frame provided for cropping")
+
+    h, w = frame_bgr.shape[:2]
+    x1, y1, x2, y2 = [float(v) for v in xyxy]
+    if not (
+        np.isfinite(x1)
+        and np.isfinite(y1)
+        and np.isfinite(x2)
+        and np.isfinite(y2)
+    ):
+        return (
+            (frame_bgr.copy(), None)
+            if fallback_full_frame
+            else (np.empty((0, 0, 3), dtype=frame_bgr.dtype), None)
+        )
+
+    bx1 = max(0.0, min(float(w), min(x1, x2)))
+    by1 = max(0.0, min(float(h), min(y1, y2)))
+    bx2 = max(0.0, min(float(w), max(x1, x2)))
+    by2 = max(0.0, min(float(h), max(y1, y2)))
+
+    bw = bx2 - bx1
+    bh = by2 - by1
+    if bw < 1.0 or bh < 1.0:
+        return (
+            (frame_bgr.copy(), None)
+            if fallback_full_frame
+            else (np.empty((0, 0, 3), dtype=frame_bgr.dtype), None)
+        )
+
+    pad = max(0.0, float(padding))
+    cx1 = max(0, int(np.floor(bx1 - bw * pad)))
+    cy1 = max(0, int(np.floor(by1 - bh * pad)))
+    cx2 = min(w, int(np.ceil(bx2 + bw * pad)))
+    cy2 = min(h, int(np.ceil(by2 + bh * pad)))
+
+    if (cx2 - cx1) < min_size or (cy2 - cy1) < min_size:
+        cx_mid = 0.5 * (bx1 + bx2)
+        cy_mid = 0.5 * (by1 + by2)
+        half_w = max(min_size * 0.5, (cx2 - cx1) * 0.5)
+        half_h = max(min_size * 0.5, (cy2 - cy1) * 0.5)
+        cx1 = max(0, int(np.floor(cx_mid - half_w)))
+        cy1 = max(0, int(np.floor(cy_mid - half_h)))
+        cx2 = min(w, int(np.ceil(cx_mid + half_w)))
+        cy2 = min(h, int(np.ceil(cy_mid + half_h)))
+
+    if cx2 <= cx1 or cy2 <= cy1:
+        return (
+            (frame_bgr.copy(), None)
+            if fallback_full_frame
+            else (np.empty((0, 0, 3), dtype=frame_bgr.dtype), None)
+        )
+
+    crop = frame_bgr[cy1:cy2, cx1:cx2].copy()
+    shifted_box = (
+        max(0, int(round(bx1 - cx1))),
+        max(0, int(round(by1 - cy1))),
+        min(crop.shape[1], int(round(bx2 - cx1))),
+        min(crop.shape[0], int(round(by2 - cy1))),
+    )
+    return crop, shifted_box
+
+
+# ---------------------------------------------------------------------------
 # Primary export pipeline (zero-recompression)
 # ---------------------------------------------------------------------------
 
@@ -2324,6 +2431,26 @@ def add_forensic_args(parser: Any) -> None:
         action="store_true", default=False,
         help="Skip sampled frame SHA-256 calculation during MP4 forensic export",
     )
+    parser.add_argument(
+        "--forensic-best-track-snapshots",
+        action="store_true", default=False,
+        help="Save highest-probability snapshot per track per event",
+    )
+    parser.add_argument(
+        "--forensic-best-track-snapshot-mode",
+        choices=["crop", "full_frame"], default="crop",
+        help="Save cropped subject box from full frame or full frame",
+    )
+    parser.add_argument(
+        "--forensic-best-track-crop-padding",
+        type=float, default=0.15,
+        help="Relative padding around subject box when mode=crop",
+    )
+    parser.add_argument(
+        "--forensic-best-track-min-confidence",
+        type=float, default=0.0,
+        help="Minimum confidence required to save a per-track snapshot",
+    )
 
 
 def _cli_main(argv: Optional[list[str]] = None) -> int:
@@ -2375,8 +2502,8 @@ __all__ = [
     "extract_video_creation_timestamp", "parse_timestamp_string",
     "compute_file_sha256", "compute_sha256", "compute_sha256_file",
     "format_video_offset",
-    # Watermark
-    "apply_forensic_watermark",
+    # Watermark & cropping
+    "apply_forensic_watermark", "crop_from_full_frame",
     # JPEG injection
     "inject_jpeg_metadata_bytes",
     # Provenance / export
