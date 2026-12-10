@@ -2,7 +2,7 @@
 """
 Vulkan inference backend for Bipod using Tencent's ncnn framework.
 
-So far, performance gains negligible. Might not be worth the bother.
+So far, performance gains negligible. Low prioirity.
 """
 
 from __future__ import annotations
