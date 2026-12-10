@@ -7,15 +7,14 @@ Design notes:
 - Letterboxes BGR -> RGB frames to `(input_size, input_size)` and maps boxes
   back to the original unpadded image coordinates so downstream consumers
   receive consistent pixel boxes.
+- Supports YOLOv5, YOLO11 / end-to-end / raw outputs, and YOLO26 split-head
+  output layouts.
 - Supports split `(1, 4, N)` + `(1, nc, N)` heads, YOLOv5, YOLO11 / end-to-end /
   raw outputs, and YOLO26 split-head output layouts.
 - Implements `close()` to release the RKNN NPU runtime cleanly.
 """
 
 from __future__ import annotations
-
-from pathlib import Path
-from typing import Any
 
 import cv2
 import numpy as np
@@ -24,357 +23,454 @@ import supervision as sv
 from .base import ImageDetector
 
 COCO_80_CLASSES: list[str] = [
-    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck",
-    "boat", "traffic light", "fire hydrant", "stop sign", "parking meter", "bench",
-    "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra",
-    "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
-    "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove",
-    "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup",
-    "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange",
-    "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch",
-    "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse",
-    "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink",
-    "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier",
-    "toothbrush",
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
+    "traffic light", "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat",
+    "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "backpack",
+    "umbrella", "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball",
+    "kite", "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket",
+    "bottle", "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple",
+    "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza", "donut", "cake",
+    "chair", "couch", "potted plant", "bed", "dining table", "toilet", "tv", "laptop",
+    "mouse", "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink",
+    "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush",
 ]
 
 
-def _letterbox_bgr(
+def letterbox_with_meta(
     img_bgr: np.ndarray,
-    target_w: int,
-    target_h: int,
-    pad_val: int = 114,
+    new_shape: tuple[int, int] = (640, 640),
+    color: tuple[int, int, int] = (114, 114, 114),
 ) -> tuple[np.ndarray, float, float, float]:
-    orig_h, orig_w = img_bgr.shape[:2]
-    scale = min(target_w / max(1, orig_w), target_h / max(1, orig_h))
-    new_w = max(1, int(round(orig_w * scale)))
-    new_h = max(1, int(round(orig_h * scale)))
-
-    resized = cv2.resize(img_bgr, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-    pad_x = (target_w - new_w) // 2
-    pad_y = (target_h - new_h) // 2
-
-    canvas = np.full((target_h, target_w, 3), pad_val, dtype=np.uint8)
-    canvas[pad_y : pad_y + new_h, pad_x : pad_x + new_w] = resized
-    return canvas, scale, float(pad_x), float(pad_y)
-
-
-class VulkanYoloBackend(ImageDetector):
     """
-    Prototype Vulkan backend adapter matching Bipod's ImageDetector contract.
-    Designed for Radeon RX 580 across Linux (Mesa/RADV) and Windows.
+    Resize with aspect-ratio-preserving padding.
+
+    Returns:
+        (padded_img, scale_ratio, pad_left, pad_top)
     """
+    h, w = img_bgr.shape[:2]
+    target_h, target_w = new_shape
+    ratio = min(target_h / max(1, h), target_w / max(1, w))
+    nh = max(1, int(round(h * ratio)))
+    nw = max(1, int(round(w * ratio)))
+
+    resized = cv2.resize(img_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    top = (target_h - nh) // 2
+    bottom = target_h - nh - top
+    left = (target_w - nw) // 2
+    right = target_w - nw - left
+
+    padded = cv2.copyMakeBorder(
+        resized,
+        top,
+        bottom,
+        left,
+        right,
+        cv2.BORDER_CONSTANT,
+        value=color,
+    )
+    return padded, ratio, float(left), float(top)
+
+
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    """Numerically stable sigmoid for raw model logits."""
+    clipped = np.clip(x, -50.0, 50.0)
+    return 1.0 / (1.0 + np.exp(-clipped))
+
+
+def _peak_filter(scores: np.ndarray) -> np.ndarray:
+    """8-neighbor local-maximum filter to suppress anchor halos on split heads."""
+    h, w = scores.shape
+    padded = np.pad(scores, 1, mode="constant", constant_values=-1.0)
+    local_max = np.ones_like(scores, dtype=bool)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            neighbor = padded[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+            local_max &= scores >= neighbor
+    return local_max
+
+
+def _unletterbox_xyxy(
+    boxes_xyxy: np.ndarray,
+    ratio: float,
+    pad_x: float,
+    pad_y: float,
+    orig_h: int,
+    orig_w: int,
+) -> np.ndarray:
+    """Project `xyxy` boxes from letterboxed model space back to original image space."""
+    if len(boxes_xyxy) == 0:
+        return np.empty((0, 4), dtype=np.float32)
+
+    out = boxes_xyxy.astype(np.float32).copy()
+    safe_ratio = ratio if ratio > 0 else 1.0
+    out[:, [0, 2]] = (out[:, [0, 2]] - pad_x) / safe_ratio
+    out[:, [1, 3]] = (out[:, [1, 3]] - pad_y) / safe_ratio
+    out[:, [0, 2]] = np.clip(out[:, [0, 2]], 0.0, float(max(0, orig_w)))
+    out[:, [1, 3]] = np.clip(out[:, [1, 3]], 0.0, float(max(0, orig_h)))
+    return out
+
+
+def _nms_xyxy(
+    boxes_xyxy: np.ndarray,
+    scores: np.ndarray,
+    class_ids: np.ndarray,
+    conf_thresh: float,
+    nms_thresh: float = 0.45,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Run NMS on `xyxy` boxes in letterboxed image space."""
+    if len(boxes_xyxy) == 0:
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0,), dtype=np.float32),
+            np.empty((0,), dtype=int),
+        )
+
+    xywh_list = [
+        [
+            float(b[0]),
+            float(b[1]),
+            max(0.0, float(b[2] - b[0])),
+            max(0.0, float(b[3] - b[1])),
+        ]
+        for b in boxes_xyxy
+    ]
+    indices = cv2.dnn.NMSBoxes(xywh_list, scores.tolist(), conf_thresh, nms_thresh)
+    if len(indices) == 0:
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0,), dtype=np.float32),
+            np.empty((0,), dtype=int),
+        )
+
+    keep = np.asarray(indices).flatten().astype(int)
+    return (
+        boxes_xyxy[keep].astype(np.float32),
+        scores[keep].astype(np.float32),
+        class_ids[keep].astype(int),
+    )
+
+
+class RknnYoloBackend(ImageDetector):
+    """Runs YOLO object detection on Rockchip NPU hardware via `rknnlite.api.RKNNLite`."""
 
     def __init__(
         self,
         model_path: str,
         input_size: int = 640,
-        gpu_index: int = 0,
         class_names: list[str] | None = None,
-        use_fp16: bool = True,
-    ) -> None:
-        self.model_path = str(model_path)
-        self.input_w = int(input_size)
-        self.input_h = int(input_size)
-        self.gpu_index = int(gpu_index)
-        self.use_fp16 = bool(use_fp16)
+        nms_thresh: float = 0.45,
+    ):
+        from rknnlite.api import RKNNLite
+
+        self.model_path = model_path
+        self.input_size = int(input_size)
         self.class_names = (
             list(class_names) if class_names is not None else list(COCO_80_CLASSES)
         )
-        self._ctx: Any = None
-        self._load_runtime()
+        self.nms_thresh = float(nms_thresh)
+        self._rknn = RKNNLite()
 
-    @property
-    def input_size(self) -> int:
-        return self.input_w
+        if self._rknn.load_rknn(model_path) != 0:
+            raise RuntimeError(f"Could not load RKNN model: {model_path}")
 
-    @input_size.setter
-    def input_size(self, value: int) -> None:
-        sz = max(32, int(value))
-        self.input_w = sz
-        self.input_h = sz
+        if self._rknn.init_runtime() != 0:
+            try:
+                self._rknn.release()
+            except Exception:
+                pass
+            raise RuntimeError("RKNN NPU hardware initialization failed")
 
-    @staticmethod
-    def _resolve_ncnn_pair(model_path: str) -> tuple[Path, Path]:
-        p = Path(model_path)
-        if not p.exists():
-            raise FileNotFoundError(f"Vulkan model artifact not found: {model_path}")
-
-        if p.is_dir():
-            params = sorted(p.glob("*.param"))
-            bins = sorted(p.glob("*.bin"))
-            if not params or not bins:
-                raise FileNotFoundError(
-                    f"Expected .param and .bin files inside NCNN directory: {p}"
-                )
-            param_file = next((f for f in params if "ncnn" in f.name.lower()), params[0])
-            bin_file = param_file.with_suffix(".bin")
-            if not bin_file.exists():
-                bin_file = bins[0]
-            return param_file, bin_file
-
-        if p.suffix.lower() == ".param":
-            bin_file = p.with_suffix(".bin")
-            if not bin_file.exists():
-                raise FileNotFoundError(f"Matching .bin file not found for param: {p}")
-            return p, bin_file
-
-        if p.suffix.lower() == ".bin":
-            param_file = p.with_suffix(".param")
-            if not param_file.exists():
-                raise FileNotFoundError(f"Matching .param file not found for bin: {p}")
-            return param_file, p
-
-        if p.suffix.lower() == ".ncnn":
-            param_file = p.with_name(f"{p.stem}.ncnn.param")
-            bin_file = p.with_name(f"{p.stem}.ncnn.bin")
-            if param_file.exists() and bin_file.exists():
-                return param_file, bin_file
-            alt_param = p.with_suffix(".param")
-            alt_bin = p.with_suffix(".bin")
-            if alt_param.exists() and alt_bin.exists():
-                return alt_param, alt_bin
-            raise FileNotFoundError(f"Could not resolve .param/.bin pair for: {p}")
-
-        raise ValueError(f"Unsupported NCNN model path: {model_path}")
-
-
-    @staticmethod
-    def _parse_io_blob_names(param_path: Path) -> tuple[str, str]:
-        """Detect input and output blob names from an NCNN .param file."""
-        in_name = "in0"
-        out_name = "out0"
-        try:
-            lines = [
-                ln.strip()
-                for ln in param_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-                if ln.strip() and not ln.strip().startswith("#")
-            ]
-            # NCNN .param header has magic (7767517), layer_count, blob_count on line 2
-            layer_lines = lines[2:] if len(lines) > 2 else lines
-            for ln in layer_lines:
-                parts = ln.split()
-                if len(parts) >= 2 and parts[0] == "Input":
-                    in_name = parts[1]
-                    break
-            for ln in reversed(layer_lines):
-                parts = ln.split()
-                if len(parts) >= 5 and parts[0] != "Input":
-                    try:
-                        n_in = int(parts[2])
-                        n_out = int(parts[3])
-                    except ValueError:
-                        continue
-                    out_start = 4 + n_in
-                    if n_out >= 1 and len(parts) > out_start:
-                        out_name = parts[out_start]
-                        break
-        except Exception:
-            pass
-        return in_name, out_name
-
-    def _load_runtime(self) -> None:
-        """Initialize ncnn.Net with Vulkan compute enabled when a GPU is available."""
-        try:
-            import ncnn
-        except ImportError as exc:
-            raise RuntimeError(
-                "Python 'ncnn' package is not installed in the active environment."
-            ) from exc
-
-        param_file, bin_file = self._resolve_ncnn_pair(self.model_path)
-        in_blob, out_blob = self._parse_io_blob_names(param_file)
-
-        gpu_count = 0
-        try:
-            gpu_count = int(ncnn.get_gpu_count())
-        except Exception:
-            gpu_count = 0
-
-        use_vulkan = gpu_count > 0
-        net = ncnn.Net()
-        net.opt.use_vulkan_compute = use_vulkan
-        net.opt.use_fp16_packed = bool(self.use_fp16)
-        net.opt.use_fp16_storage = bool(self.use_fp16)
-        net.opt.use_fp16_arithmetic = bool(self.use_fp16)
-
-        selected_gpu = self.gpu_index
-        if use_vulkan:
-            if selected_gpu < 0 or selected_gpu >= gpu_count:
-                selected_gpu = 0
-            if hasattr(net, "set_vulkan_device"):
-                net.set_vulkan_device(selected_gpu)
-
-        if net.load_param(str(param_file)) != 0:
-            raise RuntimeError(f"ncnn failed to load param file: {param_file}")
-        if net.load_model(str(bin_file)) != 0:
-            raise RuntimeError(f"ncnn failed to load model weights: {bin_file}")
-
-        self._ctx = {
-            "ncnn": ncnn,
-            "net": net,
-            "param_file": str(param_file),
-            "bin_file": str(bin_file),
-            "in_blob": in_blob,
-            "out_blob": out_blob,
-            "vulkan_enabled": use_vulkan,
-            "gpu_index": selected_gpu if use_vulkan else None,
-        }
-
-    def _preprocess(self, img_bgr: np.ndarray) -> tuple[np.ndarray, float, float, float]:
-        canvas, scale, pad_x, pad_y = _letterbox_bgr(img_bgr, self.input_w, self.input_h)
-        rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-        if self.use_fp16:
-            rgb = rgb.astype(np.float16)
-        nchw = np.transpose(rgb, (2, 0, 1))[None, ...]
-        return np.ascontiguousarray(nchw), scale, pad_x, pad_y
-
-    def _forward_vulkan(self, tensor_nchw: np.ndarray) -> np.ndarray:
-        """
-        Run ncnn inference from the preprocessed NCHW tensor.
-        `tensor_nchw` comes from `_preprocess()` as float16/float32 in [0.0, 1.0]
-        with shape [1, 3, H, W].
-        """
-        if not isinstance(self._ctx, dict) or "net" not in self._ctx:
-            self._load_runtime()
-
-        ncnn = self._ctx["ncnn"]
-        net = self._ctx["net"]
-        in_blob = self._ctx["in_blob"]
-        out_blob = self._ctx["out_blob"]
-
-        arr = np.asarray(tensor_nchw, dtype=np.float32)
-        if arr.ndim == 4:
-            arr = arr[0]  # [3, H, W]
-        if arr.ndim != 3:
-            raise ValueError(f"Expected 3D CHW or 4D NCHW tensor, got shape {tensor_nchw.shape}")
-
-        c, h, w = arr.shape
-        mat_in = ncnn.Mat(w, h, c)
-        np.copyto(np.asarray(mat_in, dtype=np.float32), arr)
-
-        ex = net.create_extractor()
-        if hasattr(ex, "set_vulkan_compute"):
-            ex.set_vulkan_compute(bool(self._ctx.get("vulkan_enabled", False)))
-
-        if ex.input(in_blob, mat_in) != 0:
-            raise RuntimeError(f"ncnn extractor failed feeding input blob '{in_blob}'")
-
-        ret, mat_out = ex.extract(out_blob)
-        if ret != 0 or mat_out is None:
-            raise RuntimeError(f"ncnn extractor failed reading output blob '{out_blob}'")
-
-        out_np = np.array(mat_out, dtype=np.float32, copy=True)
-        # ncnn.Mat often exposes 2D [w, h] for a single-channel 2D matrix [C_out, N]
-        if out_np.ndim == 2 and mat_out.c == 1 and mat_out.h > 1 and mat_out.w > 1:
-            # Keep [1, H, W] -> [1, 4+C, N] if needed by _decode()
-            out_np = out_np[None, ...]
-        return out_np
-
-    def _decode(
-        self,
-        raw_out: Any,
-        conf_thresh: float,
-        scale: float,
-        pad_x: float,
-        pad_y: float,
-        orig_w: int,
-        orig_h: int,
-        nms_iou: float = 0.45,
-    ) -> sv.Detections:
-        pred = np.asarray(raw_out, dtype=np.float32)
-        if pred.ndim == 3:
-            pred = pred[0]
-        if pred.size == 0 or pred.ndim != 2:
-            return sv.Detections.empty()
-
-        boxes: list[list[float]] = []
-        scores: list[float] = []
-        cids: list[int] = []
-
-        inv_scale = 1.0 / max(float(scale), 1e-6)
-        max_w = float(orig_w)
-        max_h = float(orig_h)
-
-        if pred.shape[1] == 6:
-            # End-to-end / post-NMS rows: [N, 6] -> (x1, y1, x2, y2, score, cls)
-            keep_mask = pred[:, 4] >= conf_thresh
-            for row in pred[keep_mask]:
-                x1 = float(np.clip((row[0] - pad_x) * inv_scale, 0.0, max_w))
-                y1 = float(np.clip((row[1] - pad_y) * inv_scale, 0.0, max_h))
-                x2 = float(np.clip((row[2] - pad_x) * inv_scale, 0.0, max_w))
-                y2 = float(np.clip((row[3] - pad_y) * inv_scale, 0.0, max_h))
-                if x2 > x1 and y2 > y1:
-                    boxes.append([x1, y1, x2, y2])
-                    scores.append(float(row[4]))
-                    cids.append(int(round(float(row[5]))))
-        elif pred.shape[0] > 4 or pred.shape[1] > 4:
-            # Standard YOLO head: transpose to [N, 4 + C] if channels are on axis 0
-            rows = pred.T if pred.shape[0] <= pred.shape[1] and pred.shape[0] > 4 else pred
-            if rows.shape[1] <= 4:
-                return sv.Detections.empty()
-
-            cx, cy, bw, bh = rows[:, 0], rows[:, 1], rows[:, 2], rows[:, 3]
-            cls_scores = rows[:, 4:]
-            max_scores = cls_scores.max(axis=1)
-            best_cls = cls_scores.argmax(axis=1)
-            keep = max_scores >= conf_thresh
-
-            for x_c, y_c, w_b, h_b, sc, cid in zip(
-                cx[keep], cy[keep], bw[keep], bh[keep], max_scores[keep], best_cls[keep]
-            ):
-                x1 = float(np.clip(((x_c - w_b * 0.5) - pad_x) * inv_scale, 0.0, max_w))
-                y1 = float(np.clip(((y_c - h_b * 0.5) - pad_y) * inv_scale, 0.0, max_h))
-                x2 = float(np.clip(((x_c + w_b * 0.5) - pad_x) * inv_scale, 0.0, max_w))
-                y2 = float(np.clip(((y_c + h_b * 0.5) - pad_y) * inv_scale, 0.0, max_h))
-                if x2 > x1 and y2 > y1:
-                    boxes.append([x1, y1, x2, y2])
-                    scores.append(float(sc))
-                    cids.append(int(cid))
-
-        if not boxes:
-            return sv.Detections.empty()
-
-        xyxy = np.asarray(boxes, dtype=np.float32)
-        conf_arr = np.asarray(scores, dtype=np.float32)
-        cls_arr = np.asarray(cids, dtype=int)
-        names_arr = np.asarray(
+    def _names_for_ids(self, class_ids: np.ndarray) -> np.ndarray:
+        """Convert integer class IDs into string labels for `detections.data['class_name']`."""
+        num_classes = len(self.class_names)
+        return np.array(
             [
-                self.class_names[c] if 0 <= c < len(self.class_names) else str(c)
-                for c in cls_arr
+                self.class_names[int(cid)]
+                if 0 <= int(cid) < num_classes
+                else str(int(cid))
+                for cid in class_ids
             ],
             dtype=object,
         )
 
-        detections = sv.Detections(
-            xyxy=xyxy,
-            confidence=conf_arr,
-            class_id=cls_arr,
-            data={"class_name": names_arr},
+    def _empty_arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return (
+            np.empty((0, 4), dtype=np.float32),
+            np.empty((0,), dtype=np.float32),
+            np.empty((0,), dtype=int),
         )
-        detections = detections[detections.confidence >= conf_thresh]
-        if len(detections) > 1 and 0.0 < nms_iou < 1.0:
-            detections = detections.with_nms(threshold=float(nms_iou), class_agnostic=False)
-        return detections
 
-    def predict_bgr(self, img_bgr: np.ndarray, conf_thresh: float = 0.40) -> sv.Detections:
-        if img_bgr is None or not isinstance(img_bgr, np.ndarray) or img_bgr.size == 0:
+    def _decode_split_box_cls(
+        self, outputs: list[np.ndarray], conf_thresh: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """Decode split `(1, 4, N)` box + `(1, nc, N)` class tensors."""
+        if len(outputs) != 2:
+            return None
+
+        num_classes = len(self.class_names)
+        squeezed = [np.squeeze(np.asarray(o)) for o in outputs]
+        box_idx = next(
+            (i for i, arr in enumerate(squeezed) if arr.ndim == 2 and 4 in arr.shape and num_classes not in arr.shape),
+            None,
+        )
+        cls_idx = next(
+            (i for i, arr in enumerate(squeezed) if arr.ndim == 2 and num_classes in arr.shape),
+            None,
+        )
+        if box_idx is None or cls_idx is None or box_idx == cls_idx:
+            return None
+
+        b = squeezed[box_idx]
+        c = squeezed[cls_idx]
+        if b.shape[0] == 4 and b.shape[1] != 4:
+            b = b.T
+        if c.shape[0] == num_classes and c.shape[1] != num_classes:
+            c = c.T
+        if b.shape[0] != c.shape[0] or c.shape[1] != num_classes:
+            return None
+
+        probs = _sigmoid(c) if (c.max() > 1.0 or c.min() < 0.0) else c
+        class_ids = np.argmax(probs, axis=1)
+        scores = probs[np.arange(len(probs)), class_ids]
+
+        mask = scores >= conf_thresh
+        if not np.any(mask):
+            return self._empty_arrays()
+
+        boxes_xywh = b[mask].astype(np.float32)
+        if boxes_xywh.size > 0 and boxes_xywh.max() <= 1.5:
+            boxes_xywh *= float(self.input_size)
+
+        boxes_xyxy = np.stack(
+            [
+                boxes_xywh[:, 0] - boxes_xywh[:, 2] * 0.5,
+                boxes_xywh[:, 1] - boxes_xywh[:, 3] * 0.5,
+                boxes_xywh[:, 0] + boxes_xywh[:, 2] * 0.5,
+                boxes_xywh[:, 1] + boxes_xywh[:, 3] * 0.5,
+            ],
+            axis=1,
+        ).astype(np.float32)
+
+        return _nms_xyxy(
+            boxes_xyxy, scores[mask], class_ids[mask], conf_thresh, self.nms_thresh
+        )
+
+    def _decode_v26_split(
+        self,
+        outputs: list[np.ndarray],
+        conf_thresh: float,
+        lb_shape: tuple[int, int],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Decode split-head YOLO26 outputs using peak-filtered class maps."""
+        boxes_list, scores_list, cids_list = [], [], []
+        num_classes = len(self.class_names)
+        lb_h, lb_w = lb_shape
+
+        for out in outputs:
+            o = np.squeeze(out)
+            if o.ndim != 3 or o.shape[0] != num_classes:
+                continue
+
+            probs = _sigmoid(o) if (o.max() > 1.0 or o.min() < 0.0) else o
+            max_scores = np.max(probs, axis=0)
+            class_ids = np.argmax(probs, axis=0)
+            peak = _peak_filter(max_scores)
+            ys, xs = np.where((max_scores >= conf_thresh) & peak)
+
+            if len(ys) == 0:
+                continue
+
+            feat_h, feat_w = max_scores.shape
+            stride_y = lb_h / max(1, feat_h)
+            stride_x = lb_w / max(1, feat_w)
+            cx = (xs + 0.5) * stride_x
+            cy = (ys + 0.5) * stride_y
+            half_w = stride_x * 1.5
+            half_h = stride_y * 1.5
+
+            cell_boxes = np.stack(
+                [cx - half_w, cy - half_h, cx + half_w, cy + half_h],
+                axis=1,
+            )
+            boxes_list.append(cell_boxes.astype(np.float32))
+            scores_list.append(max_scores[ys, xs].astype(np.float32))
+            cids_list.append(class_ids[ys, xs].astype(int))
+
+        if not boxes_list:
+            return self._empty_arrays()
+
+        return (
+        return _nms_xyxy(
+            np.vstack(boxes_list),
+            np.concatenate(scores_list),
+            np.concatenate(cids_list),
+            conf_thresh,
+            self.nms_thresh,
+        )
+
+    def _decode_v5(
+        self, outputs: list[np.ndarray], conf_thresh: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Decode YOLOv5 4D grid outputs with objectness * class score filtering."""
+        num_classes = len(self.class_names)
+        boxes_list, scores_list, cids_list = [], [], []
+        expected_c = (num_classes + 5) * 3
+
+        for output in outputs:
+            if output.ndim != 4 or output.shape[1] != expected_c:
+                continue
+            _, _, h, w = output.shape
+            stride_c = num_classes + 5
+            o = (
+                output.reshape(1, 3, stride_c, h, w)
+                .transpose(0, 1, 3, 4, 2)
+                .reshape(-1, stride_c)
+            )
+            obj = _sigmoid(o[:, 4])
+            mask = obj >= conf_thresh
+            if not np.any(mask):
+                continue
+
+            rows = o[mask]
+            obj_masked = obj[mask]
+            cls_probs = _sigmoid(rows[:, 5:])
+            cids = np.argmax(cls_probs, axis=1)
+            confs = obj_masked * cls_probs[np.arange(len(rows)), cids]
+            keep = confs >= conf_thresh
+            if not np.any(keep):
+                continue
+
+            xywh = rows[keep, :4]
+            x1 = xywh[:, 0] - xywh[:, 2] * 0.5
+            y1 = xywh[:, 1] - xywh[:, 3] * 0.5
+            x2 = xywh[:, 0] + xywh[:, 2] * 0.5
+            y2 = xywh[:, 1] + xywh[:, 3] * 0.5
+
+            boxes_list.append(np.stack([x1, y1, x2, y2], axis=1).astype(np.float32))
+            scores_list.append(confs[keep].astype(np.float32))
+            cids_list.append(cids[keep].astype(int))
+
+        if not boxes_list:
+            return self._empty_arrays()
+
+        return (
+        return _nms_xyxy(
+            np.vstack(boxes_list),
+            np.concatenate(scores_list),
+            np.concatenate(cids_list),
+            conf_thresh,
+            self.nms_thresh,
+        )
+
+    def _decode_detections_2d(
+        self, outputs: list[np.ndarray], conf_thresh: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Decode post-processed / end-to-end 2D/3D tensor layouts [N, >=6] or [1, N, >=6]."""
+        num_classes = len(self.class_names)
+        boxes_list, scores_list, cids_list = [], [], []
+
+        for out in outputs:
+            arr = np.asarray(out)
+            if arr.ndim == 3 and arr.shape[0] == 1:
+                arr = arr[0]
+            if arr.ndim != 2 or arr.shape[1] < 6:
+            if arr.ndim != 2 or not (6 <= arr.shape[1] <= 16):
+                continue
+
+            # Common layouts: [x1, y1, x2, y2, score, class_id] or [cx, cy, w, h, score, class_id]
+            scores = arr[:, 4].astype(np.float32)
+            keep = scores >= conf_thresh
+            if not np.any(keep):
+                continue
+
+            sub = arr[keep]
+            cids = np.rint(sub[:, 5]).astype(int)
+            if num_classes > 0:
+                valid = (cids >= 0) & (cids < num_classes)
+                sub = sub[valid]
+                cids = cids[valid]
+                scores = scores[keep][valid]
+            if len(sub) == 0:
+                continue
+
+            raw_boxes = sub[:, :4].astype(np.float32)
+            # If x2 <= x1 or y2 <= y1, treat as cx, cy, w, h
+            cxcywh_mask = (raw_boxes[:, 2] <= raw_boxes[:, 0]) | (raw_boxes[:, 3] <= raw_boxes[:, 1])
+            if np.any(cxcywh_mask):
+                b = raw_boxes[cxcywh_mask]
+                raw_boxes[cxcywh_mask, 0] = b[:, 0] - b[:, 2] * 0.5
+                raw_boxes[cxcywh_mask, 1] = b[:, 1] - b[:, 3] * 0.5
+                raw_boxes[cxcywh_mask, 2] = b[:, 0] + b[:, 2] * 0.5
+                raw_boxes[cxcywh_mask, 3] = b[:, 1] + b[:, 3] * 0.5
+
+            boxes_list.append(raw_boxes)
+            scores_list.append(scores.astype(np.float32))
+            cids_list.append(cids)
+
+        if not boxes_list:
+            return self._empty_arrays()
+
+        return (
+            np.vstack(boxes_list),
+            np.concatenate(scores_list),
+            np.concatenate(cids_list),
+        )
+
+    def predict_bgr(self, img_bgr: np.ndarray, conf_thresh: float = 0.25) -> sv.Detections:
+        """Run detection on a BGR frame and return detections in original image coordinates."""
+        if img_bgr is None or img_bgr.size == 0:
             return sv.Detections.empty()
-        if self._ctx is None:
-            self._load_runtime()
 
         orig_h, orig_w = img_bgr.shape[:2]
-        tensor, scale, pad_x, pad_y = self._preprocess(img_bgr)
-        raw_out = self._forward_vulkan(tensor)
-        return self._decode(raw_out, conf_thresh, scale, pad_x, pad_y, orig_w, orig_h)
+        padded, ratio, pad_x, pad_y = letterbox_with_meta(
+            img_bgr, new_shape=(self.input_size, self.input_size)
+        )
+        rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
+        # RKNNLite with NHWC input expects [1, H, W, C]
+        inp = np.expand_dims(rgb, axis=0)
+
+        outputs = self._rknn.inference(inputs=[inp])
+        outputs = self._rknn.inference(inputs=[inp], data_format="nhwc")
+        if not outputs:
+            return sv.Detections.empty()
+
+        boxes, scores, cids = self._decode_detections_2d(outputs, conf_thresh)
+        if len(boxes) == 0:
+            boxes, scores, cids = self._decode_v5(outputs, conf_thresh)
+        if len(boxes) == 0:
+            boxes, scores, cids = self._decode_v26_split(
+                outputs, conf_thresh, lb_shape=(self.input_size, self.input_size)
+            )
+        split_res = self._decode_split_box_cls(outputs, conf_thresh)
+        if split_res is not None:
+            boxes, scores, cids = split_res
+        else:
+            boxes, scores, cids = self._decode_detections_2d(outputs, conf_thresh)
+            if len(boxes) == 0:
+                boxes, scores, cids = self._decode_v5(outputs, conf_thresh)
+            if len(boxes) == 0:
+                boxes, scores, cids = self._decode_v26_split(
+                    outputs, conf_thresh, lb_shape=(self.input_size, self.input_size)
+                )
+
+        if len(boxes) == 0:
+            return sv.Detections.empty()
+
+        mapped_boxes = _unletterbox_xyxy(boxes, ratio, pad_x, pad_y, orig_h, orig_w)
+        return sv.Detections(
+            xyxy=mapped_boxes,
+            confidence=scores.astype(np.float32),
+            class_id=cids.astype(int),
+            data={"class_name": self._names_for_ids(cids)},
+        )
 
     def close(self) -> None:
-        ctx = self._ctx
-        self._ctx = None
-        if isinstance(ctx, dict):
-            net = ctx.get("net")
-            if net is not None and hasattr(net, "clear"):
-                try:
-                    net.clear()
-                except Exception:
-                    pass
+        """Release RKNN runtime resources."""
+        if getattr(self, "_rknn", None) is not None:
+            try:
+                self._rknn.release()
+            except Exception:
+                pass
+            self._rknn = None
