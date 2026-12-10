@@ -280,44 +280,53 @@ class VulkanYoloBackend(ImageDetector):
         pad_y: float,
         orig_w: int,
         orig_h: int,
+        nms_iou: float = 0.45,
     ) -> sv.Detections:
         pred = np.asarray(raw_out, dtype=np.float32)
         if pred.ndim == 3:
             pred = pred[0]
-        if pred.size == 0:
+        if pred.size == 0 or pred.ndim != 2:
             return sv.Detections.empty()
 
         boxes: list[list[float]] = []
         scores: list[float] = []
         cids: list[int] = []
 
-        if pred.ndim == 2 and pred.shape[1] == 6:
-            for row in pred:
-                score = float(row[4])
-                if score < conf_thresh:
-                    continue
-                x1 = float(np.clip((row[0] - pad_x) / max(scale, 1e-6), 0.0, float(orig_w)))
-                y1 = float(np.clip((row[1] - pad_y) / max(scale, 1e-6), 0.0, float(orig_h)))
-                x2 = float(np.clip((row[2] - pad_x) / max(scale, 1e-6), 0.0, float(orig_w)))
-                y2 = float(np.clip((row[3] - pad_y) / max(scale, 1e-6), 0.0, float(orig_h)))
+        inv_scale = 1.0 / max(float(scale), 1e-6)
+        max_w = float(orig_w)
+        max_h = float(orig_h)
+
+        if pred.shape[1] == 6:
+            # End-to-end / post-NMS rows: [N, 6] -> (x1, y1, x2, y2, score, cls)
+            keep_mask = pred[:, 4] >= conf_thresh
+            for row in pred[keep_mask]:
+                x1 = float(np.clip((row[0] - pad_x) * inv_scale, 0.0, max_w))
+                y1 = float(np.clip((row[1] - pad_y) * inv_scale, 0.0, max_h))
+                x2 = float(np.clip((row[2] - pad_x) * inv_scale, 0.0, max_w))
+                y2 = float(np.clip((row[3] - pad_y) * inv_scale, 0.0, max_h))
                 if x2 > x1 and y2 > y1:
                     boxes.append([x1, y1, x2, y2])
-                    scores.append(score)
-                    cids.append(int(row[5]))
-        elif pred.ndim == 2 and pred.shape[0] > 4:
-            rows = pred.T  # [N, 4 + C]
+                    scores.append(float(row[4]))
+                    cids.append(int(round(float(row[5]))))
+        elif pred.shape[0] > 4 or pred.shape[1] > 4:
+            # Standard YOLO head: transpose to [N, 4 + C] if channels are on axis 0
+            rows = pred.T if pred.shape[0] <= pred.shape[1] and pred.shape[0] > 4 else pred
+            if rows.shape[1] <= 4:
+                return sv.Detections.empty()
+
             cx, cy, bw, bh = rows[:, 0], rows[:, 1], rows[:, 2], rows[:, 3]
             cls_scores = rows[:, 4:]
             max_scores = cls_scores.max(axis=1)
             best_cls = cls_scores.argmax(axis=1)
             keep = max_scores >= conf_thresh
+
             for x_c, y_c, w_b, h_b, sc, cid in zip(
                 cx[keep], cy[keep], bw[keep], bh[keep], max_scores[keep], best_cls[keep]
             ):
-                x1 = float(np.clip(((x_c - w_b * 0.5) - pad_x) / max(scale, 1e-6), 0.0, float(orig_w)))
-                y1 = float(np.clip(((y_c - h_b * 0.5) - pad_y) / max(scale, 1e-6), 0.0, float(orig_h)))
-                x2 = float(np.clip(((x_c + w_b * 0.5) - pad_x) / max(scale, 1e-6), 0.0, float(orig_w)))
-                y2 = float(np.clip(((y_c + h_b * 0.5) - pad_y) / max(scale, 1e-6), 0.0, float(orig_h)))
+                x1 = float(np.clip(((x_c - w_b * 0.5) - pad_x) * inv_scale, 0.0, max_w))
+                y1 = float(np.clip(((y_c - h_b * 0.5) - pad_y) * inv_scale, 0.0, max_h))
+                x2 = float(np.clip(((x_c + w_b * 0.5) - pad_x) * inv_scale, 0.0, max_w))
+                y2 = float(np.clip(((y_c + h_b * 0.5) - pad_y) * inv_scale, 0.0, max_h))
                 if x2 > x1 and y2 > y1:
                     boxes.append([x1, y1, x2, y2])
                     scores.append(float(sc))
@@ -343,7 +352,10 @@ class VulkanYoloBackend(ImageDetector):
             class_id=cls_arr,
             data={"class_name": names_arr},
         )
-        return detections[detections.confidence >= conf_thresh]
+        detections = detections[detections.confidence >= conf_thresh]
+        if len(detections) > 1 and 0.0 < nms_iou < 1.0:
+            detections = detections.with_nms(threshold=float(nms_iou), class_agnostic=False)
+        return detections
 
     def predict_bgr(self, img_bgr: np.ndarray, conf_thresh: float = 0.40) -> sv.Detections:
         if img_bgr is None or not isinstance(img_bgr, np.ndarray) or img_bgr.size == 0:
