@@ -164,13 +164,33 @@ def parse_args():
     return p.parse_args()
 
 
-def resolve_runtime_config(args) -> tuple[ForensicConfig, str | None, Path | None]:
+def extract_priority_rank(raw_cfg: dict) -> tuple[dict[str, int], set[str]]:
+    raw_list = None
+    if isinstance(raw_cfg, dict):
+        raw_list = raw_cfg.get("priority")
+        if raw_list is None and isinstance(raw_cfg.get("detection"), dict):
+            raw_list = raw_cfg["detection"].get("priority")
+    if isinstance(raw_list, (list, tuple)):
+        cleaned = [str(x).strip().lower() for x in raw_list if str(x).strip()]
+        if cleaned:
+            return {name: idx for idx, name in enumerate(cleaned)}, set(cleaned) | ALLOWED_CLASSES
+    return PRIORITY_RANK, ALLOWED_CLASSES
+
+
+def extract_date_folder(video_prov) -> str:
+    ts = getattr(video_prov, "source_creation_time", "") or ""
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})", ts.strip())
+    return m.group(1) if m else "unknown_date"
+
+
+def resolve_runtime_config(args) -> tuple[ForensicConfig, str | None, Path | None, dict[str, int], set[str]]:
     """
     Merge bipod-config.yaml with CLI flags (CLI takes precedence when explicitly supplied).
     Full JPEG EXIF/XMP metadata and processor provenance remain unconditionally enabled.
     """
     raw_cfg, forensic_cfg, cfg_path = load_bipod_config(args.config)
     cfg_model = extract_model_settings_from_config(raw_cfg)
+    priority_rank, allowed_classes = extract_priority_rank(raw_cfg)
 
     resolved_model = args.model or cfg_model.get("model")
     if args.backend is None:
@@ -195,7 +215,7 @@ def resolve_runtime_config(args) -> tuple[ForensicConfig, str | None, Path | Non
     # Enforce unconditional full metadata
     forensic_cfg.jpeg_metadata_enabled = True
     forensic_cfg.processor_metadata_enabled = True
-    return forensic_cfg, resolved_model, cfg_path
+    return forensic_cfg, resolved_model, cfg_path, priority_rank, allowed_classes
 
 
 def is_within(path: str | Path, parent: str | Path) -> bool:
@@ -206,10 +226,10 @@ def is_within(path: str | Path, parent: str | Path) -> bool:
         return False
 
 
-def pick_primary(names: set[str]) -> str:
+def pick_primary(names: set[str], priority_rank: dict[str, int] = PRIORITY_RANK) -> str:
     if not names:
         return "empty_or_unknown"
-    return min(names, key=lambda n: (PRIORITY_RANK.get(n, len(PRIORITY_RANK)), n))
+    return min(names, key=lambda n: (priority_rank.get(n, len(priority_rank)), n))
 
 
 def safe_component(value: str, max_len: int = 100) -> str:
@@ -536,6 +556,7 @@ def _worker_log(msg: str):
 def video_worker(
     video_path, video_rel, args, snapshot_dir,
     forensic_cfg: ForensicConfig, processor_ctx: dict[str, str],
+    priority_rank: dict[str, int],
     request_q, response_q, resume_event, stop_event, result_q, heartbeat_q,
 ):
     """
@@ -680,104 +701,20 @@ def video_worker(
                             if previous and previous.get("event_id")
                             else make_event_id(prefix, tid, class_name)
                         )
+                        tracks[tid] = {
+                            "event_id": event_id,
+                            "class_name": class_name,
+                            "start_time": previous["start_time"] if previous else timestamp,
+                            "last_seen": timestamp,
+                            "peak_confidence": confidence,
+                            "snapshot_file": "",
+                            "snapshot_timestamp": timestamp,
+                            "snapshot_confidence": confidence,
+                            "provenance": None,
+                            "best_crop": crop.copy(),
+                            "best_subj_box": subj_in_crop,
+                        }
 
-                        has_snapshot = bool(previous and previous["snapshot_file"])
-                        if not has_snapshot and snapshots_saved >= MAX_SNAPSHOTS_PER_VIDEO:
-                            if not snapshot_limit_warned:
-                                print(
-                                    f"[WARNING] {video_rel}: snapshot limit "
-                                    f"({MAX_SNAPSHOTS_PER_VIDEO}) reached",
-                                    file=sys.stderr, flush=True,
-                                )
-                                snapshot_limit_warned = True
-                            if is_new:
-                                tracks[tid] = {
-                                    "event_id": event_id,
-                                    "class_name": class_name,
-                                    "start_time": timestamp,
-                                    "last_seen": timestamp,
-                                    "peak_confidence": confidence,
-                                    "snapshot_file": "",
-                                    "snapshot_timestamp": None,
-                                    "snapshot_confidence": None,
-                                    "provenance": None,
-                                }
-                            continue
-
-                        snap_name = (
-                            f"{prefix}_track{tid}_{safe_component(class_name, 24)}.jpg"
-                        )
-                        snap_prov = build_snapshot_provenance(
-                            event_id=event_id,
-                            video_prov=video_prov,
-                            processor_ctx=processor_ctx,
-                            detection_class=class_name,
-                            track_id=tid,
-                            confidence=confidence,
-                            detection_timestamp_sec=timestamp,
-                            snapshot_shape=crop.shape,
-                        )
-
-                        saved_ok, snap_sha256, final_prov = export_forensic_snapshot(
-                            snapshot_dir=snapshot_dir,
-                            filename=snap_name,
-                            crop_bgr=crop,
-                            provenance=snap_prov,
-                            config=forensic_cfg,
-                            subject_box_in_crop=subj_in_crop,
-                            logger=_worker_log,
-                        )
-                        if not saved_ok:
-                            print(
-                                f"[SNAPSHOT] Could not save {snap_name}; "
-                                "will retry on a later higher-confidence detection",
-                                file=sys.stderr, flush=True,
-                            )
-                            if is_new:
-                                tracks[tid] = {
-                                    "event_id": event_id,
-                                    "class_name": class_name,
-                                    "start_time": timestamp,
-                                    "last_seen": timestamp,
-                                    "peak_confidence": -1.0,
-                                    "snapshot_file": "",
-                                    "snapshot_timestamp": None,
-                                    "snapshot_confidence": None,
-                                    "provenance": None,
-                                }
-                            continue
-
-                        if is_new:
-                            tracks[tid] = {
-                                "event_id": event_id,
-                                "class_name": class_name,
-                                "start_time": timestamp,
-                                "last_seen": timestamp,
-                                "peak_confidence": confidence,
-                                "snapshot_file": snap_name,
-                                "snapshot_timestamp": timestamp,
-                                "snapshot_confidence": confidence,
-                                "provenance": final_prov,
-                            }
-                            snapshots_saved += 1
-                        else:
-                            old_name = previous["snapshot_file"]
-                            previous.update({
-                                "event_id": event_id,
-                                "class_name": class_name,
-                                "peak_confidence": confidence,
-                                "snapshot_file": snap_name,
-                                "snapshot_timestamp": timestamp,
-                                "snapshot_confidence": confidence,
-                                "provenance": final_prov,
-                            })
-                            if not has_snapshot:
-                                snapshots_saved += 1
-                            if old_name and old_name != snap_name:
-                                try:
-                                    os.remove(os.path.join(snapshot_dir, old_name))
-                                except OSError:
-                                    pass
 
                 frame_idx += 1
                 heartbeat_q.put(time.monotonic())
@@ -786,8 +723,56 @@ def video_worker(
                     break
 
         class_counts = Counter(t["class_name"] for t in tracks.values())
-        primary_class = pick_primary(set(class_counts))
+        primary_class = pick_primary(set(class_counts), priority_rank)
         status = "interrupted" if stop_event.is_set() else "completed"
+
+        primary_dir = safe_component(primary_class, 24)
+        date_dir = extract_date_folder(video_prov)
+        target_snap_dir = os.path.join(snapshot_dir, primary_dir, date_dir)
+        if tracks:
+            os.makedirs(target_snap_dir, exist_ok=True)
+
+        for tid, track in tracks.items():
+            crop = track.pop("best_crop", None)
+            subj_in_crop = track.pop("best_subj_box", None)
+            if crop is None:
+                continue
+            if snapshots_saved >= MAX_SNAPSHOTS_PER_VIDEO:
+                if not snapshot_limit_warned:
+                    print(
+                        f"[WARNING] {video_rel}: snapshot limit "
+                        f"({MAX_SNAPSHOTS_PER_VIDEO}) reached",
+                        file=sys.stderr, flush=True,
+                    )
+                    snapshot_limit_warned = True
+                continue
+
+            snap_name = f"{prefix}_track{tid}_{safe_component(track['class_name'], 24)}.jpg"
+            snap_rel_path = f"{primary_dir}/{date_dir}/{snap_name}"
+            snap_prov = build_snapshot_provenance(
+                event_id=track["event_id"],
+                video_prov=video_prov,
+                processor_ctx=processor_ctx,
+                detection_class=track["class_name"],
+                track_id=tid,
+                confidence=track["peak_confidence"],
+                detection_timestamp_sec=track["snapshot_timestamp"],
+                snapshot_shape=crop.shape,
+            )
+            saved_ok, snap_sha256, final_prov = export_forensic_snapshot(
+                snapshot_dir=target_snap_dir,
+                filename=snap_name,
+                crop_bgr=crop,
+                provenance=snap_prov,
+                config=forensic_cfg,
+                subject_box_in_crop=subj_in_crop,
+                logger=_worker_log,
+            )
+            if saved_ok:
+                track["snapshot_file"] = snap_rel_path
+                track["provenance"] = final_prov
+                snapshots_saved += 1
+
 
         for tid, track in tracks.items():
             prov = track.get("provenance") or {}
@@ -884,7 +869,7 @@ def scan_videos(source_dir, output_root):
 def main():
     args = parse_args()
     try:
-        forensic_cfg, raw_model, cfg_path = resolve_runtime_config(args)
+        forensic_cfg, raw_model, cfg_path, priority_rank, allowed_classes = resolve_runtime_config(args)
         validate_args(args)
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -1063,7 +1048,7 @@ def main():
                 target=video_worker,
                 args=(
                     video_path, video_rel, args, snapshot_dir,
-                    forensic_cfg, processor_ctx,
+                    forensic_cfg, processor_ctx, priority_rank,
                     request_q, response_q, resume_event, stop_event,
                     result_q, heartbeat_q,
                 ),
