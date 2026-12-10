@@ -16,6 +16,7 @@ python -m pip install ncnn-vulkan
 pip install numpy opencv-python supervision PyYAML
 
 python -m pip install ultralytics
+python -m pip install pnnx==20260526
 from ultralytics import YOLO
 model = YOLO("yolo26s.pt")
 model.export(format="ncnn")
