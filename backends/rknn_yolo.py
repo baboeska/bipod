@@ -138,9 +138,10 @@ class VulkanYoloBackend(ImageDetector):
 
         raise ValueError(f"Unsupported NCNN model path: {model_path}")
 
+
     @staticmethod
     def _parse_io_blob_names(param_path: Path) -> tuple[str, str]:
-        """Best-effort detection of input and output blob names from an NCNN .param file."""
+        """Detect input and output blob names from an NCNN .param file."""
         in_name = "in0"
         out_name = "out0"
         try:
@@ -153,13 +154,21 @@ class VulkanYoloBackend(ImageDetector):
             layer_lines = lines[2:] if len(lines) > 2 else lines
             for ln in layer_lines:
                 parts = ln.split()
-                if len(parts) >= 4 and parts[0] == "Input":
-                    in_name = parts[2]
+                if len(parts) >= 2 and parts[0] == "Input":
+                    in_name = parts[1]
                     break
-            if layer_lines:
-                last_parts = layer_lines[-1].split()
-                if len(last_parts) >= 4:
-                    out_name = last_parts[-1]
+            for ln in reversed(layer_lines):
+                parts = ln.split()
+                if len(parts) >= 5 and parts[0] != "Input":
+                    try:
+                        n_in = int(parts[2])
+                        n_out = int(parts[3])
+                    except ValueError:
+                        continue
+                    out_start = 4 + n_in
+                    if n_out >= 1 and len(parts) > out_start:
+                        out_name = parts[out_start]
+                        break
         except Exception:
             pass
         return in_name, out_name
