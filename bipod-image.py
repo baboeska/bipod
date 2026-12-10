@@ -293,7 +293,7 @@ def build_forensic_config(forensics_cfg: dict):
       watermark_enabled      : visible watermark (default: False)
       watermark_position     : bottom_left | bottom_right | top_left | top_right
       watermark_compact      : auto | true | false
-      watermark_transparency : 0.0 - 1.0 (default 0.72)
+      watermark_transparency : 0.0 = box not printed, 1.0 = solid (default 0.85)
       jpeg_quality           : 50 - 100 (default 92)
       jpeg_metadata_enabled  : embed EXIF+XMP into JPEGs (default: True)
       sha256_enabled         : hash each output (default: True)
@@ -309,7 +309,7 @@ def build_forensic_config(forensics_cfg: dict):
             "watermark_position": forensics_cfg.get("watermark_position", "bottom_left"),
             "watermark_compact": forensics_cfg.get("watermark_compact", "auto"),
             "watermark_transparency": float(
-                forensics_cfg.get("watermark_transparency", 0.72)
+                forensics_cfg.get("watermark_transparency", 0.85)
             ),
             "jpeg_quality": int(forensics_cfg.get("jpeg_quality", 92)),
             "sha256": {
@@ -453,7 +453,6 @@ def resolve_rtx_engine(model_path: str) -> str:
         f"Set detection.model to one of them."
     )
 
-
 def build_backend(backend_name: str, model_path: str, args):
     if backend_name == "rtx":
         from backends.rtx_rfdetr import RtxRfdetrBackend
@@ -463,7 +462,9 @@ def build_backend(backend_name: str, model_path: str, args):
         return OvYoloBackend(model_path=model_path, device=args.device)
     if backend_name == "rknn":
         from backends.rknn_yolo import RknnYoloBackend
-        return RknnYoloBackend(model_path=model_path, input_size=args.tile_size)
+        # Defensive: never pass None for input_size.
+        input_size = int(getattr(args, "tile_size", None) or DEFAULT_TILE_SIZE)
+        return RknnYoloBackend(model_path=model_path, input_size=input_size)
     if backend_name == "vulkan":
         from backends.vulkan_yolo import VulkanYoloBackend
         input_size = int(getattr(args, "tile_size", 640) or 640)
@@ -918,6 +919,11 @@ def main() -> int:
     tile_size = args.tile_size if args.tile_size is not None else (
         cfg_data["tile_size"] if cfg_data["tile_size"] is not None else DEFAULT_TILE_SIZE
     )
+    # Backend constructors read args.tile_size (rknn) / args.device (ov).
+    # Backfill the resolved value so YAML detection.tile_size reaches them.
+    args.tile_size = tile_size
+    # Backend constructors read args.tile_size (rknn) / args.device (ov).
+    # Backfill the resolved value so YAML detection.tile_size reaches them.
     tile_overlap = args.tile_overlap if args.tile_overlap is not None else (
         cfg_data["tile_overlap"] if cfg_data["tile_overlap"] is not None else DEFAULT_TILE_OVERLAP
     )
@@ -929,6 +935,9 @@ def main() -> int:
     if tile_size <= 0:
         print("Error: tile_size must be positive.", file=sys.stderr)
         return 2
+
+    # Backend constructors read args.tile_size (rknn) / args.device (ov).
+    # Backfill the resolved value so YAML detection.tile_size reaches them.
     if tile_threshold < 0:
         print("Error: tile_threshold must be >= 0.", file=sys.stderr)
         return 2
@@ -1045,7 +1054,7 @@ def main() -> int:
 
     detector = None
     try:
-        detector = build_backend(backend_name, args, model_path, tile_size=tile_size)
+        detector = build_backend(backend_name, model_path, args)
     except Exception as exc:
         print(f"Error: could not initialize '{backend_name}' backend: {exc}", file=sys.stderr)
         return 1

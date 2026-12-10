@@ -94,7 +94,9 @@ class ForensicConfig:
     processor_metadata_enabled: bool = True
 
     # Optional extras ported from forensics.py (used only by apply_forensic_watermark)
-    watermark_transparency: float = 0.72
+    # opacity: 1.0 = solid box, 0.0 = box not printed (text-only watermark).
+    # Public key retained as `watermark_transparency` for config compatibility.
+    watermark_transparency: float = 0.85
     watermark_font_size_scale: float = 0.0   # 0.0 = auto (use bipod_forensic heuristics)
 
     # Optional MP4 forensic chain settings (all default-safe)
@@ -157,9 +159,10 @@ class ForensicConfig:
             compact = bool(compact_raw)
 
         try:
-            transparency = float(forensic.get("watermark_transparency", 0.72))
+            transparency = float(forensic.get("watermark_transparency", 0.85))
         except (TypeError, ValueError):
-            transparency = 0.72
+            transparency = 0.85
+        # 1.0 = solid box, 0.0 = box not printed (text-only watermark).
         transparency = max(0.0, min(1.0, transparency))
 
         try:
@@ -228,7 +231,7 @@ class ForensicConfig:
         cfg.source_video_hash_enabled = getattr(args, "forensic_sha256_source", False)
         try:
             cfg.watermark_transparency = float(
-                getattr(args, "forensic_watermark_transparency", 0.72)
+                getattr(args, "forensic_watermark_transparency", 0.85)
             )
         except (TypeError, ValueError):
             pass
@@ -760,10 +763,12 @@ def apply_forensic_watermark(
 
     roi = canvas[y1:y2, x1:x2]
     dark = np.full_like(roi, (14, 16, 20), dtype=np.uint8)
-    # Foreground text stays fully opaque; only the box respects transparency
-    box_alpha = max(0.0, min(1.0, 1.0 - config.watermark_transparency)) if config.watermark_transparency != 0.72 else 0.72
-    cv2.addWeighted(dark, box_alpha, roi, 1.0 - box_alpha, 0.0, dst=roi)
-    cv2.rectangle(canvas, (x1, y1), (x2 - 1, y2 - 1), (80, 210, 255), 1, lineType=cv2.LINE_AA)
+    # box_opacity: 1.0 = solid box, 0.0 = box not printed (text-only).
+    box_opacity = max(0.0, min(1.0, config.watermark_transparency))
+    if box_opacity > 0.0:
+        cv2.addWeighted(dark, box_opacity, roi, 1.0 - box_opacity, 0.0, dst=roi)
+        cv2.rectangle(canvas, (x1, y1), (x2 - 1, y2 - 1), (80, 210, 255), 1, lineType=cv2.LINE_AA)
+    # Text is always drawn at full opacity so it remains readable at any box opacity.
 
     cursor_y = y1 + pad_y
     for line, (_, line_h) in zip(lines, sizes):
@@ -950,17 +955,63 @@ def _build_xmp_app1_segment(meta: Mapping[str, Any]) -> bytes:
     return b"\xff\xe1" + struct.pack(">H", len(app1_body) + 2) + app1_body
 
 
+def _iter_jpeg_segments(jpeg_bytes: bytes):
+    """Yield (marker, seg_start, seg_end, payload) for each marker before SOS/EOI."""
+    if len(jpeg_bytes) < 4 or jpeg_bytes[:2] != b"\xff\xd8":
+        return
+    pos = 2
+    n = len(jpeg_bytes)
+    while pos + 4 <= n:
+        if jpeg_bytes[pos] != 0xFF:
+            return
+        marker = jpeg_bytes[pos + 1]
+        if marker in (0xD8, 0xD9) or marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            pos += 2
+            continue
+        if marker == 0xDA:
+            return
+        seg_len = struct.unpack(">H", jpeg_bytes[pos + 2:pos + 4])[0]
+        seg_start = pos + 4
+        seg_end = seg_start + seg_len - 2
+        if seg_len < 2 or seg_end > n:
+            return
+        yield marker, pos, seg_end, jpeg_bytes[seg_start:seg_end]
+        pos = seg_end
+
+
+def _strip_bipod_app1_segments(jpeg_bytes: bytes) -> tuple[bytes, int]:
+    """Remove existing EXIF/XMP APP1 segments so fresh metadata is authoritative."""
+    out = bytearray()
+    pos = 2
+    removed = 0
+    for marker, seg_start, seg_end, payload in _iter_jpeg_segments(jpeg_bytes):
+        out.extend(jpeg_bytes[pos:seg_start - 4])
+        pos = seg_end
+        if marker == 0xE1 and (payload.startswith(EXIF_HEADER) or payload.startswith(XMP_HEADER)):
+            removed += 1
+            continue
+        out.extend(jpeg_bytes[seg_start - 4:seg_end])
+    out.extend(jpeg_bytes[pos:])
+    return bytes(out), removed
+
+
 def inject_jpeg_metadata_bytes(jpeg_bytes: bytes, meta: Mapping[str, Any]) -> bytes:
     if len(jpeg_bytes) < 4 or jpeg_bytes[:2] != b"\xff\xd8":
         raise ValueError("Invalid JPEG bitstream: missing SOI marker")
+
+    # Remove any pre-existing EXIF/XMP APP1 segments so the new metadata
+    # is authoritative (no duplicate-segment shadowing).
+    stripped, _removed = _strip_bipod_app1_segments(jpeg_bytes)
+
     exif_seg = _build_exif_app1_segment(meta)
     xmp_seg = _build_xmp_app1_segment(meta)
+
     insert_pos = 2
-    if len(jpeg_bytes) >= 6 and jpeg_bytes[2:4] == b"\xff\xe0":
-        seg_len = struct.unpack(">H", jpeg_bytes[4:6])[0]
-        if 2 + 2 + seg_len <= len(jpeg_bytes):
+    if len(stripped) >= 6 and stripped[2:4] == b"\xff\xe0":
+        seg_len = struct.unpack(">H", stripped[4:6])[0]
+        if 2 + 2 + seg_len <= len(stripped):
             insert_pos = 2 + 2 + seg_len
-    return jpeg_bytes[:insert_pos] + exif_seg + xmp_seg + jpeg_bytes[insert_pos:]
+    return stripped[:insert_pos] + exif_seg + xmp_seg + stripped[insert_pos:]
 
 
 # ---------------------------------------------------------------------------
@@ -1090,6 +1141,36 @@ def verify_jpeg_snapshot(
             f"XMP says {embedded[:16]}…, file is {actual_sha[:16]}…"
         )
 
+    # Cross-check XMP vs EXIF UserCommentJSON so editing only one side is
+    # detected.
+    user_json = meta.get("UserCommentJSON")
+    if isinstance(user_json, Mapping):
+        field_map = (
+            ("EventID", "event_id"),
+            ("DetectionClass", "detection_class"),
+            ("TrackID", "track_id"),
+            ("Confidence", "confidence"),
+            ("SourceFilename", "source_filename"),
+            ("DetectionTimestamp", "detection_timestamp"),
+        )
+        for xmp_key, json_key in field_map:
+            xmp_val = str(meta.get(xmp_key, "")).strip()
+            json_val = user_json.get(json_key)
+            if json_val is None:
+                continue
+            json_str = str(json_val).strip()
+            if xmp_val and json_str and xmp_val != json_str:
+                if xmp_key == "Confidence":
+                    try:
+                        if abs(float(xmp_val) - float(json_str)) < 1e-4:
+                            continue
+                    except ValueError:
+                        pass
+                return False, (
+                    f"XMP/EXIF mismatch on {xmp_key}: "
+                    f"XMP={xmp_val!r} EXIF={json_str!r}"
+                )
+
     id_bits = []
     for k in ("ProcessorHostname", "ProcessorUsername", "ProcessorSystem"):
         v = str(meta.get(k) or "").strip()
@@ -1126,9 +1207,100 @@ def _canonical_json_bytes(payload: Mapping[str, Any]) -> bytes:
 
 def sign_manifest_hmac(manifest: Mapping[str, Any], secret: str) -> str:
     """Compute a deterministic HMAC-SHA256 over a manifest without its signature field."""
+    # Cover every key except hmac_sha256 itself, including hmac_signed
+    # and hmac_key_id, so those cannot be tampered with silently.
     unsigned = {k: v for k, v in manifest.items() if k != "hmac_sha256"}
     mac = hmac.new(secret.encode("utf-8"), _canonical_json_bytes(unsigned), hashlib.sha256)
     return mac.hexdigest()
+
+
+_SUPPORTED_EMBED_EXTS = {".mp4", ".m4v", ".mov"}
+
+
+def embed_mp4_tags(video_path: str, manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    Best-effort embed of forensic tags into an ISO-BMFF container (MP4/MOV/M4V).
+
+    MUST be called BEFORE build_video_manifest() so artifact.sha256 covers the
+    final bytes. Rewrites the `moov` atom in place; not safe on files still
+    held open by a decoder or writer.
+
+    Returns:
+        {"ok": bool, "reason": str, "atoms": [str], "pre_embed_sha256": str}
+
+    ok=False is non-fatal: the sidecar + ledger still carry the full chain.
+    `mutagen` is imported lazily because bipod-live.py loads this module by path.
+    """
+    p = Path(video_path)
+    ext = p.suffix.lower()
+    if ext not in _SUPPORTED_EMBED_EXTS:
+        return {
+            "ok": False,
+            "reason": f"unsupported_container:{ext.lstrip('.')}",
+            "atoms": [],
+            "pre_embed_sha256": "",
+        }
+
+    try:
+        from mutagen.mp4 import MP4  # lazy
+    except ImportError:
+        return {"ok": False, "reason": "mutagen_unavailable", "atoms": [], "pre_embed_sha256": ""}
+
+    try:
+        pre_sha = compute_file_sha256(str(p))
+    except OSError as exc:
+        return {"ok": False, "reason": f"pre_hash_failed:{exc}", "atoms": [], "pre_embed_sha256": ""}
+
+    origin = manifest.get("origin") if isinstance(manifest.get("origin"), Mapping) else {}
+    event_id = str(manifest.get("event_id", ""))
+    software_version = str(manifest.get("software_version", BIPOD_VIDEO_VERSION))
+    atoms: list[str] = []
+
+    try:
+        mp4 = MP4(str(p))
+        mp4["\xa9cmt"] = [event_id]
+        atoms.append("\xa9cmt")
+        mp4["\xa9too"] = [software_version]
+        atoms.append("\xa9too")
+
+        freeform_sha = "----:com.apple.iTunes:BIPOD_SHA256"
+        mp4[freeform_sha] = [pre_sha.encode("utf-8")]
+        atoms.append(freeform_sha)
+
+        freeform_evt = "----:com.apple.iTunes:BIPOD_EVENT"
+        mp4[freeform_evt] = [event_id.encode("utf-8")]
+        atoms.append(freeform_evt)
+
+        site = str(origin.get("site", "") or "")
+        op = str(origin.get("operator", "") or "")
+        loc = str(origin.get("location", "") or "")
+        if site or op or loc:
+            freeform_origin = "----:com.apple.iTunes:BIPOD_ORIGIN"
+            mp4[freeform_origin] = [
+                f"site={site};operator={op};location={loc}".encode("utf-8")
+            ]
+            atoms.append(freeform_origin)
+
+        # mutagen.save() rewrites moov internally with a sibling tempfile +
+        # os.replace. To keep the forensic guarantee we fsync the parent dir
+        # afterwards so the rename is durable across a crash.
+        mp4.save()
+        try:
+            dir_fd = os.open(str(p.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass  # fsync of dir unsupported on some FS; non-fatal
+        return {"ok": True, "reason": "", "atoms": atoms, "pre_embed_sha256": pre_sha}
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reason": f"embed_failed:{type(exc).__name__}:{exc}",
+            "atoms": [],
+            "pre_embed_sha256": pre_sha,
+        }
 
 
 def collect_clock_sync_info() -> dict[str, Any]:
@@ -1281,6 +1453,7 @@ def build_video_manifest(
     sample_count: int = 8,
     signing_secret: Optional[str] = None,
     key_id: Optional[str] = None,
+    container_embedding: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Build a court-ready forensic provenance manifest for a video file."""
     p = Path(video_path).resolve()
@@ -1339,17 +1512,144 @@ def build_video_manifest(
         "processor": proc_info,
         "media_inspection": frame_info,
     }
+    if container_embedding is not None:
+        # Post-embed hash is artifact.sha256 (computed above); the pre-embed
+        # hash lets an auditor prove this file was derived from a known input.
+        artifact = manifest.get("artifact") if isinstance(manifest.get("artifact"), dict) else {}
+        if isinstance(container_embedding.get("pre_embed_sha256"), str) and container_embedding.get("pre_embed_sha256"):
+            artifact["sha256_pre_embed"] = str(container_embedding["pre_embed_sha256"])
+            manifest["artifact"] = artifact
+        manifest["container_embedding"] = {
+            "ok": bool(container_embedding.get("ok", False)),
+            "reason": str(container_embedding.get("reason", "")),
+            "library": "mutagen" if container_embedding.get("ok") else "",
+            "atoms_written": list(container_embedding.get("atoms", [])),
+        }
 
     if signing_secret:
-        manifest["hmac_sha256"] = sign_manifest_hmac(manifest, signing_secret)
+        # Include hmac_signed and hmac_key_id in the signed payload so
+        # they cannot be flipped without invalidating the signature.
         manifest["hmac_signed"] = True
         if key_id:
             manifest["hmac_key_id"] = str(key_id)
+        manifest["hmac_sha256"] = sign_manifest_hmac(manifest, signing_secret)
     else:
         manifest["hmac_sha256"] = ""
         manifest["hmac_signed"] = False
+        if key_id:
+            manifest["hmac_key_id"] = str(key_id)
 
     return manifest
+
+
+import contextlib
+
+@contextlib.contextmanager
+def _exclusive_file_lock(lock_path: Path, timeout_sec: float = 10.0):
+    """
+    Cross-platform exclusive lock on a sibling file.
+    POSIX: fcntl.flock. Windows: msvcrt.locking on first byte.
+    Blocks up to timeout_sec; raises TimeoutError if not acquired.
+    """
+    import errno as _errno
+    import time as _time
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = _time.monotonic() + max(0.1, float(timeout_sec))
+        if platform.system().lower() == "windows":
+            import msvcrt
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if _time.monotonic() > deadline:
+                        raise TimeoutError(f"could not acquire ledger lock: {lock_path}")
+                    _time.sleep(0.05)
+            try:
+                yield
+            finally:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (_errno.EAGAIN, _errno.EACCES):
+                        raise
+                    if _time.monotonic() > deadline:
+                        raise TimeoutError(f"could not acquire ledger lock: {lock_path}")
+                    _time.sleep(0.05)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    finally:
+        os.close(fd)
+
+
+def _read_last_ledger_hash(lp: Path, max_scan_bytes: int = 8 * 1024 * 1024) -> str:
+    """
+    Return `entry_hash` of the last valid JSONL entry, or a sentinel.
+    Reads the whole file when small; windows backwards otherwise so a >64KB
+    final line is parsed correctly.
+    """
+    size = lp.stat().st_size
+    if size <= max_scan_bytes:
+        raw = lp.read_bytes()
+        for line in reversed(raw.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                return "UNVERIFIED_PRIOR_TAIL"
+            if isinstance(obj, dict) and obj.get("entry_hash"):
+                return str(obj["entry_hash"])
+            return "UNVERIFIED_PRIOR_TAIL"
+        return "GENESIS"
+
+    window = 65536
+    with open(lp, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        end = fh.tell()
+        while end > 0:
+            start = max(0, end - window)
+            fh.seek(start)
+            chunk = fh.read(end - start)
+            if start > 0:
+                nl = chunk.find(b"\n")
+                if nl < 0:
+                    end = start
+                    window *= 2
+                    continue
+                chunk = chunk[nl + 1:]
+            for line in reversed(chunk.splitlines()):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    return "UNVERIFIED_PRIOR_TAIL"
+                if isinstance(obj, dict) and obj.get("entry_hash"):
+                    return str(obj["entry_hash"])
+                return "UNVERIFIED_PRIOR_TAIL"
+            end = start
+            window *= 2
+    return "GENESIS"
 
 
 def append_forensic_ledger(
@@ -1363,61 +1663,52 @@ def append_forensic_ledger(
     """
     lp = Path(ledger_path).resolve()
     lp.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = lp.with_name(lp.name + ".lock")
 
-    prev_hash = "GENESIS"
-    if lp.is_file() and lp.stat().st_size > 0:
+    with _exclusive_file_lock(lock_path, timeout_sec=10.0):
+        prev_hash = "GENESIS"
+        if lp.is_file() and lp.stat().st_size > 0:
+            prev_hash = _read_last_ledger_hash(lp)
+
+        artifact = manifest.get("artifact") if isinstance(manifest.get("artifact"), Mapping) else {}
+        rec_win = manifest.get("recording_window") if isinstance(manifest.get("recording_window"), Mapping) else {}
+        det_sum = manifest.get("detection_summary") if isinstance(manifest.get("detection_summary"), Mapping) else {}
+
+        entry: dict[str, Any] = {
+            "recorded_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "prev_entry_hash": prev_hash,
+            "event_id": manifest.get("event_id", ""),
+            "camera": det_sum.get("camera", ""),
+            "filename": artifact.get("filename", ""),
+            "path": artifact.get("path", ""),
+            "size_bytes": artifact.get("size_bytes", 0),
+            "artifact_sha256": artifact.get("sha256", ""),
+            "started": rec_win.get("started", ""),
+            "ended": rec_win.get("ended", ""),
+            "hmac_signed": bool(manifest.get("hmac_signed", False)),
+            "hmac_sha256": manifest.get("hmac_sha256", ""),
+        }
+        entry["entry_hash"] = hashlib.sha256(_canonical_json_bytes(entry)).hexdigest()
+
+        tmp_path = lp.with_name(f".{lp.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        existing_bytes = lp.read_bytes() if lp.is_file() else b""
+        new_line = (json.dumps(entry, separators=(",", ":"), ensure_ascii=True) + "\n").encode("utf-8")
+
         try:
-            with lp.open("rb") as fh:
-                # Read backwards from end for O(1)-ish tail lookup
-                fh.seek(0, os.SEEK_END)
-                end_pos = fh.tell()
-                scan_start = max(0, end_pos - 65536)
-                fh.seek(scan_start)
-                tail_lines = fh.read().decode("utf-8", errors="replace").splitlines()
-            for line in reversed(tail_lines):
-                line = line.strip()
-                if not line:
-                    continue
-                last_obj = json.loads(line)
-                if isinstance(last_obj, dict) and last_obj.get("entry_hash"):
-                    prev_hash = str(last_obj["entry_hash"])
-                break
-        except Exception:
-            prev_hash = "UNVERIFIED_PRIOR_TAIL"
+            with open(tmp_path, "wb") as out_fh:
+                if existing_bytes:
+                    out_fh.write(existing_bytes)
+                out_fh.write(new_line)
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
+            os.replace(tmp_path, lp)
+        finally:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
 
-    artifact = manifest.get("artifact") if isinstance(manifest.get("artifact"), Mapping) else {}
-    rec_win = manifest.get("recording_window") if isinstance(manifest.get("recording_window"), Mapping) else {}
-    det_sum = manifest.get("detection_summary") if isinstance(manifest.get("detection_summary"), Mapping) else {}
-
-    entry: dict[str, Any] = {
-        "recorded_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "prev_entry_hash": prev_hash,
-        "event_id": manifest.get("event_id", ""),
-        "camera": det_sum.get("camera", ""),
-        "filename": artifact.get("filename", ""),
-        "path": artifact.get("path", ""),
-        "size_bytes": artifact.get("size_bytes", 0),
-        "artifact_sha256": artifact.get("sha256", ""),
-        "started": rec_win.get("started", ""),
-        "ended": rec_win.get("ended", ""),
-        "hmac_signed": bool(manifest.get("hmac_signed", False)),
-        "hmac_sha256": manifest.get("hmac_sha256", ""),
-    }
-    entry["entry_hash"] = hashlib.sha256(_canonical_json_bytes(entry)).hexdigest()
-
-    tmp_path = lp.with_name(f".{lp.name}.{os.getpid()}.tmp")
-    existing_bytes = b""
-    if lp.is_file():
-        existing_bytes = lp.read_bytes()
-    new_line = (json.dumps(entry, separators=(",", ":"), ensure_ascii=True) + "\n").encode("utf-8")
-
-    with open(tmp_path, "wb") as out_fh:
-        if existing_bytes:
-            out_fh.write(existing_bytes)
-        out_fh.write(new_line)
-        out_fh.flush()
-        os.fsync(out_fh.fileno())
-    os.replace(tmp_path, lp)
     return entry
 
 
@@ -1441,6 +1732,7 @@ def export_video_forensics(
     sample_count: int = 8,
     signing_secret: Optional[str] = None,
     key_id: Optional[str] = None,
+    container_embedding: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """
     Generate MP4 provenance manifest, optionally write sidecar JSON atomically,
@@ -1463,6 +1755,7 @@ def export_video_forensics(
         sample_count=sample_count,
         signing_secret=signing_secret,
         key_id=key_id,
+        container_embedding=container_embedding,
     )
 
     sidecar_target = Path(output_sidecar_path).resolve() if output_sidecar_path else Path(f"{p}.forensic.json")
@@ -1518,9 +1811,18 @@ def process_video_with_forensics(
     bitstream, writes `<video>.forensic.json` sidecar (when enabled), and
     appends to the chained forensic ledger when `ledger_path` is provided.
     """
-    _ = (watermark_enabled, watermark_position, watermark_compact, watermark_transparency, embed_container_tags)
     target_video = output_video_path or video_path
     cfg_obj = config if config is not None else ForensicConfig()
+    # The keyword argument wins over the config object for parity with the
+    # historic bipod-live call site; also persist it for downstream use.
+    cfg_obj.watermark_enabled = bool(watermark_enabled)
+    cfg_obj.watermark_position = str(watermark_position)
+    cfg_obj.watermark_compact = watermark_compact
+    try:
+        cfg_obj.watermark_transparency = float(watermark_transparency)
+    except (TypeError, ValueError):
+        pass
+    cfg_obj.embed_container_metadata = bool(embed_container_tags)
     effective_secret = signing_secret or resolve_signing_secret(cfg_obj.hmac_key, env_var=cfg_obj.hmac_key_env)
     effective_ledger = ledger_path
     if effective_ledger is None and cfg_obj.ledger_enabled:
@@ -1536,6 +1838,23 @@ def process_video_with_forensics(
     camera_name = ""
     if isinstance(origin, Mapping):
         camera_name = str(origin.get("camera") or "")
+
+    embedding_result: Optional[dict[str, Any]] = None
+    if bool(cfg_obj.embed_container_metadata):
+        # Embed BEFORE building the manifest so artifact.sha256 covers the
+        # final bytes; sha256_pre_embed records the original input hash.
+        provisional_event_id = event_id or make_event_id(
+            Path(target_video).stem, int(track_id), primary_class or "event"
+        )
+        provisional = {
+            "event_id": provisional_event_id,
+            "software_version": BIPOD_VIDEO_VERSION,
+            "origin": dict(origin) if isinstance(origin, Mapping) else {},
+        }
+        embedding_result = embed_mp4_tags(str(target_video), provisional)
+        if not embedding_result.get("ok"):
+            # Non-fatal: record the reason in the manifest, keep the chain.
+            pass
 
     return export_video_forensics(
         target_video,
@@ -1554,6 +1873,7 @@ def process_video_with_forensics(
         sample_frames=sample_frame_hashes and cfg_obj.sample_frame_hashes,
         sample_count=cfg_obj.frame_sample_count,
         signing_secret=effective_secret,
+        container_embedding=embedding_result,
     )
 
 
@@ -1563,6 +1883,7 @@ def verify_video_evidence(
     *,
     signing_secret: Optional[str] = None,
     verify_sampled_frames: bool = True,
+    expect_embedded: Optional[bool] = None,
 ) -> tuple[bool, str]:
     """
     Verify a video file against its `.forensic.json` sidecar manifest:
@@ -1635,9 +1956,28 @@ def verify_video_evidence(
         finally:
             cap.release()
 
+    emb = manifest.get("container_embedding") if isinstance(manifest.get("container_embedding"), dict) else None
+    emb_status = "embedded" if (emb and emb.get("ok")) else "not-embedded"
+    if expect_embedded is True:
+        if not emb or not emb.get("ok"):
+            return False, "FAIL: sidecar expects embedded container metadata but none was written"
+        try:
+            from mutagen.mp4 import MP4
+            try:
+                embedded_event = (MP4(str(vp)).get("\xa9cmt") or [""])[0]
+                if str(embedded_event) != str(manifest.get("event_id", "")):
+                    return False, "FAIL: embedded \xa9cmt does not match sidecar event_id"
+            except ImportError:
+                emb_status = "embedded(not-reverified:mutagen-unavailable)"
+        except ImportError:
+            emb_status = "embedded(not-reverified:mutagen-unavailable)"
+    elif expect_embedded is False:
+        if emb and emb.get("ok"):
+            return False, "FAIL: sidecar says embedded, but expect_embedded=False"
+
     rec_win = manifest.get("recording_window") if isinstance(manifest.get("recording_window"), dict) else {}
     started = rec_win.get("started") or "unknown"
-    return True, f"PASS (sha256={actual_sha[:16]}…; started={started}; {sig_status}; {frame_status})"
+    return True, f"PASS (sha256={actual_sha[:16]}…; started={started}; {sig_status}; {frame_status}; {emb_status})"
 
 
 # ---------------------------------------------------------------------------
@@ -1831,14 +2171,20 @@ def process_snapshot_with_forensics(
     precision: str = "",
     model_input_size: Optional[Tuple[int, int]] = None,
     video_sha256: Optional[str] = None,
-) -> Tuple[bool, str, Optional[str]]:
+) -> Tuple[bool, Optional[str], Optional[str]]:
     """
-    Backward-compatible wrapper. Returns (success, snapshot_path_or_hash, hash).
+    Backward-compatible wrapper.
+
+    Returns (ok, final_path, sha256):
+      * ok=True  -> final_path is the written JPEG, sha256 may be "" if
+                    snapshot hashing is disabled.
+      * ok=False -> final_path is None, sha256 is None.
     """
     if config is None:
         config = ForensicConfig()
 
     snapshot_name = f"{uuid.uuid4().hex[:8]}_{track_id}.jpg"
+    final_path = os.path.join(snapshot_dir, snapshot_name)
 
     proc_ctx = {
         "software": BIPOD_SOFTWARE_NAME,
@@ -1884,8 +2230,8 @@ def process_snapshot_with_forensics(
         config=config,
     )
     if not ok:
-        return False, f"Failed to export snapshot: {snapshot_name}", None
-    return True, snap_sha or snapshot_name, snap_sha
+        return False, None, None
+    return True, final_path, (snap_sha or None)
 
 
 # ---------------------------------------------------------------------------
@@ -1927,8 +2273,8 @@ def add_forensic_args(parser: Any) -> None:
     )
     parser.add_argument(
         "--forensic-watermark-transparency",
-        type=float, default=0.72,
-        help="Watermark background transparency (0.0-1.0)",
+        type=float, default=0.85,
+        help="Watermark box opacity: 1.0 = solid box, 0.0 = box not printed (text-only)",
     )
     parser.add_argument(
         "--forensic-watermark-font-size-scale",

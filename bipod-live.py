@@ -1030,6 +1030,9 @@ def _load_forensics_module(cfg: dict[str, Any] | None = None) -> Any:
                 spec = importlib.util.spec_from_file_location("bipod_forensics_runtime", str(cand))
                 if spec and spec.loader:
                     mod = importlib.util.module_from_spec(spec)
+                    # Register BEFORE exec_module so @dataclass can resolve
+                    # sys.modules[cls.__module__] during class creation.
+                    sys.modules.setdefault("bipod_forensics_runtime", mod)
                     spec.loader.exec_module(mod)
                     _FORENSICS_MOD = mod
                     LOG.info("Loaded forensics module from %s", cand)
@@ -3161,6 +3164,77 @@ class Supervisor:
             sd_notify(f"STOPPING=1\nSTATUS=Bipod Live v{VERSION} stopped")
 
 
+def _test_embed_container_metadata(out_dir: Path) -> None:
+    """Regression: embed_mp4_tags writes \xa9cmt, is unsupported on .mkv, and
+    reports a pre-embed SHA that differs from the post-embed SHA.
+
+    Skips gracefully if av / mutagen / the ffmpeg encoder are unavailable —
+    this is a best-effort self-test, not a hard gate on environment features.
+    """
+    fmod = _load_forensics_module({"forensics": {"enabled": True}})
+    if fmod is None or not hasattr(fmod, "embed_mp4_tags"):
+        print("  [selftest] embed_mp4_tags unavailable; skipping")
+        return
+    try:
+        import av  # type: ignore
+    except ImportError:
+        print("  [selftest] av unavailable; skipping embed test")
+        return
+    try:
+        import mutagen  # noqa: F401
+    except ImportError:
+        print("  [selftest] mutagen unavailable; skipping embed test")
+        return
+
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mp4_path = out_dir / "selftest_embed.mp4"
+    if mp4_path.exists():
+        try:
+            mp4_path.unlink()
+        except OSError:
+            pass
+
+    try:
+        with av.open(str(mp4_path), "w") as container:
+            stream = container.add_stream("mpeg4", rate=1)
+            stream.width = 32
+            stream.height = 32
+            stream.pix_fmt = "yuv420p"
+            frame = av.VideoFrame.from_ndarray(
+                np.zeros((32, 32, 3), dtype=np.uint8), format="bgr24"
+            )
+            for packet in stream.encode(frame):
+                container.mux(packet)
+            for packet in stream.encode():
+                container.mux(packet)
+    except Exception as exc:
+        print(
+            f"  [selftest] could not create test MP4 "
+            f"({type(exc).__name__}: {exc}); skipping"
+        )
+        try:
+            mp4_path.unlink()
+        except OSError:
+            pass
+        return
+
+    result = fmod.embed_mp4_tags(str(mp4_path), {
+        "event_id": "selftest-event",
+        "software_version": "selftest",
+        "origin": {"site": "s", "operator": "o", "location": "l"},
+    })
+    assert result["ok"], result
+    from mutagen.mp4 import MP4
+    tags = MP4(str(mp4_path))
+    assert (tags.get("\xa9cmt") or [""])[0] == "selftest-event", tags.get("\xa9cmt")
+    assert result["pre_embed_sha256"] != fmod.compute_file_sha256(str(mp4_path))
+    mkv_result = fmod.embed_mp4_tags(str(out_dir / "x.mkv"), {"event_id": "x"})
+    assert not mkv_result["ok"] and mkv_result["reason"].startswith("unsupported_container"), mkv_result
+    try:
+        mp4_path.unlink()
+    except OSError:
+        pass
 def run_self_test() -> int:
     """Run built-in self-tests for core reliability primitives."""
     import tempfile
@@ -3186,7 +3260,16 @@ def run_self_test() -> int:
         # Junk filter sanity
         assert is_junk_frame(np.zeros((480, 640, 3), dtype=np.uint8)) is not None
         assert is_junk_frame(np.full((480, 640, 3), 128, dtype=np.uint8)) is not None
-        assert is_junk_frame(np.random.randint(30, 200, (480, 640, 3), dtype=np.uint8)) is None
+        # Deterministic non-junk frame: half bright, half dark, with a diagonal edge.
+        # Random noise is flaky here — after the 64x64 INTER_AREA downsample in
+        # is_junk_frame, per-block std can dip below the 5.0 threshold by chance.
+        _selftest_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        _selftest_frame[:, :320] = 220
+        _selftest_frame[:, 320:] = 40
+        cv2.line(_selftest_frame, (0, 0), (640, 480), (128, 128, 128), 5)
+        assert is_junk_frame(_selftest_frame) is None, (
+            "half-bright/half-dark frame should not be classified as junk"
+        )
 
         # Priority label + default folder_order (label/date/camera) + anti-collision
         assert build_event_label({"car", "person"}) == "person+car"
@@ -3306,6 +3389,12 @@ def run_self_test() -> int:
         assert not old_ev.exists(), "Old unprotected event above quota should be deleted"
         assert prot_ev.exists(), "Protected event must not be deleted"
         sm3.close()
+
+    try:
+        _test_embed_container_metadata(out)
+    except Exception as _emb_exc:
+        print(f"  [selftest] embed test FAILED: {_emb_exc}", file=sys.stderr)
+        raise
 
     print(f"Bipod Live v{VERSION} built-in self-test PASSED")
     return 0

@@ -1248,5 +1248,12 @@ def main():
 
 
 if __name__ == "__main__":
-    mp.freeze_support()
+    import multiprocessing as _mp
+    try:
+        _mp.set_start_method("spawn" if __import__("os").name == "nt" else None, force=False)
+    except RuntimeError:
+        # Already set — spawn child re-entry, freeze_support, or a test harness.
+        # Harmless; freeze_support() below is still required for PyInstaller.
+        pass
+    _mp.freeze_support()
     sys.exit(main())
