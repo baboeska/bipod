@@ -2,6 +2,8 @@
 """
 Vulkan inference backend for Bipod (experimental)
 
+Work in progress, not usable yet.
+
 This backend aims to run YOLO models through Tencent's ncnn inference
 framework with Vulkan GPU acceleration. Vulkan support depends on the
 installed GPU driver and the ncnn build.
@@ -20,6 +22,10 @@ python -m pip install pnnx==20260526
 from ultralytics import YOLO
 model = YOLO("yolo26s.pt")
 model.export(format="ncnn")
+
+python bipod-live.py --backend vulkan --model=./yolo26s_ncnn_model
+python bipod-video.py --backend vulkan --model=./yolo26s_ncnn_model
+python bipod-image.py --backend vulkan --model=./yolo26s_ncnn_model
 
 """
 
