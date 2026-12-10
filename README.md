@@ -363,10 +363,10 @@ Tile mode improves detection of small or distant objects but requires additional
 
 ## Typical Backend Performance
 
-| Backend | Hardware | Approximate Performance |
+| Backend | Hardware | Approximate Performance Tiles per Second |
 |----------|----------|-------------------------|
-| TensorRT | RTX 4060 Laptop GPU | 60-80 images/sec |
-| OpenVINO | Intel Iris Xe | 30-40 FPS |
+| TensorRT | RTX 4060 Laptop GPU | 60-80 T/sec |
+| OpenVINO | Intel Iris Xe | 30-40 TPS |
 | RKNN | RK3588 | 6-15 FPS |
 
 Actual performance depends on:
