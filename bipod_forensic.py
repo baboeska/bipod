@@ -2112,11 +2112,33 @@ def export_forensic_snapshot(
 
         jpeg_bytes = encoded.tobytes()
 
+
         if config.jpeg_metadata_enabled:
             try:
-                jpeg_bytes = inject_jpeg_metadata_bytes(jpeg_bytes, updated_meta)
+                candidate = inject_jpeg_metadata_bytes(jpeg_bytes, updated_meta)
+
+                if not candidate.startswith(b"\xff\xd8"):
+                    raise ValueError("Metadata injection removed JPEG SOI marker")
+
+                if not candidate.endswith(b"\xff\xd9"):
+                    raise ValueError("Metadata injection removed JPEG EOI marker")
+
+                decoded = cv2.imdecode(
+                    np.frombuffer(candidate, dtype=np.uint8),
+                    cv2.IMREAD_COLOR,
+                )
+
+                if decoded is None:
+                    raise ValueError("Metadata injection produced an undecodable JPEG")
+
+                jpeg_bytes = candidate
+
             except Exception as meta_exc:
-                _warn(f"[FORENSIC] JPEG metadata embedding failed for {filename}: {meta_exc}")
+                _warn(
+                    f"[FORENSIC] JPEG metadata embedding failed for {filename}: "
+                    f"{meta_exc}. Saving original JPEG without embedded metadata."
+                )
+
 
         with open(temp_path, "wb") as f:
             f.write(jpeg_bytes)
