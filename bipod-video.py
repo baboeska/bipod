@@ -10,6 +10,8 @@ Architecture:
 
 The default is deliberately one video worker. Increase concurrency only after
 measuring memory use and confirming the backend/runtime supports it.
+
+This is not a video recovery tool. For that, please use a dedicated video recovery tool.
 """
 
 from __future__ import annotations
