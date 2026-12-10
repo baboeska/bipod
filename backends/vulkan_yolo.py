@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
 Vulkan inference backend for Bipod using Tencent's ncnn framework.
+
+So far, performance gains negligible. Might not be worth the bother.
 """
 
 from __future__ import annotations
