@@ -132,7 +132,11 @@ def build_event_label(classes_seen: set[str]) -> str:
     return "+".join(_sanitise_label(n) for n in ordered)
 
 
-def is_junk_frame(frame: np.ndarray, min_resolution: int = 120) -> str | None:
+def is_junk_frame(
+    frame: np.ndarray,
+    min_resolution: int = 120,
+    small_64: np.ndarray | None = None,
+) -> str | None:
     """Reject empty, tiny, extreme-aspect, black, uniform, or blown-white frames."""
     if frame is None or frame.size == 0:
         return "empty"
@@ -145,7 +149,7 @@ def is_junk_frame(frame: np.ndarray, min_resolution: int = 120) -> str | None:
     if aspect < 0.25 or aspect > 4.0:
         return f"aspect_ratio_out_of_range ({aspect:.2f})"
 
-    small = cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA)
+    small = small_64 if small_64 is not None else cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA)
     grey = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     mean_val = float(grey.mean())
     std_val = float(grey.std())
@@ -716,9 +720,12 @@ def camera_process(
             else:
                 failed = 0
                 reason = ""
-                if frozen_timeout > 0:
-                    small = cv2.resize(frame, (32, 18), interpolation=cv2.INTER_AREA)
-                    signature = hash(small.tobytes())
+                small_64: np.ndarray | None = None
+                if frozen_timeout > 0 or junk_enabled:
+                    small_64 = cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA)
+
+                if frozen_timeout > 0 and small_64 is not None:
+                    signature = hash(small_64[::2, ::2].tobytes())
                     if signature != last_sig:
                         last_sig, last_change = signature, now
                     elif now - last_change >= frozen_timeout:
@@ -726,7 +733,11 @@ def camera_process(
                         ok = False
 
                 if ok and junk_enabled:
-                    junk_reason = is_junk_frame(frame, min_resolution=junk_min_resolution)
+                    junk_reason = is_junk_frame(
+                        frame,
+                        min_resolution=junk_min_resolution,
+                        small_64=small_64,
+                    )
                     if junk_reason is not None:
                         junk_counts[junk_reason] = junk_counts.get(junk_reason, 0) + 1
                         if now - last_junk_log >= junk_log_interval:
@@ -786,6 +797,14 @@ def _normalize_frame_mode(raw: Any, default: str = "auto") -> str:
     return val if val in VALID_FRAME_MODES else default
 
 
+def _resolve_target_infer_size(imgsz: int, tile_size: int) -> int:
+    """Resolve configured target inference size, prioritizing YAML tile_size when set."""
+    t_sz = int(tile_size) if tile_size is not None else 0
+    i_sz = int(imgsz) if imgsz is not None else 0
+    chosen = t_sz if t_sz > 0 else i_sz
+    return max(32, chosen) if chosen > 0 else 640
+
+
 def _prepare_inference_batches(
     frame: np.ndarray,
     frame_mode: str,
@@ -797,8 +816,8 @@ def _prepare_inference_batches(
     """Return `(ox, oy, scale_x, scale_y, img_bgr)` batches for `detector.predict_bgr`."""
     orig_h, orig_w = frame.shape[:2]
     mode = _normalize_frame_mode(frame_mode, "auto")
-    target_sz = max(32, int(imgsz)) if int(imgsz) > 0 else 640
-    t_size = int(tile_size)
+    target_sz = _resolve_target_infer_size(imgsz, tile_size)
+    t_size = int(tile_size) if int(tile_size) > 0 else target_sz
     t_overlap = max(0, int(tile_overlap))
     max_dim_cap = max(0, int(auto_max))
 
@@ -826,10 +845,18 @@ def _prepare_inference_batches(
         use_tile = t_size > 0 and (wh > t_size or ww > t_size)
 
     if use_tile:
-        return [
-            (ox, oy, cap_scale_x, cap_scale_y, tile)
-            for ox, oy, tile in make_tiles(work_frame, t_size, t_overlap)
-        ]
+        out_batches: list[tuple[int, int, float, float, np.ndarray]] = []
+        for ox, oy, tile in make_tiles(work_frame, t_size, t_overlap):
+            th, tw = tile.shape[:2]
+            if th != target_sz or tw != target_sz:
+                interp = cv2.INTER_AREA if (target_sz < tw or target_sz < th) else cv2.INTER_LINEAR
+                tile_resized = cv2.resize(tile, (target_sz, target_sz), interpolation=interp)
+                tsx = (float(tw) / float(target_sz)) * cap_scale_x
+                tsy = (float(th) / float(target_sz)) * cap_scale_y
+                out_batches.append((ox, oy, tsx, tsy, tile_resized))
+            else:
+                out_batches.append((ox, oy, cap_scale_x, cap_scale_y, tile))
+        return out_batches
 
     if mode == "resize" or (wh != target_sz or ww != target_sz):
         interp = cv2.INTER_AREA if (target_sz < ww or target_sz < wh) else cv2.INTER_LINEAR
@@ -861,7 +888,7 @@ def make_tiles(frame: np.ndarray, tile_size: int, overlap: int):
 class StationaryFilter:
     """Suppresses recurring triggers for parked vehicles in the same spot."""
 
-    VEHICLE_CLASSES = {"car", "truck", "bus", "motorcycle", "bicycle"}
+    VEHICLE_CLASSES = {"car", "boat", "aeroplane", "airplane", "motorbike", "motorcycle", "scooter", "bicycle"}
 
     def __init__(
         self,
@@ -1311,10 +1338,17 @@ def inference_process(
             frame_mode = _normalize_frame_mode(cam_det.get("frame_mode"), default_frame_mode)
             default_auto_max = max(0, int(det_cfg.get("auto_max", 0) or 0))
             auto_max = max(0, int(cam_det.get("auto_max", default_auto_max) or 0))
-            default_imgsz = int(det_cfg.get("imgsz", 640))
-            imgsz = int(cam_det.get("imgsz", default_imgsz))
-            tile_size = int(cam_det.get("tile_size", default_tile_size))
+            default_imgsz = int(det_cfg.get("imgsz", 0) or 0)
+            imgsz = int(cam_det.get("imgsz", default_imgsz) or 0)
+            raw_tile = cam_det.get("tile_size", default_tile_size)
+            tile_size = int(raw_tile) if raw_tile is not None else 0
             tile_overlap = int(cam_det.get("tile_overlap", det_cfg.get("tile_overlap", 128)))
+            effective_target_sz = _resolve_target_infer_size(imgsz, tile_size)
+            if hasattr(detector, "input_size") and int(getattr(detector, "input_size", 0) or 0) != effective_target_sz:
+                try:
+                    detector.input_size = effective_target_sz
+                except Exception:
+                    pass
 
             has_cam_allow = "classes" in cam_det and cam_det.get("classes") is not None
             cam_allow_raw = cam_det.get("classes") or [] if has_cam_allow else []
@@ -1341,7 +1375,10 @@ def inference_process(
                     high_conf_det_threshold=float(track_cfg.get("high_conf_det_threshold", 0.5)),
                 )
 
-            boxes, scores, classes, class_names_list = [], [], [], []
+            box_chunks: list[np.ndarray] = []
+            score_chunks: list[np.ndarray] = []
+            cid_chunks: list[np.ndarray] = []
+            name_chunks: list[np.ndarray] = []
             batches = _prepare_inference_batches(
                 frame=frame,
                 frame_mode=frame_mode,
@@ -1359,12 +1396,13 @@ def inference_process(
                 if sx != 1.0 or sy != 1.0:
                     xy[:, [0, 2]] *= sx
                     xy[:, [1, 3]] *= sy
-                xy[:, [0, 2]] += ox
-                xy[:, [1, 3]] += oy
+                if ox != 0 or oy != 0:
+                    xy[:, [0, 2]] += ox
+                    xy[:, [1, 3]] += oy
                 confs = (
-                    np.asarray(tile_det.confidence, dtype=float)
+                    np.asarray(tile_det.confidence, dtype=np.float32)
                     if tile_det.confidence is not None
-                    else np.ones(len(xy), dtype=float)
+                    else np.ones(len(xy), dtype=np.float32)
                 )
                 cids = (
                     np.asarray(tile_det.class_id, dtype=int)
@@ -1373,46 +1411,68 @@ def inference_process(
                 )
                 det_data = getattr(tile_det, "data", None) or {}
                 raw_names = det_data.get("class_name")
+                if raw_names is not None and len(raw_names) == len(xy):
+                    names_arr = np.asarray([str(n) for n in raw_names], dtype=object)
+                else:
+                    names_arr = np.asarray([str(int(c)) for c in cids], dtype=object)
 
-                for idx in range(len(xy)):
-                    c_id = int(cids[idx])
-                    c_name = (
-                        str(raw_names[idx])
-                        if raw_names is not None and idx < len(raw_names)
-                        else str(c_id)
-                    )
-                    boxes.append(xy[idx].tolist())
-                    scores.append(float(confs[idx]))
-                    classes.append(c_id)
-                    class_names_list.append(c_name)
-
-            keep: list[int] = []
-            if boxes:
-                nms_thresh = float(det_cfg.get("tile_nms_threshold", 0.5))
-                for cls in sorted(set(classes)):
-                    inds = [i for i, c in enumerate(classes) if c == cls]
-                    rects = [
-                        [boxes[i][0], boxes[i][1], boxes[i][2] - boxes[i][0], boxes[i][3] - boxes[i][1]]
-                        for i in inds
-                    ]
-                    selected = cv2.dnn.NMSBoxes(rects, [scores[i] for i in inds], 0.001, nms_thresh)
-                    if selected is not None and len(selected):
-                        keep.extend(inds[int(j)] for j in np.asarray(selected).reshape(-1))
+                box_chunks.append(xy)
+                score_chunks.append(confs)
+                cid_chunks.append(cids)
+                name_chunks.append(names_arr)
 
             id_to_name: dict[int, str] = {}
-            if keep:
-                for i in keep:
-                    id_to_name[classes[i]] = class_names_list[i]
-                det = sv.Detections(
-                    xyxy=np.asarray([boxes[i] for i in keep], dtype=np.float32),
-                    confidence=np.asarray([scores[i] for i in keep], dtype=np.float32),
-                    class_id=np.asarray([classes[i] for i in keep], dtype=int),
-                    data={"class_name": np.asarray([class_names_list[i] for i in keep], dtype=object)},
-                )
+            if box_chunks:
+                all_boxes = box_chunks[0] if len(box_chunks) == 1 else np.vstack(box_chunks)
+                all_scores = score_chunks[0] if len(score_chunks) == 1 else np.concatenate(score_chunks)
+                all_cids = cid_chunks[0] if len(cid_chunks) == 1 else np.concatenate(cid_chunks)
+                all_names = name_chunks[0] if len(name_chunks) == 1 else np.concatenate(name_chunks)
+
+                if len(batches) > 1:
+                    keep_idx: list[int] = []
+                    nms_thresh = float(det_cfg.get("tile_nms_threshold", 0.5))
+                    for cls in np.unique(all_cids):
+                        inds = np.where(all_cids == cls)[0]
+                        b_cls = all_boxes[inds]
+                        rects = np.column_stack(
+                            [b_cls[:, 0], b_cls[:, 1], b_cls[:, 2] - b_cls[:, 0], b_cls[:, 3] - b_cls[:, 1]]
+                        ).tolist()
+                        selected = cv2.dnn.NMSBoxes(rects, all_scores[inds].tolist(), 0.001, nms_thresh)
+                        if selected is not None and len(selected):
+                            keep_idx.extend(inds[np.asarray(selected).reshape(-1)].tolist())
+                    if keep_idx:
+                        keep_arr = np.asarray(keep_idx, dtype=int)
+                        all_boxes = all_boxes[keep_arr]
+                        all_scores = all_scores[keep_arr]
+                        all_cids = all_cids[keep_arr]
+                        all_names = all_names[keep_arr]
+                    else:
+                        all_boxes = np.empty((0, 4), dtype=np.float32)
+                        all_scores = np.empty((0,), dtype=np.float32)
+                        all_cids = np.empty((0,), dtype=int)
+                        all_names = np.empty((0,), dtype=object)
+
+                if len(all_boxes):
+                    for cid_val, cname_val in zip(all_cids.tolist(), all_names.tolist()):
+                        id_to_name[int(cid_val)] = str(cname_val)
+                    det = sv.Detections(
+                        xyxy=all_boxes,
+                        confidence=all_scores,
+                        class_id=all_cids,
+                        data={"class_name": all_names},
+                    )
+                else:
+                    det = sv.Detections.empty()
             else:
                 det = sv.Detections.empty()
 
-            if len(det) and (has_cam_allow or global_allow_raw or global_exclude_raw or cam_exclude_raw):
+            has_policy = bool(
+                has_cam_allow
+                or (global_allow_raw and len(global_allow_raw))
+                or (global_exclude_raw and len(global_exclude_raw))
+                or (cam_exclude_raw and len(cam_exclude_raw))
+            )
+            if len(det) and has_policy:
                 det = _filter_detections_by_policy(
                     det=det,
                     id_to_name=id_to_name,
@@ -2546,15 +2606,7 @@ class TimelapseScheduler:
             target = target_dir / f"{base_stem}_{counter:03d}.jpg"
             counter += 1
 
-        encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality] if self.jpeg_quality is not None else []
-        try:
-            ok, buf = cv2.imencode(".jpg", packet.frame, encode_params)
-        except Exception:
-            LOG.exception("JPEG encode failed for %s", cam_name)
-            return
-        if not ok:
-            LOG.warning("JPEG encode returned False for %s", cam_name)
-            return
+        import hashlib
 
         fcfg = self.cfg.get("forensics", {}) if isinstance(self.cfg, dict) else {}
         fmod = (
@@ -2585,18 +2637,50 @@ class TimelapseScheduler:
                     model_input_size=(int(det_cfg.get("imgsz", 640)), int(det_cfg.get("imgsz", 640))),
                 )
                 if ok_snap:
+                    final_sha = snap_hash or msg_or_hash
+                    saved_candidates = sorted(
+                        target_dir.glob(f"*{snap_event_id}*.jpg"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if saved_candidates:
+                        disk_sha = hashlib.sha256(saved_candidates[0].read_bytes()).hexdigest()
+                        if final_sha and len(str(final_sha)) == 64 and str(final_sha).lower() != disk_sha:
+                            LOG.warning(
+                                "Forensic timelapse SHA256 mismatch for %s: reported=%s disk=%s",
+                                saved_candidates[0].name,
+                                final_sha,
+                                disk_sha,
+                            )
+                        final_sha = disk_sha
                     self.last_sequence[cam_name] = packet.sequence
-                    LOG.debug("Forensic timelapse saved (%s) sha256=%s", snap_event_id, snap_hash or msg_or_hash)
+                    LOG.debug("Forensic timelapse saved (%s) sha256=%s", snap_event_id, final_sha)
                     return
                 LOG.warning("Forensic timelapse fell back to raw JPEG for %s: %s", cam_name, msg_or_hash)
             except Exception:
                 LOG.exception("Forensic timelapse hook failed for %s; falling back to direct JPEG", cam_name)
 
+        encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality] if self.jpeg_quality is not None else []
+        try:
+            ok, buf = cv2.imencode(".jpg", packet.frame, encode_params)
+        except Exception:
+            LOG.exception("JPEG encode failed for %s", cam_name)
+            return
+        if not ok:
+            LOG.warning("JPEG encode returned False for %s", cam_name)
+            return
+
+        jpg_bytes = buf.tobytes()
+        expected_sha = hashlib.sha256(jpg_bytes).hexdigest()
         tmp = target.with_suffix(".jpg.tmp")
         try:
             with tmp.open("wb") as fh:
-                fh.write(buf.tobytes())
+                fh.write(jpg_bytes)
             os.replace(tmp, target)
+            disk_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+            if disk_sha != expected_sha:
+                LOG.error("Timelapse SHA256 verification failed for %s: expected=%s disk=%s", target, expected_sha, disk_sha)
+                return
         except OSError:
             LOG.exception("Could not write timelapse file %s", target)
             try:
@@ -2606,7 +2690,7 @@ class TimelapseScheduler:
             return
 
         self.last_sequence[cam_name] = packet.sequence
-        LOG.debug("Timelapse saved: %s", target)
+        LOG.debug("Timelapse saved: %s (sha256=%s)", target, disk_sha)
 
     def _rate_limited_log(self, cam_name: str, reason: str, now: float) -> None:
         last = self.last_skip_log.get(cam_name, 0.0)
