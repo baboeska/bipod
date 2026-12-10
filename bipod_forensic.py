@@ -993,15 +993,17 @@ def _strip_bipod_app1_segments(jpeg_bytes: bytes) -> tuple[bytes, int]:
     out = bytearray(jpeg_bytes[:2])
     pos = 2
     removed = 0
-    for marker, seg_start, seg_end, payload in _iter_jpeg_segments(jpeg_bytes):
-        out.extend(jpeg_bytes[pos:seg_start - 4])
+    for marker, marker_pos, seg_end, payload in _iter_jpeg_segments(jpeg_bytes):
+        out.extend(jpeg_bytes[pos:marker_pos])
         pos = seg_end
         if marker == 0xE1 and (payload.startswith(EXIF_HEADER) or payload.startswith(XMP_HEADER)):
             removed += 1
             continue
-        out.extend(jpeg_bytes[seg_start - 4:seg_end])
+        out.extend(jpeg_bytes[marker_pos:seg_end])
     out.extend(jpeg_bytes[pos:])
     return bytes(out), removed
+
+
 
 
 def inject_jpeg_metadata_bytes(jpeg_bytes: bytes, meta: Mapping[str, Any]) -> bytes:
