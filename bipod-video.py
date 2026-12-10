@@ -863,9 +863,15 @@ def scan_videos(source_dir, output_root):
         ]
         for name in files:
             path = os.path.join(root, name)
-            if Path(name).suffix.lower() in VIDEO_EXTENSIONS and not os.path.islink(path):
+            lower_name = name.lower()
+            if (
+                Path(lower_name).suffix in VIDEO_EXTENSIONS
+                and not lower_name.endswith(".partial.mp4")
+                and not os.path.islink(path)
+            ):
                 videos.append(path)
     return sorted(videos)
+
 
 
 def main():
