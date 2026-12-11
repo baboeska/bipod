@@ -8,3 +8,4 @@ RF-DETR model not loading?
 pip install scipy==1.11.4
 
 If updated nvidia drivers, try getting new model - rf-detr models are extremely sensitive to changes.
+Instructions in install-bipod-rtx.bat, open it in notepad and read.
