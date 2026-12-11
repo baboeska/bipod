@@ -9,3 +9,8 @@ pip install scipy==1.11.4
 
 If updated nvidia drivers, try getting new model - rf-detr models are extremely sensitive to changes.
 Instructions in install-bipod-rtx.bat, open it in notepad and read.
+
+
+RF-DETR requirements change
+
+python -m pip install numpy==2.0.2 "scipy>=1.13.1" "pyDeprecate>=0.9,<0.10"
