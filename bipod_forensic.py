@@ -67,7 +67,7 @@ BIPOD_VIDEO_VERSION = "4.24-forensic"
 XMP_NAMESPACE_URI = "https://github.com/baboeska/bipod-ov/ns/forensic/1.0/"
 XMP_HEADER = b"http://ns.adobe.com/xap/1.0/\x00"
 EXIF_HEADER = b"Exif\x00\x00"
-DEFAULT_CONFIG_FILENAME = "bipod-config.yaml"
+DEFAULT_CONFIG_FILENAME = "config.yaml"
 FORENSIC_MANIFEST_VERSION = "1.0"
 
 
