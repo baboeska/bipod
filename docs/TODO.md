@@ -69,12 +69,6 @@ Working backlog. Categories follow the repo structure: `bipod-live`, `bipod-imag
 
 ### Media browser
 
-- [x] `send_file` with `conditional=True` for Range/seek support
-- [x] `_safe_join` path-traversal guard
-- [x] `/browse`, `/browse/<root>`, `/browse/<root>/<path>` directory listing
-- [x] `/media/<root>/<path>` file serving
-- [x] `browse.html` with breadcrumbs, root switcher, image thumbnails, video players
-- [x] `Browse` nav link in `base.html`
 - [ ] **Peak-confidence thumbnail display**: `_best_thumbnail_for` helper + `thumb_rel` on video dicts (server-side wired, pending confirmation that recorder is producing snapshots)
 - [ ] **Open decisions**:
   - [ ] Hide `Bipod_Timelapse` from the `events` root listing? (It's nested inside.)
