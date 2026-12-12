@@ -130,6 +130,7 @@
     <a href="{{ url_for('cams') }}" class="{{ 'active' if request.endpoint == 'cams' }}">Cameras</a>
     <a href="{{ url_for('view_config') }}" class="{{ 'active' if request.endpoint == 'view_config' }}">Config</a>
     <a href="{{ url_for('view_log') }}" class="{{ 'active' if request.endpoint == 'view_log' }}">Log</a>
+	<a href="{{ url_for('browse') }}" class="{{ 'active' if request.endpoint == 'browse' }}">Browse</a>
   </nav>
   <main>
     {% block content %}{% endblock %}
