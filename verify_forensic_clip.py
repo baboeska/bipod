@@ -23,7 +23,7 @@ Quick Usage Guide:
          --key /etc/bipod/forensic.key
 
   3. Verify against a custom forensics.py path:
-       python3 verify_forensic_clip.py clip.mp4 --forensics-py /opt/bipod/forensics.py
+       python3 verify_forensic_clip.py clip.mp4 --forensics-py /opt/bipod/bipod_forensic.py
 
 Exit Codes:
   0  -> PASS: File SHA-256 and manifest/HMAC checks succeeded.
@@ -64,7 +64,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Verify .mp4 integrity against .forensic.json")
     parser.add_argument("video", help="Path to exported .mp4 video file")
     parser.add_argument("--sidecar", default=None, help="Optional path to .forensic.json file")
-    parser.add_argument("--forensics-py", default="forensics.py", help="Path to forensics.py")
+    parser.add_argument(
+    "--forensics-py", default="bipod_forensic.py",
+    help="Path to bipod_forensic.py",
+    )
     parser.add_argument("--key", default=None, help="Optional explicit or file path to HMAC signing key")
     args = parser.parse_args()
 
