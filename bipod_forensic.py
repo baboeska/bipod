@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """
-Bipod Forensic Provenance Module (Unified + MP4 Chain)
+Bipod Forensic Provenance Module (Unified + MP4 Chain + ESP32 Capture Provenance)
 
 Zero-recompression forensic provenance for exported Bipod JPEG snapshots and
 tamper-evident sidecar manifests/ledgers for recorded MP4 videos, while
 preserving full backward compatibility with existing Bipod tools.
+
+Adds ESP32-side capture provenance: the firmware writes a standards-
+compliant APP1 XMP segment under the `bipod-capture` namespace carrying
+device MAC, boot count, clock source, tamper state, and a hardware SHA-256
+of the JPEG bytes as committed to SD. That segment survives the detection
+pipeline's APP1 re-stamping (see _strip_bipod_app1_segments) so both layers
+of provenance coexist in the exported file.
 
 Public entry points:
   - load_bipod_config() / ForensicConfig.from_dict() / .from_args()
@@ -13,6 +20,7 @@ Public entry points:
   - apply_forensic_watermark()
   - inject_jpeg_metadata_bytes()  (lossless, direct JPEG byte injection)
   - extract_jpeg_metadata_bytes() / verify_jpeg_snapshot()
+  - extract_capture_provenance()  (ESP32 capture block reader)
   - export_forensic_snapshot()   (recommended primary JPEG pipeline)
   - process_snapshot_with_forensics()  (backward-compat JPEG wrapper)
   - resolve_signing_secret() / sign_manifest_hmac()
@@ -69,6 +77,10 @@ XMP_HEADER = b"http://ns.adobe.com/xap/1.0/\x00"
 EXIF_HEADER = b"Exif\x00\x00"
 DEFAULT_CONFIG_FILENAME = "config.yaml"
 FORENSIC_MANIFEST_VERSION = "1.0"
+
+# ESP32 capture-provenance namespace. Distinct from XMP_NAMESPACE_URI so
+# the two blocks never collide on tag names. See extract_capture_provenance.
+CAPTURE_NAMESPACE_URI = "https://github.com/baboeska/bipod-ov/ns/capture/1.0/"
 
 
 # ---------------------------------------------------------------------------
@@ -1014,7 +1026,6 @@ def _iter_jpeg_segments(jpeg_bytes: bytes):
         pos = seg_end
 
 
-
 def _strip_bipod_app1_segments(jpeg_bytes: bytes) -> tuple[bytes, int]:
     """Remove existing EXIF/XMP APP1 segments so fresh metadata is authoritative."""
     out = bytearray(jpeg_bytes[:2])
@@ -1024,13 +1035,18 @@ def _strip_bipod_app1_segments(jpeg_bytes: bytes) -> tuple[bytes, int]:
         out.extend(jpeg_bytes[pos:marker_pos])
         pos = seg_end
         if marker == 0xE1 and (payload.startswith(EXIF_HEADER) or payload.startswith(XMP_HEADER)):
+            # Preserve the ESP32's capture-provenance block: it uses the
+            # same APP1 XMP header as the detection pipeline but a
+            # distinct XML namespace (bipod-capture). Stripping it would
+            # destroy the on-device integrity guarantee.
+            if b"<bipod-capture:" in payload:
+                out.extend(jpeg_bytes[marker_pos:seg_end])
+                continue
             removed += 1
             continue
         out.extend(jpeg_bytes[marker_pos:seg_end])
     out.extend(jpeg_bytes[pos:])
     return bytes(out), removed
-
-
 
 
 def inject_jpeg_metadata_bytes(jpeg_bytes: bytes, meta: Mapping[str, Any]) -> bytes:
@@ -1095,7 +1111,10 @@ def extract_jpeg_metadata_bytes(jpeg_bytes: bytes) -> dict[str, Any]:
             if payload.startswith(EXIF_HEADER):
                 exif_payload = payload[len(EXIF_HEADER):]
             elif payload.startswith(XMP_HEADER):
-                xmp_payload = payload[len(XMP_HEADER):]
+                # Skip the capture-provenance block, which is XMP but uses
+                # a different namespace; it is read by extract_capture_provenance.
+                if b"<bipod-capture:" not in payload:
+                    xmp_payload = payload[len(XMP_HEADER):]
         pos = seg_end
 
     # --- XMP extraction ---------------------------------------------------
@@ -1141,13 +1160,81 @@ def extract_jpeg_metadata_bytes(jpeg_bytes: bytes) -> dict[str, Any]:
     return result
 
 
+# ---------------------------------------------------------------------------
+# ESP32 capture-provenance extraction
+# ---------------------------------------------------------------------------
+
+CAPTURE_NS_PREFIX = "bipod-capture:"
+
+_CAPTURE_TAGS = (
+    "CaptureTimestamp", "CaptureSHA256", "ClockSource",
+    "ClockEpochAtSync", "RebootsSinceSync", "DeviceMAC", "Board",
+    "FirmwareVersion", "BootCount", "BootFolderId", "SnapshotSequence",
+    "LastBootReason", "TamperState", "SDCardTotalMB", "SDCardFreeMB",
+)
+
+
+def extract_capture_provenance(jpeg_bytes: bytes) -> dict[str, str]:
+    """
+    Extract the ESP32's <bipod-capture:...> XMP block from a JPEG.
+
+    The capture block is written by the ESP32 firmware into a
+    standards-compliant APP1 XMP segment using the bipod-capture
+    namespace. It survives bipod_forensic.py's detection-metadata
+    re-stamping (see _strip_bipod_app1_segments) and is therefore
+    present on the exported file.
+
+    Returns a dict keyed by tag name (without the prefix), or {} if the
+    block is absent or malformed. Never raises.
+    """
+    out: dict[str, str] = {}
+    if not jpeg_bytes or len(jpeg_bytes) < 4 or jpeg_bytes[:2] != b"\xff\xd8":
+        return out
+
+    pos, n = 2, len(jpeg_bytes)
+    while pos + 4 <= n:
+        if jpeg_bytes[pos] != 0xFF:
+            break
+        marker = jpeg_bytes[pos + 1]
+        if marker in (0xD8, 0xD9):
+            pos += 2
+            continue
+        if marker == 0xDA:
+            break
+        seg_len = struct.unpack(">H", jpeg_bytes[pos + 2:pos + 4])[0]
+        seg_start = pos + 4
+        seg_end = seg_start + seg_len - 2
+        if seg_len < 2 or seg_end > n:
+            break
+        payload = jpeg_bytes[seg_start:seg_end]
+        if marker == 0xE1 and payload.startswith(XMP_HEADER):
+            text = payload[len(XMP_HEADER):].decode("utf-8", errors="replace")
+            if CAPTURE_NS_PREFIX in text:
+                for tag in _CAPTURE_TAGS:
+                    m = re.search(
+                        rf"<bipod-capture:{tag}>(.*?)</bipod-capture:{tag}>",
+                        text, re.DOTALL,
+                    )
+                    if m:
+                        out[tag] = m.group(1)
+                if out:
+                    return out
+        pos = seg_end
+    return out
+
+
 def verify_jpeg_snapshot(
     file_path: str,
     expected_sha256: Optional[str] = None,
+    *,
+    require_capture: bool = False,
 ) -> tuple[bool, str]:
     """
     Verify an exported Bipod JPEG snapshot.
     Returns (ok, message). Message is a single line, human readable.
+
+    If require_capture=True, fails when the ESP32 capture-provenance block
+    is absent, or when the snapshot was taken in stolen/tamper mode.
     """
     p = Path(file_path)
     try:
@@ -1178,6 +1265,40 @@ def verify_jpeg_snapshot(
             f"embedded SnapshotSHA256 mismatch: "
             f"XMP says {embedded[:16]}…, file is {actual_sha[:16]}…"
         )
+
+    # ---- ESP32 capture-provenance block -------------------------------
+    cap = extract_capture_provenance(data)
+    if require_capture and not cap:
+        return False, "no ESP32 capture-provenance block (bipod-capture) found"
+
+    if cap:
+        # Tamper state is always fatal if the snapshot was taken in stolen mode.
+        if (cap.get("TamperState") or "").strip().lower() == "stolen":
+            return False, (
+                f"snapshot was captured in TAMPER/STOLEN mode "
+                f"(MAC={cap.get('DeviceMAC', '?')}, "
+                f"boot={cap.get('BootCount', '?')})"
+            )
+
+        declared_cap_sha = (cap.get("CaptureSHA256") or "").strip().lower()
+        if declared_cap_sha and declared_cap_sha != "unavailable":
+            # The capture block hashes the JPEG as written by the ESP32.
+            # If bipod_forensic.py re-stamped the file with detection
+            # metadata (which it does), the on-disk bytes will no longer
+            # match this hash — and that is expected. A mismatch is
+            # informational, not fatal. The ledger's post-injection
+            # SnapshotSHA256 covers the final bytes.
+            if declared_cap_sha != actual_sha:
+                cap_status = (
+                    f"capture-hash-differs (expected for re-stamped files; "
+                    f"ESP32={declared_cap_sha[:16]}…, disk={actual_sha[:16]}…)"
+                )
+            else:
+                cap_status = "capture-hash-matches"
+        else:
+            cap_status = "capture-hash-unavailable"
+    else:
+        cap_status = "no-capture-block"
 
     # Cross-check XMP vs EXIF UserCommentJSON so editing only one side is
     # detected.
@@ -1218,9 +1339,16 @@ def verify_jpeg_snapshot(
         v = str(meta.get(k) or "").strip()
         if v:
             id_bits.append(f"{k}={v}")
+    if cap:
+        for k in ("DeviceMAC", "Board", "FirmwareVersion", "ClockSource"):
+            v = (cap.get(k) or "").strip()
+            if v:
+                id_bits.append(f"{k}={v}")
     id_summary = ", ".join(id_bits) if id_bits else "no identity tags"
 
-    return True, f"OK (sha256={actual_sha[:16]}…; {id_summary})"
+    return True, (
+        f"OK (sha256={actual_sha[:16]}…; {id_summary}; {cap_status})"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2504,13 +2632,22 @@ def _cli_main(argv: Optional[list[str]] = None) -> int:
     add_forensic_args(parser)
     parser.add_argument("--verify-jpeg", type=str, default=None, help="Verify a Bipod JPEG snapshot")
     parser.add_argument("--expected-sha256", type=str, default=None, help="Expected SHA-256 for --verify-jpeg")
+    parser.add_argument(
+        "--require-capture",
+        action="store_true",
+        help="Fail verification if the ESP32 capture-provenance block is missing",
+    )
     parser.add_argument("--verify-video", type=str, default=None, help="Verify an MP4 video against its sidecar manifest")
     parser.add_argument("--sidecar", type=str, default=None, help="Explicit path to .forensic.json sidecar")
     parser.add_argument("--hmac-key", type=str, default=None, help="Explicit HMAC signing key for verification")
     args = parser.parse_args(argv)
 
     if args.verify_jpeg:
-        ok, msg = verify_jpeg_snapshot(args.verify_jpeg, expected_sha256=args.expected_sha256)
+        ok, msg = verify_jpeg_snapshot(
+            args.verify_jpeg,
+            expected_sha256=args.expected_sha256,
+            require_capture=args.require_capture,
+        )
         print(f"[{'OK' if ok else 'FAIL'}] {msg}")
         return 0 if ok else 1
 
@@ -2535,7 +2672,8 @@ if __name__ == "__main__":
 __all__ = [
     # Constants
     "BIPOD_SOFTWARE_NAME", "BIPOD_BRAND_NAME", "BIPOD_VIDEO_VERSION",
-    "XMP_NAMESPACE_URI", "DEFAULT_CONFIG_FILENAME", "FORENSIC_MANIFEST_VERSION",
+    "XMP_NAMESPACE_URI", "CAPTURE_NAMESPACE_URI",
+    "DEFAULT_CONFIG_FILENAME", "FORENSIC_MANIFEST_VERSION",
     # Config
     "ForensicConfig", "load_bipod_config", "resolve_config_path",
     "extract_model_settings_from_config",
@@ -2571,5 +2709,6 @@ __all__ = [
     "add_forensic_args",
     # Extraction / verification
     "extract_jpeg_metadata_bytes",
+    "extract_capture_provenance",
     "verify_jpeg_snapshot",
 ]
