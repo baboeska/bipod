@@ -40,6 +40,7 @@ if errorlevel 1 (
     echo Selecting:
     echo   OpenVINO + YOLO26s
     echo.
+    set "BACKEND_VENV=bipod-ov-env"
     goto INSTALL_OV
 )
 
@@ -51,6 +52,7 @@ echo.
 echo Selecting:
 echo   RF-DETR Large + TensorRT
 echo.
+set "BACKEND_VENV=bipod-rtx-env"
 
 goto INSTALL_RTX
 
@@ -88,10 +90,41 @@ goto SUCCESS
 
 :SUCCESS
 
+REM -------------------------------------------------
+REM Generate start-bipod.bat launcher
+REM -------------------------------------------------
+
+echo.
+echo Generating start-bipod.bat for %BACKEND_VENV%...
+
+REM Back up any existing launcher with a timestamp
+if exist start-bipod.bat (
+    for /f %%I in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd_HHmmss"') do set "STAMP=%%I"
+    echo Backing up existing start-bipod.bat to start-bipod.bat.!STAMP!.bak
+    move /y start-bipod.bat "start-bipod.bat.!STAMP!.bak" >nul
+)
+
+(
+echo @echo off
+echo cd /d "%%~dp0"
+echo start "Bipod Live" cmd /k "call %BACKEND_VENV%\Scripts\activate ^&^& python bipod-live.py"
+echo timeout /t 3 ^>nul
+echo start "Bipod Server" cmd /k "call %BACKEND_VENV%\Scripts\activate ^&^& python bipod-server.py"
+) > start-bipod.bat
+
+if exist start-bipod.bat (
+    echo start-bipod.bat created.
+) else (
+    echo WARNING: could not create start-bipod.bat. Check folder permissions.
+)
+
 echo.
 echo =================================================
 echo        BIPOD INSTALLATION COMPLETE
 echo =================================================
+echo.
+echo Double-click start-bipod.bat to launch the live recorder and web server.
+echo Or run it directly:  start-bipod.bat
 echo.
 echo You may now close this window.
 echo.
