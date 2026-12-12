@@ -155,7 +155,7 @@ install_rtx_linux() {
   source "${venv_dir}/bin/activate"
 
   python -m pip install --upgrade pip wheel
-  pip install numpy pillow tqdm opencv-python supervision av trackers PyYAML psutil
+  pip install numpy pillow tqdm opencv-python supervision av trackers PyYAML psutil mutagen
   pip install "inference-models[trt10]" "rfdetr[tensorrt]"
   pip uninstall -y torch torchvision
   pip install "torch==${torch_version}" "torchvision==${torchvision_version}" --index-url "${cuda_url}"
