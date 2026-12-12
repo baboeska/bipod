@@ -3,100 +3,125 @@
 <head>
   <meta charset="utf-8">
   <title>{% block title %}Bipod{% endblock %}</title>
-  <style>
-    :root {
-      --bg: #1e1e1e;
-      --panel: #252526;
-      --border: #3c3c3c;
-      --text: #d4d4d4;
-      --muted: #888;
-      --accent: #4ec9b0;
-      --link: #569cd6;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.5;
-    }
-    nav {
-      display: flex;
-      gap: 1.5rem;
-      padding: 0.75rem 1.5rem;
-      background: var(--panel);
-      border-bottom: 1px solid var(--border);
-      align-items: center;
-    }
-    nav .brand {
-      font-weight: 600;
-      color: var(--accent);
-      margin-right: 1rem;
-    }
-    nav a {
-      color: var(--link);
-      text-decoration: none;
-      font-size: 0.95rem;
-    }
-    nav a:hover { text-decoration: underline; }
-    nav a.active { color: var(--text); font-weight: 600; }
-    main {
-      max-width: 1100px;
-      margin: 0 auto;
-      padding: 1.5rem;
-    }
-    h1 { font-size: 1.5rem; margin-top: 0; }
-    h2 { font-size: 1.15rem; color: var(--accent); }
-    pre {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 1rem;
-      overflow-x: auto;
-      font-family: "Cascadia Code", Consolas, monospace;
-      font-size: 0.85rem;
-      line-height: 1.45;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 1rem 1.25rem;
-      margin-bottom: 1rem;
-    }
-    .muted { color: var(--muted); font-size: 0.9rem; }
-    table { border-collapse: collapse; width: 100%; }
-    th, td {
-      text-align: left;
-      padding: 0.5rem 0.75rem;
-      border-bottom: 1px solid var(--border);
-      font-size: 0.9rem;
-    }
-    th { color: var(--muted); font-weight: 500; }
-    code { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.85rem; }
-    form.inline { display: inline-flex; gap: 0.5rem; align-items: center; margin-bottom: 1rem; }
-    input[type=number] {
-      background: var(--bg);
-      border: 1px solid var(--border);
-      color: var(--text);
-      padding: 0.35rem 0.5rem;
-      border-radius: 4px;
-      width: 6rem;
-    }
-    button {
-      background: var(--accent);
-      color: #1e1e1e;
-      border: none;
-      padding: 0.4rem 0.9rem;
-      border-radius: 4px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    button:hover { filter: brightness(1.1); }
-  </style>
+<style>
+  :root {
+    --bg: #000000;          /* Pure black background */
+    --panel: #111111;       /* Slightly lighter panel for contrast */
+    --border: #333333;
+    --text: #ff8c00;        /* High-visibility orange */
+    --muted: #aaaaaa;       /* A readable grey for secondary text */
+    --accent: #ffa500;      /* Brighter orange for brand/headings */
+    --link: #ffaa33;        /* Default link colour */
+    --link-hover: #ffcc66;  /* Lighter orange on hover/focus */
+    --link-visited: #d98c2b; /* Slightly darker orange for visited links */
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  nav {
+    display: flex;
+    gap: 1.5rem;
+    padding: 0.75rem 1.5rem;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    align-items: center;
+  }
+  nav .brand {
+    font-weight: 600;
+    color: var(--accent);
+    margin-right: 1rem;
+  }
+  nav a {
+    color: var(--link);
+    text-decoration: none;
+    font-size: 0.95rem;
+  }
+  /* Ensure links are distinct on hover, focus, and active states */
+  nav a:hover, nav a:focus {
+    color: var(--link-hover);
+    text-decoration: underline;
+  }
+  nav a.active {
+    color: var(--text);
+    font-weight: 600;
+    text-decoration: underline;
+  }
+  /* General link styles for the main content area */
+  main a {
+    color: var(--link);
+    text-decoration: underline; /* Underline helps distinguish links from text */
+  }
+  main a:hover, main a:focus {
+    color: var(--link-hover);
+  }
+  main a:visited {
+    color: var(--link-visited);
+  }
+  main a:active {
+    color: var(--link-hover);
+  }
+  main {
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: 1.5rem;
+  }
+  h1 { font-size: 1.5rem; margin-top: 0; color: var(--accent); }
+  h2 { font-size: 1.15rem; color: var(--accent); }
+  pre {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 1rem;
+    overflow-x: auto;
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 0.85rem;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--text); /* Ensure log text is also orange */
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 1rem 1.25rem;
+    margin-bottom: 1rem;
+  }
+  .muted { color: var(--muted); font-size: 0.9rem; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td {
+    text-align: left;
+    padding: 0.5rem 0.75rem;
+    border-bottom: 1px solid var(--border);
+    font-size: 0.9rem;
+  }
+  th { color: var(--muted); font-weight: 500; }
+  code { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.85rem; color: var(--accent); }
+  form.inline { display: inline-flex; gap: 0.5rem; align-items: center; margin-bottom: 1rem; }
+  input[type=number] {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 0.35rem 0.5rem;
+    border-radius: 4px;
+    width: 6rem;
+  }
+  button {
+    background: var(--accent);
+    color: #000000;
+    border: none;
+    padding: 0.4rem 0.9rem;
+    border-radius: 4px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:hover { filter: brightness(1.1); }
+</style>
 </head>
 <body>
   <nav>
