@@ -7,7 +7,7 @@ Batch-sorts images into folders based on object detections across:
   - ov   : OpenVINO + YOLO (CPU / GPU / NPU / AUTO)
   - rknn : Rockchip RKNN NPU + YOLO models
 
-Forensic features (per `forensics:` block in config.yaml):
+Forensic features (per `forensics:` block in bipod-config.yaml):
   - Optional visible watermark on sorted output (re-encode; quality configurable)
   - Lossless JPEG EXIF+XMP metadata injection (zero recompression when watermark off)
   - Per-file SHA-256 of source and output, written to sorted_ledger.csv
@@ -47,7 +47,7 @@ except ImportError:  # pragma: no cover
 
 # --- DEFAULT CONFIGURATION ---
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_CONFIG = "config.yaml"
+DEFAULT_CONFIG = "bipod-config.yaml"
 DEFAULT_BACKEND = "auto"
 DEFAULT_SOURCE = "~/Pictures"
 DEFAULT_OUTPUT = "~/Pictures_Sorted"
