@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DirectML ONNX Runtime backend for YOLO26 (Windows DirectX 12 GPUs/iGPUs)."""
+"""DirectML ONNX Runtime backend for YOLO26 (Windows DirectX 12 GPUs/iGPUs). Draft, not currently workable."""
 
 from __future__ import annotations
 
