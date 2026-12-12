@@ -48,6 +48,7 @@ from bipod_forensic import (
     introspect_detector_metadata,
     load_bipod_config,
     make_event_id,
+    write_jpeg_sidecar,
 )
 
 
@@ -776,6 +777,21 @@ def video_worker(
                 track["snapshot_file"] = snap_rel_path
                 track["provenance"] = final_prov
                 snapshots_saved += 1
+                if getattr(forensic_cfg, "write_sidecar", True):
+                    write_jpeg_sidecar(
+                        os.path.join(target_snap_dir, snap_name),
+                        final_prov,
+                        extra_fields={
+                            "video_file": video_rel,
+                            "video_primary_class": primary_class,
+                            "track_id": tid,
+                            "start_time_sec": round(track["start_time"], 2),
+                            "end_time_sec": round(track["last_seen"], 2),
+                            "duration_sec": round(max(0.0, track["last_seen"] - track["start_time"]), 2),
+                            "snapshot_file": snap_rel_path,
+                        },
+                        logger=_worker_log,
+                    )
 
 
         for tid, track in tracks.items():
