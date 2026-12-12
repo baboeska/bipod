@@ -68,6 +68,8 @@ echo OPENVINO INSTALL COMPLETE
 echo =================================================
 echo.
 echo Activate with: call bipod-ov-env\Scripts\activate.bat
+echo Run limage   : python bipod-image.py
+echo Run video : python bipod-video.py
 echo Run live   : python bipod-live.py
 echo Run server : python bipod-server.py
 echo.
