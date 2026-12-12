@@ -39,7 +39,7 @@ REM -------------------------------------------------
 echo.
 echo STEP 2: Installing dependencies...
 
-pip install numpy pillow tqdm opencv-python supervision av trackers mutagen pyyaml psutil
+pip install numpy pillow tqdm opencv-python supervision av trackers mutagen pyyaml psutil flask
 
 REM -------------------------------------------------
 REM Install TensorRT packages
