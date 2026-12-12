@@ -277,6 +277,12 @@ forensics:
     snapshot_hash_enabled: true                     # logged in events.csv
     source_video_hash_enabled: false                # embedded in XMP + logged in CSVs
 
+  best_track_snapshots_enabled: true      # this is the one that's off by default
+  best_track_snapshot_mode: crop          # crop | full_frame
+  best_track_crop_padding: 0.15
+  best_track_min_confidence: 0.0          # raise to e.g. 0.5 to only save confident tracks
+
+
   origin:
     site: ""
     operator: ""
