@@ -1,0 +1,110 @@
+{% extends "base.html" %}
+{% block title %}Bipod — Home{% endblock %}
+{% block content %}
+  <h1>Bipod Live</h1>
+  <p class="muted">Computer vision event recorder — local control panel.</p>
+
+  <div class="card">
+    <h2>Quick links</h2>
+    <ul>
+      <li><a href="{{ url_for('cams') }}">Cameras</a> — full camera details</li>
+      <li><a href="{{ url_for('view_config') }}">Configuration</a> — read-only view of <code>bipod-config.yaml</code></li>
+      <li><a href="{{ url_for('view_log') }}">Log</a> — tail of <code>bipod.log</code></li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2>Camera snapshots</h2>
+    {% if cameras %}
+      <div class="snap-grid">
+        {% for name, cam in cameras.items() %}
+          {% set src = cam.source|string %}
+          <div class="snap-card">
+            <div class="snap-header">
+              <strong>{{ name }}</strong>
+              {% if src.startswith('http://') or src.startswith('https://') %}
+                <a href="{{ src }}" target="_blank" rel="noopener" title="{{ src }}">open stream ↗</a>
+              {% elif src.startswith('rtsp://') or src.startswith('rtsps://') %}
+                <a href="{{ url_for('camera_snapshot', camera_name=name) }}" target="_blank" rel="noopener" title="Latest snapshot">open snapshot ↗</a>
+              {% else %}
+                <span class="muted">local source</span>
+              {% endif %}
+            </div>
+            {% if src.startswith('http://') or src.startswith('https://') %}
+              <img class="snap-img"
+                   src="{{ src }}"
+                   alt="Live view of {{ name }}"
+                   onerror="this.style.display='none'; this.nextElementSibling.style.display='block';">
+              <div class="snap-fallback muted">Stream unavailable</div>
+            {% elif src.startswith('rtsp://') or src.startswith('rtsps://') %}
+              <img class="snap-img"
+                   src="{{ url_for('camera_snapshot', camera_name=name) }}"
+                   alt="Snapshot of {{ name }}"
+                   data-snapshot-url="{{ url_for('camera_snapshot', camera_name=name) }}"
+                   onerror="this.style.display='none'; this.nextElementSibling.style.display='block';">
+              <div class="snap-fallback muted">Snapshot unavailable</div>
+            {% else %}
+              <div class="snap-fallback muted">No stream URL</div>
+            {% endif %}
+          </div>
+        {% endfor %}
+      </div>
+    {% else %}
+      <p class="muted">No cameras found in config (or config could not be read).</p>
+    {% endif %}
+  </div>
+
+  <style>
+    .snap-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 1rem;
+    }
+    .snap-card {
+      background: #111;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .snap-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0.5rem 0.75rem;
+      background: #1a1a1a;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.9rem;
+    }
+    .snap-header a { font-size: 0.8rem; }
+    .snap-img {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      object-fit: cover;
+      display: block;
+      background: #000;
+    }
+    .snap-fallback {
+      display: none;
+      aspect-ratio: 16 / 9;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 1rem;
+    }
+  </style>
+
+  <script>
+    // Auto-refresh only the RTSP snapshot images on the index page
+    document.addEventListener('DOMContentLoaded', function () {
+      document.querySelectorAll('img.snap-img[data-snapshot-url]').forEach(function (img) {
+        const url = img.getAttribute('data-snapshot-url');
+        setInterval(function () {
+          // Cache-buster so the browser fetches a fresh frame
+          img.src = url + '?t=' + Date.now();
+        }, 4000);
+      });
+    });
+  </script>
+{% endblock %}

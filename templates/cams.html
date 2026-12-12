@@ -1,0 +1,74 @@
+{% extends "base.html" %}
+{% block title %}Bipod — Cameras{% endblock %}
+{% block content %}
+  <h1>Cameras</h1>
+  <p class="muted">Live previews refresh automatically. Click a camera to see a larger view (if available).</p>
+
+  {% if cameras %}
+    <div class="camera-grid">
+      {% for name, cam in cameras.items() %}
+        <div class="camera-card card">
+          <h2>{{ name }}</h2>
+          {% set src = cam.source|string %}
+          {% if src.startswith('http://') or src.startswith('https://') %}
+            {# If it's an HTTP MJPEG stream, we can often display it directly in an img tag #}
+            <img src="{{ src }}" alt="Live view of {{ name }}" class="camera-preview" onerror="this.style.display='none'">
+            <p class="muted">HTTP Stream: <a href="{{ src }}" target="_blank">{{ src }}</a></p>
+          {% elif src.startswith('rtsp://') or src.startswith('rtsps://') %}
+            {# Use the snapshot proxy for RTSP streams #}
+            <img src="{{ url_for('camera_snapshot', camera_name=name) }}" alt="Snapshot of {{ name }}" class="camera-preview" onerror="this.alt='Snapshot unavailable'; this.src='';">
+            <p class="muted"><code>{{ src }}</code></p>
+          {% else %}
+            <p class="muted">Source: <code>{{ src }}</code> (Not a stream URL)</p>
+          {% endif %}
+        </div>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="card"><p class="muted">No cameras configured.</p></div>
+  {% endif %}
+
+  <style>
+    /* Responsive grid for camera cards */
+    .camera-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+      gap: 1.5rem;
+    }
+    .camera-card {
+      display: flex;
+      flex-direction: column;
+    }
+    .camera-card h2 {
+      margin-top: 0;
+      margin-bottom: 0.75rem;
+      font-size: 1rem;
+    }
+    .camera-preview {
+      width: 100%;
+      aspect-ratio: 16 / 9; /* Maintain a consistent, viewable aspect ratio */
+      object-fit: cover;    /* Fill the box, cropping if necessary */
+      background-color: #111;
+      border-radius: 4px;
+      border: 1px solid #333;
+    }
+  </style>
+
+  <script>
+    // Auto-refresh snapshots for RTSP cameras
+    document.addEventListener('DOMContentLoaded', function() {
+      const snapshots = document.querySelectorAll('.camera-preview');
+      // Check if we are using the proxy (RTSP sources)
+      // A more robust check would be to pass a flag from the template, but this works for now.
+      snapshots.forEach(img => {
+        if (img.src.includes('/snapshot/')) {
+          setInterval(() => {
+            // Add a cache-busting parameter to force a reload
+            const baseUrl = img.src.split('?')[0];
+            img.src = baseUrl + '?t=' + Date.now();
+          }, 3000); // Refresh every 3 seconds
+        }
+      });
+    });
+  </script>
+{% endblock %}
