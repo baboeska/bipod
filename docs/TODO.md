@@ -2,6 +2,8 @@
 
 Working backlog for BIPOD. Sections 1–5 are the current session's priorities. Sections 6+ are the broader feature roadmap captured for later processing.
 
+Camera concurrent session awareness: Before adding real-time video wall or multi-viewer functionality, confirm each camera's RTSP concurrent session limit (check manufacturer documentation; do not test on in-use cameras). The current architecture (single pull + local distribution) is the safer default. If per-browser streams are needed in the future, consider server-side multiplexing (one session pulled, distributed to multiple clients) rather than direct camera connections.
+
 ---
 
 ## Current session priorities
