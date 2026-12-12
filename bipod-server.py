@@ -10,7 +10,7 @@ import re
 import cv2
 
 BASE = Path(__file__).resolve().parent
-CONFIG_PATH = BASE / "bipod-config.yaml"
+CONFIG_PATH = BASE / "config.yaml"
 
 def _log_path() -> Path:
     """Resolve log path from config, falling back to default."""
