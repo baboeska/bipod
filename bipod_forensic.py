@@ -2183,6 +2183,44 @@ def crop_from_full_frame(
 # Primary export pipeline (zero-recompression)
 # ---------------------------------------------------------------------------
 
+def write_jpeg_sidecar(
+    jpeg_path: str | Path,
+    provenance: Mapping[str, Any],
+    *,
+    extra_fields: Mapping[str, Any] | None = None,
+    logger: Any = None,
+) -> Path | None:
+    # Atomically write a `<jpeg_stem>.forensic.json` sidecar without touching the JPEG.
+    jp = Path(jpeg_path)
+    sidecar_path = jp.with_name(f"{jp.stem}.forensic.json")
+    tmp_path = sidecar_path.with_name(f".{sidecar_path.name}.{os.getpid()}.tmp")
+    payload: dict[str, Any] = {
+        "schema_version": FORENSIC_MANIFEST_VERSION,
+        "snapshot_filename": jp.name,
+        "snapshot_path": str(jp.resolve()),
+        "provenance": dict(provenance),
+    }
+    if extra_fields:
+        payload.update(dict(extra_fields))
+    try:
+        raw = (json.dumps(payload, indent=2, ensure_ascii=True, default=str) + "\n").encode("utf-8")
+        with open(tmp_path, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, sidecar_path)
+        return sidecar_path
+    except Exception as exc:
+        if logger is not None:
+            logger(f"[FORENSIC] JPEG sidecar write failed for {jp.name}: {exc}")
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        return None
+
+
 def export_forensic_snapshot(
     snapshot_dir: str,
     filename: str,
@@ -2277,6 +2315,12 @@ def export_forensic_snapshot(
                 snap_sha256 = ""
 
         updated_meta["snapshot_sha256"] = snap_sha256
+        if getattr(config, "write_sidecar", True):
+            write_jpeg_sidecar(
+                final_path,
+                updated_meta,
+                logger=_warn,
+            )
         return True, snap_sha256, updated_meta
 
     except Exception as exc:
@@ -2509,6 +2553,7 @@ __all__ = [
     # Provenance / export
     "build_snapshot_provenance",
     "export_forensic_snapshot",
+    "write_jpeg_sidecar",
     "process_snapshot_with_forensics",
     # MP4 forensic chain
     "resolve_signing_secret",
