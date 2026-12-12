@@ -44,6 +44,7 @@ pip install opencv-python
 pip install supervision
 pip install av
 pip install trackers
+pip install mutagen
 
 REM -------------------------------------------------
 REM Install TensorRT packages
