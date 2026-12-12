@@ -13,7 +13,7 @@ python -m venv bipod-ov-env
 call bipod-ov-env\Scripts\activate.bat
 
 python -m pip install --upgrade pip
-pip install ultralytics openvino opencv-python tqdm supervision av trackers
+pip install ultralytics openvino opencv-python tqdm supervision av trackers mutagen
 
 python -c "from ultralytics import YOLO; YOLO('yolo26s.pt').export(format='openvino', imgsz=640, nms=False)"
 
