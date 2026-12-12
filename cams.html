@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Bipod — Cameras{% endblock %}
+{% block content %}
+  <h1>Cameras</h1>
+  <p class="muted">Sources from <code>bipod-config.yaml</code>. Live preview requires a browser-friendly stream (HTTP MJPEG); RTSP sources need an external player or a snapshot proxy.</p>
+
+  {% if cameras %}
+    <table>
+      <thead>
+        <tr><th>Name</th><th>Source</th></tr>
+      </thead>
+      <tbody>
+        {% for name, cam in cameras.items() %}
+          <tr>
+            <td><strong>{{ name }}</strong></td>
+            <td>
+              {% set src = cam.source|string %}
+              {% if src.startswith('http://') or src.startswith('https://') %}
+                <a href="{{ src }}" target="_blank" rel="noopener">{{ src }}</a>
+              {% elif src.startswith('rtsp://') or src.startswith('rtsps://') %}
+                <code>{{ src }}</code>
+                <span class="muted">(RTSP — open in VLC)</span>
+              {% else %}
+                <code>{{ src }}</code>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <div class="card"><p class="muted">No cameras configured.</p></div>
+  {% endif %}
+{% endblock %}

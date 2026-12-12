@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Bipod — Log{% endblock %}
+{% block content %}
+  <h1>Log</h1>
+  <p class="muted">Last <strong>{{ lines_count }}</strong> lines of <code>bipod.log</code>.</p>
+
+  <form class="inline" method="get" action="{{ url_for('view_log') }}">
+    <label for="lines">Lines:</label>
+    <input type="number" id="lines" name="lines" value="{{ lines_count }}" min="10" max="10000" step="10">
+    <button type="submit">Refresh</button>
+  </form>
+
+  {% if lines %}
+    <pre>{% for line in lines %}{{ line }}
+{% endfor %}</pre>
+  {% else %}
+    <div class="card"><p class="muted">Log file is empty or not found.</p></div>
+  {% endif %}
+  
+<script>
+  const pre = document.querySelector('pre');
+  const es = new EventSource("{{ url_for('stream_logs') }}");
+  es.onmessage = (e) => {
+    pre.textContent += e.data + "\n";
+    window.scrollTo(0, document.body.scrollHeight);
+  };
+</script>
+{% endblock %}

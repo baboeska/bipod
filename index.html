@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Bipod — Home{% endblock %}
+{% block content %}
+  <h1>Bipod Live</h1>
+  <p class="muted">Computer vision event recorder — local control panel.</p>
+
+  <div class="card">
+    <h2>Quick links</h2>
+    <ul>
+      <li><a href="{{ url_for('cams') }}">Cameras</a> — view configured sources</li>
+      <li><a href="{{ url_for('view_config') }}">Configuration</a> — read-only view of <code>bipod-config.yaml</code></li>
+      <li><a href="{{ url_for('view_log') }}">Log</a> — tail of <code>bipod.log</code></li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2>Cameras configured</h2>
+    {% if cameras %}
+      <p>{{ cameras|length }} camera{{ '' if cameras|length == 1 else 's' }}:
+        {% for name in cameras.keys() %}<code>{{ name }}</code>{{ ', ' if not loop.last }}{% endfor %}
+      </p>
+      <p><a href="{{ url_for('cams') }}">View details →</a></p>
+    {% else %}
+      <p class="muted">No cameras found in config (or config could not be read).</p>
+    {% endif %}
+  </div>
+{% endblock %}
