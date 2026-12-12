@@ -123,12 +123,12 @@ def parse_args():
         description="Bipod video event extractor for RTX, OpenVINO and RKNN.",
     )
     p.add_argument("--config", "-y", default=None,
-                   help="Path to bipod-config.yaml (auto-loads ./bipod-config.yaml if present)")
+                   help="Path to config.yaml (auto-loads ./config.yaml if present)")
     p.add_argument("--backend", "-b", choices=["auto", "rtx", "ov", "rknn"], default=None)
     p.add_argument("--input", "-i", default=DEFAULT_SOURCE)
     p.add_argument("--output", "-o", default=DEFAULT_OUTPUT)
     p.add_argument("--model", "-m", default=None,
-                   help="Model path (optional if specified in bipod-config.yaml)")
+                   help="Model path (optional if specified in config.yaml)")
     p.add_argument("--conf", "-c", type=float, default=DEFAULT_CONF)
     p.add_argument("--sample-sec", type=float, default=DEFAULT_SAMPLE_SEC)
     p.add_argument("--mode", choices=["resize", "tile", "auto"], default=DEFAULT_MODE)
@@ -187,7 +187,7 @@ def extract_date_folder(video_prov) -> str:
 
 def resolve_runtime_config(args) -> tuple[ForensicConfig, str | None, Path | None, dict[str, int], set[str]]:
     """
-    Merge bipod-config.yaml with CLI flags (CLI takes precedence when explicitly supplied).
+    Merge config.yaml with CLI flags (CLI takes precedence when explicitly supplied).
     Full JPEG EXIF/XMP metadata and processor provenance remain unconditionally enabled.
     """
     raw_cfg, forensic_cfg, cfg_path = load_bipod_config(args.config)
@@ -887,7 +887,7 @@ def main():
 
     if not raw_model:
         print(
-            "Error: no model specified. Pass --model/-m or set 'model:' in bipod-config.yaml.",
+            "Error: no model specified. Pass --model/-m or set 'model:' in config.yaml.",
             file=sys.stderr,
         )
         return 2
