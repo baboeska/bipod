@@ -19,7 +19,3 @@ python -c "from ultralytics import YOLO; YOLO('yolo26s.pt').export(format='openv
 
 echo Done!
 pause
-
-
-pip install ultralytics openvino opencv-python tqdm supervision av trackers mutagen
-pip install numpy pillow tqdm opencv-python supervision av trackers mutagen pyyaml psutil flask
