@@ -569,7 +569,7 @@ def resolve_unique_destination(dest_path: str) -> str:
 LEDGER_FIELDS = [
     "timestamp", "source_path", "dest_path", "categories",
     "source_sha256", "dest_sha256", "watermarked", "metadata_embedded",
-    "backend", "model", "source_creation_time",
+    "backend", "model", "source_creation_time", "metadata_error",
 ]
 
 
@@ -711,6 +711,91 @@ def run_detection_pipeline(
 # Standalone watermark, JPEG metadata & provenance helpers
 # ---------------------------------------------------------------------------
 
+def _gps_to_deg(coord, ref) -> float | None:
+    """Convert EXIF GPS ((d,1),(m,1),(s,100)) + ref to signed decimal degrees."""
+    if not coord:
+        return None
+    try:
+        def _f(x):
+            if isinstance(x, tuple) and len(x) == 2:
+                num, den = x
+                return float(num) / float(den) if den else 0.0
+            return float(x)
+        d, m, s = (_f(coord[0]), _f(coord[1]), _f(coord[2]))
+        deg = d + m / 60.0 + s / 3600.0
+        if ref and str(ref).upper() in {"S", "W"}:
+            deg = -deg
+        return round(deg, 7)
+    except Exception:
+        return None
+
+
+def _read_source_exif(src_path: str) -> dict:
+    """Read EXIF/GPS/XMP from the source image. Returns {} on any failure."""
+    out: dict = {}
+    try:
+        with Image.open(src_path) as im:
+            exif = im.getexif()
+            if not exif:
+                return out
+            for tag_id, key in (
+                (271, "Make"), (272, "Model"), (305, "Software"),
+                (315, "Artist"), (33432, "Copyright"),
+            ):
+                val = exif.get(tag_id)
+                if val not in (None, ""):
+                    out[key] = str(val).strip()
+            try:
+                exif_ifd = exif.get_ifd(0x8769) or {}
+            except Exception:
+                exif_ifd = {}
+            dt_orig = exif_ifd.get(36867) or exif.get(306)
+            if dt_orig:
+                out["DateTimeOriginal"] = str(dt_orig).strip()
+            off_orig = exif_ifd.get(36881)
+            if off_orig:
+                out["OffsetTimeOriginal"] = str(off_orig).strip()
+            try:
+                gps_ifd = exif.get_ifd(0x8825) or {}
+            except Exception:
+                gps_ifd = {}
+            if gps_ifd:
+                try:
+                    from PIL.ExifTags import GPSTAGS
+                    gps = {GPSTAGS.get(k, str(k)): v for k, v in gps_ifd.items()}
+                    lat = _gps_to_deg(gps.get("GPSLatitude"),
+                                      gps.get("GPSLatitudeRef"))
+                    lon = _gps_to_deg(gps.get("GPSLongitude"),
+                                      gps.get("GPSLongitudeRef"))
+                    if lat is not None and lon is not None:
+                        out["GPSLatitude"] = lat
+                        out["GPSLongitude"] = lon
+                except Exception:
+                    pass
+            info = getattr(im, "info", {}) or {}
+            xmp = info.get("xmp") or info.get("XML:com.adobe.xmp")
+            if xmp:
+                if isinstance(xmp, bytes):
+                    xmp = xmp.decode("utf-8", "replace")
+                for tag, label in (
+                    ("dc:creator", "xmp_creator"),
+                    ("xmp:CreatorTool", "xmp_creator_tool"),
+                    ("photoshop:Headline", "xmp_headline"),
+                    ("dc:description", "xmp_description"),
+                ):
+                    m = re.search(
+                        rf"<{re.escape(tag)}[^>]*>(.*?)</{re.escape(tag)}>",
+                        xmp, re.DOTALL,
+                    )
+                    if m:
+                        out[label] = re.sub(r"<[^>]+>", "", m.group(1)).strip()
+            if info.get("icc_profile"):
+                out["has_icc_profile"] = True
+    except Exception:
+        pass
+    return out
+
+
 def _collect_origin_context(forensics_cfg: dict) -> dict:
     try:
         user = getpass.getuser()
@@ -737,32 +822,40 @@ def _build_sort_meta(
     src_path: str, dest_path: str, categories: list[str],
     stamp: str, tz_spec: str | None, origin: dict,
     backend: str, model: str, src_creation_time: str,
+    src_exif: dict | None = None,
+    detection_meta: dict | None = None,
 ) -> dict:
-    return {
+    src_exif = src_exif or {}
+    detection_meta = detection_meta or {}
+
+    when = src_exif.get("DateTimeOriginal") or src_creation_time
+    tz_origin = src_exif.get("OffsetTimeOriginal") or str(_resolve_tzinfo(tz_spec))
+
+    meta = {
         "software": "Bipod",
         "brand": "Bipod",
         "software_version": "standalone",
         "event_id": "",
         "source_filename": os.path.basename(src_path),
         "source_relpath": src_path,
-        "source_creation_time": src_creation_time,
-        "source_creation_time_utc": "unknown",
-        "source_creation_timezone": str(_resolve_tzinfo(tz_spec)),
-        "source_creation_source": "filesystem",
+        "source_creation_time": when,
+        "source_creation_time_utc": detection_meta.get("source_creation_time_utc", "unknown"),
+        "source_creation_timezone": tz_origin,
+        "source_creation_source": "exif_datetimeoriginal" if src_exif.get("DateTimeOriginal") else "filesystem",
         "source_video_sha256": "",
-        "detection_timestamp": "00:00:00.00",
-        "detection_timestamp_sec": 0.0,
+        "detection_timestamp": detection_meta.get("detection_timestamp", "00:00:00.00"),
+        "detection_timestamp_sec": float(detection_meta.get("detection_timestamp_sec", 0.0)),
         "processing_timestamp": stamp,
         "processing_timezone": str(_resolve_tzinfo(tz_spec)),
         "detection_class": ",".join(categories),
-        "track_id": 0,
-        "confidence": 1.0,
+        "track_id": int(detection_meta.get("track_id", 0)),
+        "confidence": float(detection_meta.get("confidence", 1.0)),
         "backend": backend,
-        "device": "AUTO",
+        "device": detection_meta.get("device", "AUTO"),
         "model": model,
-        "precision": "unknown",
-        "model_input_size": "unknown",
-        "snapshot_dimensions": "unknown",
+        "precision": detection_meta.get("precision", "unknown"),
+        "model_input_size": detection_meta.get("model_input_size", "unknown"),
+        "snapshot_dimensions": detection_meta.get("snapshot_dimensions", "unknown"),
         "processor_hostname": origin.get("hostname", ""),
         "processor_fqdn": origin.get("fqdn", ""),
         "processor_username": origin.get("username", ""),
@@ -773,7 +866,21 @@ def _build_sort_meta(
         "origin_site": origin.get("origin_site", ""),
         "origin_operator": origin.get("origin_operator", ""),
         "origin_location": origin.get("origin_location", ""),
+        "source_exif_make": src_exif.get("Make", ""),
+        "source_exif_model": src_exif.get("Model", ""),
+        "source_exif_software": src_exif.get("Software", ""),
+        "source_exif_artist": src_exif.get("Artist", ""),
+        "source_exif_copyright": src_exif.get("Copyright", ""),
+        "source_exif_datetime_original": src_exif.get("DateTimeOriginal", ""),
+        "source_exif_offset_time_original": src_exif.get("OffsetTimeOriginal", ""),
+        "source_gps_latitude": src_exif.get("GPSLatitude", None),
+        "source_gps_longitude": src_exif.get("GPSLongitude", None),
+        "source_xmp_creator": src_exif.get("xmp_creator", ""),
+        "source_xmp_creator_tool": src_exif.get("xmp_creator_tool", ""),
+        "source_xmp_headline": src_exif.get("xmp_headline", ""),
+        "source_xmp_description": src_exif.get("xmp_description", ""),
     }
+    return meta
 
 
 def _apply_watermark_bgr(img_bgr: np.ndarray, meta: dict, fcfg: StandaloneForensicConfig) -> np.ndarray:
@@ -854,24 +961,196 @@ def _apply_watermark_bgr(img_bgr: np.ndarray, meta: dict, fcfg: StandaloneForens
     return cv2.cvtColor(np.array(combined), cv2.COLOR_RGB2BGR)
 
 
-def _inject_jpeg_metadata(jpeg_bytes: bytes, meta: dict) -> bytes:
-    """Embed structured provenance JSON into a JPEG using Pillow EXIF ImageDescription."""
+# JPEG markers that carry metadata we want to preserve from the source
+# APP0=JFIF, APP1=EXIF/XMP, APP2=ICC, APP13=IPTC/Photoshop, APP14=Adobe, APP15=JPEG
+_JPEG_METADATA_MARKERS = {
+    0xE0, 0xE1, 0xE2, 0xED, 0xEE, 0xEF,
+}
+_JPEG_SINGLETON_MARKERS = {0xE0}
+
+
+def _split_jpeg_segments(data: bytes):
+    """Split a JPEG into (marker, payload) pairs, stopping at SOS.
+    Returns (header_segments, stop_marker, scan_bytes)."""
+    if not data or data[:2] != b"\xff\xd8":
+        raise ValueError("not a JPEG")
+    segs: list[tuple[int, bytes]] = []
+    i = 2
+    n = len(data)
+    while i < n - 1:
+        if data[i] != 0xFF:
+            raise ValueError(f"expected marker at offset {i}")
+        while i < n - 1 and data[i + 1] == 0xFF:
+            i += 1
+        marker = data[i + 1]
+        i += 2
+        if marker == 0xD8:
+            continue
+        if marker in (0xD9, 0xDA):
+            return segs, marker, data[i - 2:]
+        if 0xD0 <= marker <= 0xD7:
+            segs.append((marker, b""))
+            continue
+        if i + 2 > n:
+            raise ValueError("truncated segment length")
+        seg_len = (data[i] << 8) | data[i + 1]
+        if seg_len < 2 or i + seg_len > n:
+            raise ValueError(f"bad segment length {seg_len} at {i}")
+        segs.append((marker, data[i + 2:i + seg_len]))
+        i += seg_len
+    raise ValueError("no SOS found")
+
+
+def _emit_segment(marker: int, payload: bytes) -> bytes:
+    return bytes([0xFF, marker]) + (len(payload) + 2).to_bytes(2, "big") + payload
+
+
+def _patch_source_exif_segment(
+    src_segs: list[tuple[int, bytes]], extra_payload: str,
+) -> bytes | None:
+    """Find the source's APP1 EXIF segment, decode it, patch ImageDescription
+    (270) and Software (305) with our payload, re-encode as a fresh APP1.
+    Every other EXIF tag (Make, Model, DateTimeOriginal, GPS IFD, Artist,
+    Copyright, etc.) survives untouched."""
+    exif_payload = None
+    for marker, payload in src_segs:
+        if marker == 0xE1 and payload[:6] == b"Exif\x00\x00":
+            exif_payload = payload
+            break
+    if exif_payload is None:
+        return None
+    try:
+        exif = Image.Exif()
+        exif.load(exif_payload)
+        exif[270] = extra_payload
+        exif[305] = "Bipod (standalone)"
+        new_bytes = exif.tobytes()
+        if not new_bytes.startswith(b"Exif\x00\x00"):
+            new_bytes = b"Exif\x00\x00" + new_bytes
+        return _emit_segment(0xE1, new_bytes)
+    except Exception:
+        return _emit_segment(0xE1, exif_payload)
+
+
+def _merge_via_pillow(source_path: str, target_bytes: bytes, extra_payload: str) -> bytes:
+    """Fallback for non-JPEG sources (PNG/TIFF/WebP). Re-save the target using
+    Pillow with the source's EXIF/ICC if Pillow can read it."""
+    try:
+        from io import BytesIO
+        with Image.open(source_path) as src:
+            src_exif = src.getexif()
+            if not src_exif:
+                return target_bytes
+            src_exif[270] = extra_payload
+            src_exif[305] = "Bipod (standalone)"
+            with Image.open(BytesIO(target_bytes)) as tgt:
+                out = BytesIO()
+                save_kwargs = {"format": "JPEG", "quality": "keep"}
+                if src_exif:
+                    save_kwargs["exif"] = src_exif.tobytes()
+                icc = getattr(src, "info", {}).get("icc_profile")
+                if icc:
+                    save_kwargs["icc_profile"] = icc
+                tgt.save(out, **save_kwargs)
+                return out.getvalue()
+    except Exception:
+        return target_bytes
+
+
+def _merge_jpeg_segments(
+    source_path: str, target_bytes: bytes, extra_exif_payload: str,
+) -> bytes:
+    """Take a freshly-encoded (metadata-less) JPEG and merge in the source
+    image's APPn metadata segments (EXIF, XMP, ICC, IPTC, Adobe). Preserves
+    every original tag because we splice the source's APPn segments
+    wholesale, patching only ImageDescription (270) and Software (305)."""
+    tgt_segs, _tgt_stop, tgt_scan = _split_jpeg_segments(target_bytes)
+    try:
+        with open(source_path, "rb") as f:
+            src_bytes = f.read()
+    except OSError:
+        return target_bytes
+    try:
+        src_segs, _src_stop, _src_scan = _split_jpeg_segments(src_bytes)
+    except ValueError:
+        return _merge_via_pillow(source_path, target_bytes, extra_exif_payload)
+
+    tgt_markers = {m for m, _ in tgt_segs}
+    carry: list[tuple[int, bytes]] = []
+    for marker, payload in src_segs:
+        if marker in _JPEG_METADATA_MARKERS:
+            if marker in _JPEG_SINGLETON_MARKERS and marker in tgt_markers:
+                continue
+            carry.append((marker, payload))
+
+    patched_exif_seg = _patch_source_exif_segment(src_segs, extra_exif_payload)
+
+    out = bytearray(b"\xff\xd8")
+    emitted_exif = False
+
+    for marker, payload in tgt_segs:
+        if marker == 0xE0:
+            out += _emit_segment(marker, payload)
+
+    if patched_exif_seg is not None:
+        out += patched_exif_seg
+        emitted_exif = True
+    else:
+        for marker, payload in carry:
+            if marker == 0xE1 and payload[:6] == b"Exif\x00\x00":
+                out += _emit_segment(marker, payload)
+                emitted_exif = True
+                break
+
+    for marker, payload in carry:
+        if marker == 0xE1 and emitted_exif and payload[:6] == b"Exif\x00\x00":
+            continue
+        if marker == 0xE0:
+            continue
+        out += _emit_segment(marker, payload)
+
+    for marker, payload in tgt_segs:
+        if marker == 0xE0:
+            continue
+        if marker in _JPEG_METADATA_MARKERS and marker != 0xE1:
+            continue
+        if marker == 0xE1 and emitted_exif:
+            continue
+        out += _emit_segment(marker, payload)
+
+    out += tgt_scan
+    return bytes(out)
+
+
+def _inject_jpeg_metadata(
+    jpeg_bytes: bytes, meta: dict, source_path: str | None = None,
+) -> tuple[bytes, str | None]:
+    """Embed structured provenance JSON into a JPEG, preserving every metadata
+    segment from the source image. Returns (new_bytes, error_str_or_None)."""
     payload = json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
-    # Keep description reasonably sized for EXIF compatibility
     if len(payload.encode("utf-8")) > 60000:
         payload = payload[:58000]
+
     try:
+        if source_path is not None and Path(source_path).is_file():
+            merged = _merge_jpeg_segments(source_path, jpeg_bytes, payload)
+            return merged, None
         from io import BytesIO
         with Image.open(BytesIO(jpeg_bytes)) as im:
             exif = im.getexif()
-            # 270 = ImageDescription, 305 = Software
             exif[270] = payload
             exif[305] = f"{meta.get('software', 'Bipod')} ({meta.get('backend', '')})"
             out = BytesIO()
-            im.save(out, format="JPEG", quality="keep", exif=exif.tobytes())
-            return out.getvalue()
-    except Exception:
-        return jpeg_bytes
+            save_kwargs = {"format": "JPEG", "quality": "keep"}
+            if exif:
+                save_kwargs["exif"] = exif.tobytes()
+            icc = getattr(im, "info", {}).get("icc_profile")
+            if icc:
+                save_kwargs["icc_profile"] = icc
+            im.save(out, **save_kwargs)
+            return out.getvalue(), None
+    except Exception as exc:
+        return jpeg_bytes, f"{type(exc).__name__}: {exc}"
 
 
 def write_sorted_image(
@@ -885,17 +1164,25 @@ def write_sorted_image(
     backend_name: str,
     model_path: str,
     origin: dict,
+    detection_meta: dict | None = None,
 ) -> dict:
     """
     Write the sorted output. When watermark is enabled, re-encode with the
-    watermark. Otherwise copy bytes losslessly. Then optionally embed JPEG EXIF
-    metadata and optionally hash the result.
+    watermark. Otherwise copy bytes losslessly. Then merge source EXIF/GPS/
+    XMP/IPTC/ICC and embed our JSON provenance (ImageDescription). Finally
+    optionally hash the result.
     """
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     enabled = bool(forensics_cfg.get("enabled", False))
     sort_enabled = enabled and bool(forensics_cfg.get("sort_enabled", False))
-    want_meta = sort_enabled and bool(forensics_cfg.get("jpeg_metadata_enabled", True))
-    want_hash = sort_enabled and bool(forensics_cfg.get("sha256_enabled", True))
+    want_meta = sort_enabled and bool(
+        forensics_cfg.get("jpeg_metadata_enabled",
+                          forensics_cfg.get("embed_container_metadata", True))
+    )
+    want_hash = sort_enabled and bool(
+        forensics_cfg.get("sha256_snapshot_enabled",
+                          forensics_cfg.get("sha256_enabled", True))
+    )
     want_watermark = bool(fcfg is not None and fcfg.watermark_enabled)
 
     try:
@@ -913,13 +1200,24 @@ def write_sorted_image(
         except Exception:
             src_sha = ""
 
+    src_exif = _read_source_exif(src_path)
+    dm = dict(detection_meta or {})
+    if img_bgr is not None and hasattr(img_bgr, "shape"):
+        dm.setdefault("snapshot_dimensions", f"{img_bgr.shape[1]}x{img_bgr.shape[0]}")
+    if backend_name:
+        dm.setdefault("device", "AUTO")
+        dm.setdefault("precision", "fp16" if "fp16" in model_path.lower() else "unknown")
+
     meta = _build_sort_meta(
         src_path, dest_path, categories, stamp, tz_spec, origin,
         backend_name, model_path, src_creation_time,
+        src_exif=src_exif,
+        detection_meta=dm,
     )
 
     watermarked = False
     metadata_embedded = False
+    metadata_error: str | None = None
 
     if want_watermark and img_bgr is not None:
         try:
@@ -944,7 +1242,10 @@ def write_sorted_image(
     if want_meta and Path(dest_path).suffix.lower() in JPEG_EXTENSIONS:
         try:
             raw_bytes = Path(dest_path).read_bytes()
-            injected = _inject_jpeg_metadata(raw_bytes, meta)
+            injected, err = _inject_jpeg_metadata(raw_bytes, meta, source_path=src_path)
+            if err:
+                metadata_error = err
+                print(f"\n[metadata-warn] {dest_path}: {err}", file=sys.stderr)
             if injected != raw_bytes:
                 tmp = dest_path + ".meta.tmp"
                 with open(tmp, "wb") as f:
@@ -952,6 +1253,7 @@ def write_sorted_image(
                 os.replace(tmp, dest_path)
                 metadata_embedded = True
         except Exception as exc:
+            metadata_error = f"{type(exc).__name__}: {exc}"
             print(f"\n[metadata-warn] {dest_path}: {exc}", file=sys.stderr)
             try:
                 if os.path.exists(dest_path + ".meta.tmp"):
@@ -972,8 +1274,10 @@ def write_sorted_image(
         "dest_sha256": dest_sha,
         "watermarked": watermarked,
         "metadata_embedded": metadata_embedded,
+        "metadata_error": metadata_error,
         "stamp": stamp,
         "src_creation_time": src_creation_time,
+        "src_exif": src_exif,
     }
 
 
@@ -1231,22 +1535,22 @@ def main() -> int:
                     )
                     final_dest = result["dest_path"]
                     if forensic_enabled:
-                        _append_csv(
-                            ledger_path, LEDGER_FIELDS,
-                            {
-                                "timestamp": result["stamp"],
-                                "source_path": img_path,
-                                "dest_path": final_dest,
-                                "categories": ",".join(categories),
-                                "source_sha256": result["src_sha256"],
-                                "dest_sha256": result["dest_sha256"],
-                                "watermarked": result["watermarked"],
-                                "metadata_embedded": result["metadata_embedded"],
-                                "backend": backend_name,
-                                "model": model_path,
-                                "source_creation_time": result["src_creation_time"],
-                            },
-                        )
+                        ledger_row = {
+                            "timestamp": result["stamp"],
+                            "source_path": img_path,
+                            "dest_path": final_dest,
+                            "categories": ",".join(categories),
+                            "source_sha256": result["src_sha256"],
+                            "dest_sha256": result["dest_sha256"],
+                            "watermarked": result["watermarked"],
+                            "metadata_embedded": result["metadata_embedded"],
+                            "backend": backend_name,
+                            "model": model_path,
+                            "source_creation_time": result["src_creation_time"],
+                        }
+                        if result.get("metadata_error"):
+                            ledger_row["metadata_error"] = result["metadata_error"]
+                        _append_csv(ledger_path, LEDGER_FIELDS, ledger_row)
                         if bool(forensics_cfg.get("write_sidecar", True)):
                             manifest_records.append({
                                 "timestamp": result["stamp"],
