@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
 """
-Bipod Video — Take Off Every Zig
+Bipod Video — Standalone (no bipod_forensic dependency)
 
 Architecture:
   - Supervisor process owns CLI, job scheduling, pause/resume, CSV output.
   - One persistent inference process owns the selected detector/model.
   - One isolated worker process handles each video; tracker state never crosses videos.
   - Workers request inference over bounded multiprocessing queues.
-
-The default is deliberately one video worker. Increase concurrency only after
-measuring memory use and confirming the backend/runtime supports it.
-
-This is not a video recovery tool. For that, please use a dedicated video recovery tool.
 """
 
 from __future__ import annotations
@@ -19,14 +14,19 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import csv
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import getpass
 import hashlib
+from io import BytesIO
 import json
 import multiprocessing as mp
 import os
 from pathlib import Path
+import platform
 import queue
 import re
+import socket
 import sys
 import threading
 import time
@@ -35,21 +35,14 @@ import traceback
 import av
 import cv2
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 import supervision as sv
 from tqdm import tqdm
 
-from bipod_forensic import (
-    ForensicConfig,
-    build_snapshot_provenance,
-    build_video_provenance,
-    collect_processor_context,
-    export_forensic_snapshot,
-    extract_model_settings_from_config,
-    introspect_detector_metadata,
-    load_bipod_config,
-    make_event_id,
-    write_jpeg_sidecar,
-)
+try:
+    import yaml
+except ImportError:  # pragma: no cover
+    yaml = None  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -114,6 +107,430 @@ SUMMARY_FIELDS = [
 ]
 
 
+@dataclass
+class ForensicConfig:
+    enabled: bool = True
+    videos_enabled: bool = True
+    snapshots_enabled: bool = True
+    watermark_enabled: bool = False
+    watermark_position: str = "bottom_left"
+    watermark_compact: str | bool = "auto"
+    watermark_transparency: float = 0.85
+    jpeg_quality: int = 90
+    jpeg_metadata_enabled: bool = True
+    processor_metadata_enabled: bool = True
+    snapshot_hash_enabled: bool = True
+    source_video_hash_enabled: bool = False
+    write_sidecar: bool = True
+    origin: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class VideoProvenance:
+    source_creation_time: str = ""
+    source_creation_time_utc: str = ""
+    source_creation_source: str = "filesystem"
+    source_video_sha256: str = ""
+    extra: dict[str, object] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "source_creation_time": self.source_creation_time,
+            "source_creation_time_utc": self.source_creation_time_utc,
+            "source_creation_source": self.source_creation_source,
+            "source_video_sha256": self.source_video_sha256,
+            **self.extra,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Built-in config, provenance, snapshot & sidecar helpers
+# ---------------------------------------------------------------------------
+
+def _sha256_file(path: str | Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_bipod_config(config_arg: str | None) -> tuple[dict, ForensicConfig, Path | None]:
+    candidates: list[Path] = []
+    if config_arg and str(config_arg).strip():
+        p = Path(os.path.expandvars(str(config_arg))).expanduser()
+        candidates.append(p if p.is_absolute() else (Path.cwd() / p))
+    else:
+        for name in ("config.yaml", "bipod-config.yaml"):
+            p1 = Path.cwd() / name
+            p2 = Path(__file__).resolve().parent / name
+            candidates.extend([p1, p2])
+
+    cfg_path: Path | None = None
+    for cand in candidates:
+        if cand.is_file():
+            cfg_path = cand.resolve()
+            break
+
+    if config_arg and str(config_arg).strip() and cfg_path is None:
+        raise FileNotFoundError(f"Config file not found: {config_arg}")
+
+    if cfg_path is None:
+        return {}, ForensicConfig(), None
+
+    if yaml is None:
+        raise RuntimeError("PyYAML is required to read YAML config files (pip install PyYAML)")
+
+    with cfg_path.open("r", encoding="utf-8") as f:
+        raw = yaml.safe_load(f) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid YAML config root in {cfg_path}")
+
+    fblock = raw.get("forensics") if isinstance(raw.get("forensics"), dict) else {}
+    sha_block = fblock.get("sha256") if isinstance(fblock.get("sha256"), dict) else {}
+    origin_block = fblock.get("origin") if isinstance(fblock.get("origin"), dict) else {}
+
+    fcfg = ForensicConfig(
+        enabled=bool(fblock.get("enabled", True)),
+        videos_enabled=bool(fblock.get("videos_enabled", True)),
+        snapshots_enabled=bool(fblock.get("snapshots_enabled", True)),
+        watermark_enabled=bool(fblock.get("watermark_enabled", False)),
+        watermark_position=str(fblock.get("watermark_position", "bottom_left")),
+        watermark_compact=fblock.get("watermark_compact", "auto"),
+        watermark_transparency=float(fblock.get("watermark_transparency", 0.85)),
+        jpeg_quality=int(fblock.get("jpeg_quality", 90)),
+        jpeg_metadata_enabled=bool(fblock.get("jpeg_metadata_enabled", True)),
+        processor_metadata_enabled=True,
+        snapshot_hash_enabled=bool(
+            fblock.get("sha256_snapshot_enabled", sha_block.get("snapshot_hash_enabled", True))
+        ),
+        source_video_hash_enabled=bool(
+            sha_block.get("source_video_hash_enabled", False)
+        ),
+        write_sidecar=bool(fblock.get("write_sidecar", True)),
+        origin={
+            k: str(v).strip()
+            for k, v in origin_block.items()
+            if isinstance(v, str) and v.strip()
+        },
+    )
+    return raw, fcfg, cfg_path
+
+
+def extract_model_settings_from_config(raw_cfg: dict) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not isinstance(raw_cfg, dict):
+        return out
+    det = raw_cfg.get("detection") if isinstance(raw_cfg.get("detection"), dict) else {}
+    model_val = det.get("model", raw_cfg.get("model"))
+    if isinstance(model_val, dict):
+        for key in ("path", "file", "weights", "name"):
+            if isinstance(model_val.get(key), str) and model_val[key].strip():
+                out["model"] = model_val[key].strip()
+                break
+        if isinstance(model_val.get("backend"), str) and model_val["backend"].strip():
+            out["backend"] = model_val["backend"].strip().lower()
+        if isinstance(model_val.get("device"), str) and model_val["device"].strip():
+            out["device"] = model_val["device"].strip()
+    elif isinstance(model_val, str) and model_val.strip():
+        out["model"] = model_val.strip()
+
+    if "backend" not in out and isinstance(det.get("backend"), str) and det["backend"].strip():
+        out["backend"] = det["backend"].strip().lower()
+    if "device" not in out and isinstance(det.get("device"), str) and det["device"].strip():
+        out["device"] = det["device"].strip()
+    return out
+
+
+def introspect_detector_metadata(detector, backend_name: str, model_path: str, tile_size: int) -> dict:
+    ext = Path(model_path).suffix.lower()
+    precision = "int8" if "int8" in Path(model_path).name.lower() else (
+        "fp16" if "fp16" in Path(model_path).name.lower() else ext.lstrip(".") or "unknown"
+    )
+    return {
+        "backend": backend_name,
+        "model": os.path.basename(model_path),
+        "precision": precision,
+        "model_input_size": f"{tile_size}x{tile_size}",
+        "detector_class": type(detector).__name__ if detector is not None else "",
+    }
+
+
+def collect_processor_context(
+    backend_name: str,
+    model_path: str,
+    device: str | None = None,
+    tile_size: int | None = None,
+    max_edge: int | None = None,
+    mode: str | None = None,
+    model_info: dict | None = None,
+) -> dict[str, str]:
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = os.environ.get("USER", "")
+    now_local = datetime.now().astimezone()
+    info = model_info or {}
+    return {
+        "processor_hostname": socket.gethostname(),
+        "processor_fqdn": socket.getfqdn(),
+        "processor_username": user,
+        "processor_system": platform.system(),
+        "processor_release": platform.release(),
+        "processor_machine": platform.machine(),
+        "processor_python": platform.python_version(),
+        "processing_timezone": str(now_local.tzinfo or ""),
+        "backend": info.get("backend", backend_name),
+        "device": str(device or DEFAULT_DEVICE),
+        "model": info.get("model", os.path.basename(model_path)),
+        "precision": str(info.get("precision", "unknown")),
+        "model_input_size": str(info.get("model_input_size", f"{tile_size}x{tile_size}" if tile_size else "unknown")),
+        "mode": str(mode or ""),
+        "max_edge": str(max_edge or ""),
+    }
+
+
+def make_event_id(prefix: str, track_id: int, class_name: str) -> str:
+    raw = f"{prefix}:{track_id}:{class_name}:{time.monotonic_ns()}"
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+    return f"evt_{safe_component(prefix, 32)}_t{track_id}_{digest}"
+
+
+def build_video_provenance(
+    container,
+    stream,
+    video_path: str,
+    video_rel: str,
+    duration_sec: float | None,
+    hash_source_video: bool = False,
+) -> VideoProvenance:
+    creation_dt: datetime | None = None
+    source = "filesystem"
+
+    meta_tags = getattr(container, "metadata", None) or {}
+    stream_tags = getattr(stream, "metadata", None) or {}
+    raw_ts = (
+        meta_tags.get("creation_time")
+        or stream_tags.get("creation_time")
+        or ""
+    )
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        try:
+            creation_dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+            if creation_dt.tzinfo is None:
+                creation_dt = creation_dt.replace(tzinfo=timezone.utc)
+            source = "container_metadata"
+        except Exception:
+            creation_dt = None
+
+    if creation_dt is None:
+        try:
+            mtime = os.path.getmtime(video_path)
+            creation_dt = datetime.fromtimestamp(mtime).astimezone()
+            source = "filesystem_mtime"
+        except Exception:
+            creation_dt = datetime.now().astimezone()
+
+    local_dt = creation_dt.astimezone()
+    utc_dt = creation_dt.astimezone(timezone.utc)
+    video_sha = _sha256_file(video_path) if hash_source_video else ""
+
+    return VideoProvenance(
+        source_creation_time=local_dt.isoformat(timespec="seconds"),
+        source_creation_time_utc=utc_dt.isoformat(timespec="seconds"),
+        source_creation_source=source,
+        source_video_sha256=video_sha,
+        extra={
+            "video_path": video_path,
+            "video_rel": video_rel,
+            "duration_sec": round(duration_sec, 3) if duration_sec is not None else None,
+        },
+    )
+
+
+def build_snapshot_provenance(
+    event_id: str,
+    video_prov: VideoProvenance,
+    processor_ctx: dict[str, str],
+    detection_class: str,
+    track_id: int,
+    confidence: float,
+    detection_timestamp_sec: float,
+    snapshot_shape: tuple[int, ...],
+) -> dict[str, object]:
+    now_local = datetime.now().astimezone()
+    h, w = snapshot_shape[:2] if len(snapshot_shape) >= 2 else (0, 0)
+    return {
+        "event_id": event_id,
+        "source_creation_time": video_prov.source_creation_time,
+        "source_creation_time_utc": video_prov.source_creation_time_utc,
+        "source_creation_source": video_prov.source_creation_source,
+        "source_video_sha256": video_prov.source_video_sha256,
+        "detection_class": detection_class,
+        "track_id": track_id,
+        "confidence": round(float(confidence), 4),
+        "detection_timestamp_sec": round(float(detection_timestamp_sec), 2),
+        "detection_timestamp": f"{float(detection_timestamp_sec):.2f}s",
+        "processing_timestamp": now_local.isoformat(timespec="seconds"),
+        "processing_timezone": processor_ctx.get("processing_timezone", str(now_local.tzinfo or "")),
+        "snapshot_dimensions": f"{w}x{h}",
+        "snapshot_sha256": "",
+        "backend": processor_ctx.get("backend", ""),
+        "model": processor_ctx.get("model", ""),
+        "precision": processor_ctx.get("precision", ""),
+        "model_input_size": processor_ctx.get("model_input_size", ""),
+        "processor_hostname": processor_ctx.get("processor_hostname", ""),
+        "processor_username": processor_ctx.get("processor_username", ""),
+        "processor_system": processor_ctx.get("processor_system", ""),
+    }
+
+
+def _render_snapshot_watermark(
+    crop_bgr: np.ndarray,
+    provenance: dict[str, object],
+    config: ForensicConfig,
+) -> np.ndarray:
+    alpha = max(0.0, min(1.0, float(config.watermark_transparency)))
+    if alpha <= 0.0 or crop_bgr is None or crop_bgr.size == 0:
+        return crop_bgr
+
+    h, w = crop_bgr.shape[:2]
+    if config.watermark_compact == "auto":
+        compact = min(w, h) < 240
+    else:
+        compact = bool(config.watermark_compact)
+
+    cls_name = str(provenance.get("detection_class", ""))
+    conf_val = provenance.get("confidence", "")
+    ts_val = provenance.get("detection_timestamp", "")
+    tid_val = provenance.get("track_id", "")
+
+    if compact:
+        lines = [f"{cls_name} t{tid_val} ({conf_val})", f"@ {ts_val}"]
+    else:
+        lines = [
+            f"Bipod | {cls_name} (t{tid_val}) conf={conf_val}",
+            f"t={ts_val} | {provenance.get('event_id', '')}",
+        ]
+    lines = [ln.strip() for ln in lines if ln.strip()]
+    if not lines:
+        return crop_bgr
+
+    rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+    pil_img = Image.fromarray(rgb)
+    overlay = Image.new("RGBA", pil_img.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font = ImageFont.load_default()
+
+    pad_x, pad_y, gap = 6, 4, 2
+    items = []
+    max_w = 0
+    total_h = 0
+    for ln in lines:
+        bbox = draw.textbbox((0, 0), ln, font=font)
+        lw = max(1, bbox[2] - bbox[0])
+        lh = max(10, bbox[3] - bbox[1])
+        items.append((ln, lw, lh))
+        max_w = max(max_w, lw)
+        total_h += lh
+    total_h += gap * max(0, len(items) - 1)
+
+    box_w = min(max(1, w - 4), max_w + pad_x * 2)
+    box_h = min(max(1, h - 4), total_h + pad_y * 2)
+    margin = 4
+
+    pos = (config.watermark_position or "bottom_left").lower()
+    if pos == "top_left":
+        x0, y0 = margin, margin
+    elif pos == "top_right":
+        x0, y0 = max(margin, w - box_w - margin), margin
+    elif pos == "bottom_right":
+        x0, y0 = max(margin, w - box_w - margin), max(margin, h - box_h - margin)
+    else:
+        x0, y0 = margin, max(margin, h - box_h - margin)
+
+    draw.rectangle(
+        [x0, y0, min(w, x0 + box_w), min(h, y0 + box_h)],
+        fill=(15, 18, 22, int(round(alpha * 190))),
+    )
+    cur_y = y0 + pad_y
+    for ln, _lw, lh in items:
+        if cur_y + lh > y0 + box_h:
+            break
+        draw.text((x0 + pad_x, cur_y), ln, fill=(245, 248, 250, 255), font=font)
+        cur_y += lh + gap
+
+    out = Image.alpha_composite(pil_img.convert("RGBA"), overlay).convert("RGB")
+    return cv2.cvtColor(np.array(out), cv2.COLOR_RGB2BGR)
+
+
+def export_forensic_snapshot(
+    snapshot_dir: str,
+    filename: str,
+    crop_bgr: np.ndarray,
+    provenance: dict[str, object],
+    config: ForensicConfig,
+    subject_box_in_crop=None,
+    logger=None,
+) -> tuple[bool, str, dict[str, object]]:
+    out_img = crop_bgr
+    if config.watermark_enabled:
+        out_img = _render_snapshot_watermark(crop_bgr, provenance, config)
+
+    out_path = Path(snapshot_dir) / filename
+    tmp_path = Path(snapshot_dir) / f".{filename}.tmp"
+    quality = max(1, min(100, int(config.jpeg_quality)))
+
+    ok, buf = cv2.imencode(".jpg", out_img, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not ok:
+        if logger:
+            logger(f"[WARNING] Failed to encode snapshot {out_path}")
+        return False, "", provenance
+
+    jpeg_bytes = buf.tobytes()
+    if config.jpeg_metadata_enabled:
+        try:
+            desc = json.dumps(provenance, ensure_ascii=False, separators=(",", ":"))
+            with Image.open(BytesIO(jpeg_bytes)) as im:
+                exif = im.getexif()
+                exif[270] = desc[:60000]
+                exif[305] = f"Bipod ({provenance.get('backend', '')})"
+                bio = BytesIO()
+                im.save(bio, format="JPEG", quality="keep", exif=exif.tobytes())
+                jpeg_bytes = bio.getvalue()
+        except Exception as exc:
+            if logger:
+                logger(f"[WARNING] Snapshot EXIF write skipped for {filename}: {exc}")
+
+    tmp_path.write_bytes(jpeg_bytes)
+    os.replace(tmp_path, out_path)
+
+    snap_sha = _sha256_file(out_path) if config.snapshot_hash_enabled else ""
+    h, w = out_img.shape[:2] if len(out_img.shape) >= 2 else (0, 0)
+    updated_prov = dict(provenance)
+    updated_prov["snapshot_sha256"] = snap_sha
+    updated_prov["snapshot_dimensions"] = f"{w}x{h}"
+    return True, snap_sha, updated_prov
+
+
+def write_jpeg_sidecar(
+    jpeg_path: str,
+    provenance: dict[str, object],
+    extra_fields: dict[str, object] | None = None,
+    logger=None,
+) -> None:
+    try:
+        sidecar_path = Path(f"{jpeg_path}.json")
+        payload = {
+            **provenance,
+            **(extra_fields or {}),
+        }
+        sidecar_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:
+        if logger:
+            logger(f"[WARNING] Failed writing sidecar for {jpeg_path}: {exc}")
+
+
 # ---------------------------------------------------------------------------
 # CLI and basic helpers
 # ---------------------------------------------------------------------------
@@ -147,7 +564,6 @@ def parse_args():
     p.add_argument("--max-file-gb", type=float, default=20.0)
     p.add_argument("--max-duration-hours", type=float, default=24.0)
 
-    # Toggleable watermark & optional source-video hash CLI overrides
     wm_group = p.add_mutually_exclusive_group()
     wm_group.add_argument("--watermark", dest="watermark", action="store_true",
                           help="Enable visible forensic watermark on exported snapshots")
@@ -180,17 +596,13 @@ def extract_priority_rank(raw_cfg: dict) -> tuple[dict[str, int], set[str]]:
     return PRIORITY_RANK, ALLOWED_CLASSES
 
 
-def extract_date_folder(video_prov) -> str:
+def extract_date_folder(video_prov: VideoProvenance) -> str:
     ts = getattr(video_prov, "source_creation_time", "") or ""
     m = re.match(r"^(\d{4}-\d{2}-\d{2})", ts.strip())
     return m.group(1) if m else "unknown_date"
 
 
 def resolve_runtime_config(args) -> tuple[ForensicConfig, str | None, Path | None, dict[str, int], set[str]]:
-    """
-    Merge config.yaml with CLI flags (CLI takes precedence when explicitly supplied).
-    Full JPEG EXIF/XMP metadata and processor provenance remain unconditionally enabled.
-    """
     raw_cfg, forensic_cfg, cfg_path = load_bipod_config(args.config)
     cfg_model = extract_model_settings_from_config(raw_cfg)
     priority_rank, allowed_classes = extract_priority_rank(raw_cfg)
@@ -215,7 +627,6 @@ def resolve_runtime_config(args) -> tuple[ForensicConfig, str | None, Path | Non
     if args.hash_source_video:
         forensic_cfg.source_video_hash_enabled = True
 
-    # Enforce unconditional full metadata
     forensic_cfg.jpeg_metadata_enabled = True
     forensic_cfg.processor_metadata_enabled = True
     return forensic_cfg, resolved_model, cfg_path, priority_rank, allowed_classes
@@ -239,7 +650,6 @@ def pick_primary(names: set[str], priority_rank: dict[str, int] = PRIORITY_RANK)
 def safe_component(value: str, max_len: int = 100) -> str:
     value = re.sub(r"[^A-Za-z0-9_+-]+", "_", value).strip("_+")
     return (value or "unknown")[:max_len]
-
 
 
 def unique_video_prefix(video_rel: str) -> str:
@@ -564,11 +974,7 @@ def video_worker(
     priority_rank: dict[str, int],
     request_q, response_q, resume_event, stop_event, result_q, heartbeat_q,
 ):
-    """
-    Owns all decoding and tracking state for one video.
-    Forensic watermarking, metadata embedding, and snapshot SHA-256 calculation
-    run exclusively when a new peak-confidence snapshot crop is exported.
-    """
+    """Owns all decoding and tracking state for one video."""
     try:
         validate_video_file(video_path, args)
         client = InferenceClient(request_q, response_q, args.inference_timeout)
@@ -720,7 +1126,6 @@ def video_worker(
                             "best_subj_box": subj_in_crop,
                         }
 
-
                 frame_idx += 1
                 heartbeat_q.put(time.monotonic())
 
@@ -764,7 +1169,7 @@ def video_worker(
                 detection_timestamp_sec=track["snapshot_timestamp"],
                 snapshot_shape=crop.shape,
             )
-            saved_ok, snap_sha256, final_prov = export_forensic_snapshot(
+            saved_ok, _snap_sha256, final_prov = export_forensic_snapshot(
                 snapshot_dir=target_snap_dir,
                 filename=snap_name,
                 crop_bgr=crop,
@@ -792,7 +1197,6 @@ def video_worker(
                         },
                         logger=_worker_log,
                     )
-
 
         for tid, track in tracks.items():
             prov = track.get("provenance") or {}
@@ -889,7 +1293,6 @@ def scan_videos(source_dir, output_root):
             ):
                 videos.append(path)
     return sorted(videos)
-
 
 
 def main():
@@ -1263,8 +1666,6 @@ if __name__ == "__main__":
     try:
         _mp.set_start_method("spawn" if __import__("os").name == "nt" else None, force=False)
     except RuntimeError:
-        # Already set — spawn child re-entry, freeze_support, or a test harness.
-        # Harmless; freeze_support() below is still required for PyInstaller.
         pass
     _mp.freeze_support()
     sys.exit(main())

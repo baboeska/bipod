@@ -1,17 +1,11 @@
 #!/usr/bin/env python3
 """
-Unified Bipod Image Batch Sorter (`bipod-image.py`)
+Unified Bipod Image Batch Sorter (`bipod-image.py`) - Standalone (no bipod_forensic dependency)
 
 Batch-sorts images into folders based on object detections across:
   - rtx  : NVIDIA TensorRT + RF-DETR
   - ov   : OpenVINO + YOLO (CPU / GPU / NPU / AUTO)
   - rknn : Rockchip RKNN NPU + YOLO models
-
-Forensic features (per `forensics:` block in bipod-config.yaml):
-  - Optional visible watermark on sorted output (re-encode; quality configurable)
-  - Lossless JPEG EXIF+XMP metadata injection (zero recompression when watermark off)
-  - Per-file SHA-256 of source and output, written to sorted_ledger.csv
-  - Per-run JSON manifest (timestamped, prior runs preserved)
 """
 
 from __future__ import annotations
@@ -20,18 +14,22 @@ import argparse
 from collections import Counter
 import csv
 from datetime import datetime, timedelta, timezone
+import getpass
 import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
+import socket
 import sys
 import time
 from zoneinfo import ZoneInfo
 
 import cv2
-from PIL import Image, UnidentifiedImageError
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 import supervision as sv
 from tqdm import tqdm
 
@@ -40,10 +38,6 @@ try:
 except ImportError:  # pragma: no cover
     yaml = None  # type: ignore[assignment]
 
-try:
-    import bipod_forensic as fmod
-except ImportError:  # pragma: no cover
-    fmod = None  # type: ignore[assignment]
 
 # --- DEFAULT CONFIGURATION ---
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -77,6 +71,34 @@ IMAGE_EXTENSIONS: set[str] = {
 JPEG_EXTENSIONS: set[str] = {".jpg", ".jpeg"}
 
 Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_PIXELS * 2
+
+
+class StandaloneForensicConfig:
+    """Self-contained forensic settings replacing bipod_forensic.ForensicConfig."""
+
+    def __init__(
+        self,
+        watermark_enabled: bool = False,
+        watermark_position: str = "bottom_left",
+        watermark_compact: str | bool = "auto",
+        watermark_transparency: float = 0.85,
+        jpeg_quality: int = 92,
+        jpeg_metadata_enabled: bool = True,
+        processor_metadata_enabled: bool = True,
+        snapshot_hash_enabled: bool = True,
+        source_video_hash_enabled: bool = False,
+        write_sidecar: bool = True,
+    ) -> None:
+        self.watermark_enabled = bool(watermark_enabled)
+        self.watermark_position = str(watermark_position or "bottom_left")
+        self.watermark_compact = watermark_compact
+        self.watermark_transparency = max(0.0, min(1.0, float(watermark_transparency)))
+        self.jpeg_quality = max(1, min(100, int(jpeg_quality)))
+        self.jpeg_metadata_enabled = bool(jpeg_metadata_enabled)
+        self.processor_metadata_enabled = bool(processor_metadata_enabled)
+        self.snapshot_hash_enabled = bool(snapshot_hash_enabled)
+        self.source_video_hash_enabled = bool(source_video_hash_enabled)
+        self.write_sidecar = bool(write_sidecar)
 
 
 # ---------------------------------------------------------------------------
@@ -130,8 +152,12 @@ def _section(data: dict, name: str) -> dict:
 
 
 def _extract_priority_list(data: dict) -> list[str] | None:
-    sections = [data, _section(data, "detection"), _section(data, "sorting"),
-                _section(data, "recording")]
+    sections = [
+        data,
+        _section(data, "detection"),
+        _section(data, "sorting"),
+        _section(data, "recording"),
+    ]
     for sec in sections:
         for key in ("priority", "class_priority", "priorities"):
             val = sec.get(key)
@@ -167,22 +193,12 @@ def _extract_int_setting(data: dict, keys: tuple[str, ...]) -> int | None:
     return None
 
 
-def _extract_str_setting(data: dict, keys: tuple[str, ...]) -> str | None:
-    sections = [_section(data, "detection"), data]
-    for sec in sections:
-        for key in keys:
-            val = sec.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    return None
-
-
 def load_config_settings(config_arg: str | None) -> dict:
     """Load model, backend, confidence, tile_size, class filters, timezone, priority, and forensics."""
     result = {
         "model_path": None,
-        "backend": None,          # NEW: detection.backend is now read
-        "device": None,           # NEW: detection.device is now read
+        "backend": None,
+        "device": None,
         "config_path": None,
         "priority": None,
         "multi_mode": None,
@@ -244,7 +260,6 @@ def load_config_settings(config_arg: str | None) -> dict:
 
         raw_model = det.get("model")
         if raw_model is not None and str(raw_model).strip() != "":
-            # model can be a string OR {path:, backend:, device:}
             if isinstance(raw_model, dict):
                 model_str = None
                 for key in ("path", "file", "weights", "name"):
@@ -264,7 +279,6 @@ def load_config_settings(config_arg: str | None) -> dict:
                 model_p = (model_p if model_p.is_absolute() else (cfg_path.parent / model_p)).resolve()
                 result["model_path"] = str(model_p)
 
-        # NEW: read detection.backend / detection.device explicitly
         if not result["backend"]:
             raw_backend = det.get("backend")
             if isinstance(raw_backend, str) and raw_backend.strip():
@@ -279,50 +293,20 @@ def load_config_settings(config_arg: str | None) -> dict:
     return result
 
 
-# ---------------------------------------------------------------------------
-# Forensic config bridge (bipod-image forensics: block -> ForensicConfig)
-# ---------------------------------------------------------------------------
-
-def build_forensic_config(forensics_cfg: dict):
-    """
-    Bridge bipod-image.py's `forensics:` block to bipod_forensic.ForensicConfig.
-
-    Recognised keys (all optional, sensible defaults):
-      enabled                : master switch (default: False)
-      sort_enabled           : enable forensic sort stamp (default: False)
-      watermark_enabled      : visible watermark (default: False)
-      watermark_position     : bottom_left | bottom_right | top_left | top_right
-      watermark_compact      : auto | true | false
-      watermark_transparency : 0.0 = box not printed, 1.0 = solid (default 0.85)
-      jpeg_quality           : 50 - 100 (default 92)
-      jpeg_metadata_enabled  : embed EXIF+XMP into JPEGs (default: True)
-      sha256_enabled         : hash each output (default: True)
-      write_sidecar          : write manifest JSON (default: True)
-      origin                 : free-form dict stored in XMP + manifest
-    """
-    if fmod is None or fmod.ForensicConfig is None:
-        return None
-
-    raw = {
-        "forensic": {
-            "watermark_enabled": bool(forensics_cfg.get("watermark_enabled", False)),
-            "watermark_position": forensics_cfg.get("watermark_position", "bottom_left"),
-            "watermark_compact": forensics_cfg.get("watermark_compact", "auto"),
-            "watermark_transparency": float(
-                forensics_cfg.get("watermark_transparency", 0.85)
-            ),
-            "jpeg_quality": int(forensics_cfg.get("jpeg_quality", 92)),
-            "sha256": {
-                "snapshot_hash_enabled": bool(forensics_cfg.get("sha256_enabled", True)),
-                "source_video_hash_enabled": False,
-            },
-        }
-    }
-    try:
-        return fmod.ForensicConfig.from_dict(raw)
-    except Exception as exc:
-        print(f"[forensics-warn] invalid config: {exc}", file=sys.stderr)
-        return fmod.ForensicConfig()
+def build_forensic_config(forensics_cfg: dict) -> StandaloneForensicConfig:
+    """Build a standalone forensic configuration from `forensics:`."""
+    return StandaloneForensicConfig(
+        watermark_enabled=bool(forensics_cfg.get("watermark_enabled", False)),
+        watermark_position=forensics_cfg.get("watermark_position", "bottom_left"),
+        watermark_compact=forensics_cfg.get("watermark_compact", "auto"),
+        watermark_transparency=float(forensics_cfg.get("watermark_transparency", 0.85)),
+        jpeg_quality=int(forensics_cfg.get("jpeg_quality", 92)),
+        jpeg_metadata_enabled=bool(forensics_cfg.get("jpeg_metadata_enabled", True)),
+        processor_metadata_enabled=True,
+        snapshot_hash_enabled=bool(forensics_cfg.get("sha256_enabled", True)),
+        source_video_hash_enabled=False,
+        write_sidecar=bool(forensics_cfg.get("write_sidecar", True)),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +437,7 @@ def resolve_rtx_engine(model_path: str) -> str:
         f"Set detection.model to one of them."
     )
 
+
 def build_backend(backend_name: str, model_path: str, args):
     if backend_name == "rtx":
         from backends.rtx_rfdetr import RtxRfdetrBackend
@@ -462,7 +447,6 @@ def build_backend(backend_name: str, model_path: str, args):
         return OvYoloBackend(model_path=model_path, device=args.device)
     if backend_name == "rknn":
         from backends.rknn_yolo import RknnYoloBackend
-        # Defensive: never pass None for input_size.
         input_size = int(getattr(args, "tile_size", None) or DEFAULT_TILE_SIZE)
         return RknnYoloBackend(model_path=model_path, input_size=input_size)
     if backend_name == "vulkan":
@@ -588,6 +572,7 @@ LEDGER_FIELDS = [
     "backend", "model", "source_creation_time",
 ]
 
+
 def _append_csv(path: str, fields: list[str], row: dict) -> None:
     p = Path(path)
     is_new = not p.exists() or p.stat().st_size == 0
@@ -600,10 +585,16 @@ def _append_csv(path: str, fields: list[str], row: dict) -> None:
 
 
 def log_failure(log_path: str, stage: str, img_path: str, reason: str, tz_spec: str | None = None) -> None:
-    _append_csv(log_path,
-                ["timestamp", "stage", "path", "reason"],
-                {"timestamp": _now_stamped(tz_spec).isoformat(timespec="seconds"),
-                 "stage": stage, "path": str(img_path), "reason": reason})
+    _append_csv(
+        log_path,
+        ["timestamp", "stage", "path", "reason"],
+        {
+            "timestamp": _now_stamped(tz_spec).isoformat(timespec="seconds"),
+            "stage": stage,
+            "path": str(img_path),
+            "reason": reason,
+        },
+    )
 
 
 def safe_log_failure(log_path: str, stage: str, img_path: str, reason: str, tz_spec: str | None = None) -> None:
@@ -717,19 +708,40 @@ def run_detection_pipeline(
 
 
 # ---------------------------------------------------------------------------
-# Forensic sort stamp (watermark + metadata + hash)
+# Standalone watermark, JPEG metadata & provenance helpers
 # ---------------------------------------------------------------------------
+
+def _collect_origin_context(forensics_cfg: dict) -> dict:
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = os.environ.get("USER", "")
+    ctx: dict = {
+        "hostname": socket.gethostname(),
+        "fqdn": socket.getfqdn(),
+        "username": user,
+        "system": platform.system(),
+        "release": platform.release(),
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+    }
+    origin = forensics_cfg.get("origin") if isinstance(forensics_cfg.get("origin"), dict) else {}
+    for key in ("site", "operator", "location"):
+        val = origin.get(key)
+        if isinstance(val, str) and val.strip():
+            ctx[f"origin_{key}"] = val.strip()
+    return ctx
+
 
 def _build_sort_meta(
     src_path: str, dest_path: str, categories: list[str],
     stamp: str, tz_spec: str | None, origin: dict,
     backend: str, model: str, src_creation_time: str,
 ) -> dict:
-    """Build a metadata dict accepted by fmod.inject_jpeg_metadata_bytes()."""
     return {
-        "software": getattr(fmod, "BIPOD_SOFTWARE_NAME", "Bipod") if fmod else "Bipod",
-        "brand": getattr(fmod, "BIPOD_BRAND_NAME", "Bipod") if fmod else "Bipod",
-        "software_version": getattr(fmod, "BIPOD_VIDEO_VERSION", "unknown") if fmod else "unknown",
+        "software": "Bipod",
+        "brand": "Bipod",
+        "software_version": "standalone",
         "event_id": "",
         "source_filename": os.path.basename(src_path),
         "source_relpath": src_path,
@@ -758,10 +770,108 @@ def _build_sort_meta(
         "processor_release": origin.get("release", ""),
         "processor_machine": origin.get("machine", ""),
         "processor_python": origin.get("python", ""),
-        "origin_site":     origin.get("origin_site", ""),
+        "origin_site": origin.get("origin_site", ""),
         "origin_operator": origin.get("origin_operator", ""),
         "origin_location": origin.get("origin_location", ""),
     }
+
+
+def _apply_watermark_bgr(img_bgr: np.ndarray, meta: dict, fcfg: StandaloneForensicConfig) -> np.ndarray:
+    """Render a clean corner stamp onto a BGR image without external modules."""
+    alpha = fcfg.watermark_transparency
+    if alpha <= 0.0 or img_bgr is None or img_bgr.size == 0:
+        return img_bgr
+
+    h, w = img_bgr.shape[:2]
+    compact_mode = fcfg.watermark_compact
+    if compact_mode == "auto":
+        is_compact = min(w, h) < 480
+    else:
+        is_compact = bool(compact_mode)
+
+    cls_str = meta.get("detection_class") or "unknown"
+    stamp_str = meta.get("processing_timestamp") or ""
+    if is_compact:
+        lines = [f"Bipod | {cls_str}", stamp_str]
+    else:
+        lines = [
+            f"Bipod | {cls_str}",
+            f"Src: {meta.get('source_filename', '')}",
+            f"Time: {stamp_str}",
+        ]
+    lines = [ln for ln in lines if ln.strip()]
+    if not lines:
+        return img_bgr
+
+    rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    pil_img = Image.fromarray(rgb)
+    overlay = Image.new("RGBA", pil_img.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font = ImageFont.load_default()
+
+    pad_x = 8
+    pad_y = 5
+    line_gap = 3
+    measured = []
+    max_line_w = 0
+    total_h = 0
+    for ln in lines:
+        bbox = draw.textbbox((0, 0), ln, font=font)
+        lw = max(1, bbox[2] - bbox[0])
+        lh = max(10, bbox[3] - bbox[1])
+        measured.append((ln, lw, lh))
+        max_line_w = max(max_line_w, lw)
+        total_h += lh
+
+    total_h += line_gap * max(0, len(measured) - 1)
+    box_w = min(w - 8, max_line_w + pad_x * 2)
+    box_h = min(h - 8, total_h + pad_y * 2)
+    margin = 8
+
+    pos = (fcfg.watermark_position or "bottom_left").lower()
+    if pos == "top_left":
+        x0, y0 = margin, margin
+    elif pos == "top_right":
+        x0, y0 = max(margin, w - box_w - margin), margin
+    elif pos == "bottom_right":
+        x0, y0 = max(margin, w - box_w - margin), max(margin, h - box_h - margin)
+    else:
+        x0, y0 = margin, max(margin, h - box_h - margin)
+
+    x1 = min(w, x0 + box_w)
+    y1 = min(h, y0 + box_h)
+    bg_alpha = int(round(alpha * 185))
+    draw.rectangle([x0, y0, x1, y1], fill=(15, 18, 22, bg_alpha))
+
+    cur_y = y0 + pad_y
+    for ln, _lw, lh in measured:
+        if cur_y + lh > y1:
+            break
+        draw.text((x0 + pad_x, cur_y), ln, fill=(245, 248, 250, 255), font=font)
+        cur_y += lh + line_gap
+
+    combined = Image.alpha_composite(pil_img.convert("RGBA"), overlay).convert("RGB")
+    return cv2.cvtColor(np.array(combined), cv2.COLOR_RGB2BGR)
+
+
+def _inject_jpeg_metadata(jpeg_bytes: bytes, meta: dict) -> bytes:
+    """Embed structured provenance JSON into a JPEG using Pillow EXIF ImageDescription."""
+    payload = json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
+    # Keep description reasonably sized for EXIF compatibility
+    if len(payload.encode("utf-8")) > 60000:
+        payload = payload[:58000]
+    try:
+        from io import BytesIO
+        with Image.open(BytesIO(jpeg_bytes)) as im:
+            exif = im.getexif()
+            # 270 = ImageDescription, 305 = Software
+            exif[270] = payload
+            exif[305] = f"{meta.get('software', 'Bipod')} ({meta.get('backend', '')})"
+            out = BytesIO()
+            im.save(out, format="JPEG", quality="keep", exif=exif.tobytes())
+            return out.getvalue()
+    except Exception:
+        return jpeg_bytes
 
 
 def write_sorted_image(
@@ -770,7 +880,7 @@ def write_sorted_image(
     categories: list[str],
     tz_spec: str | None,
     forensics_cfg: dict,
-    fcfg,
+    fcfg: StandaloneForensicConfig | None,
     img_bgr,
     backend_name: str,
     model_path: str,
@@ -778,20 +888,16 @@ def write_sorted_image(
 ) -> dict:
     """
     Write the sorted output. When watermark is enabled, re-encode with the
-    watermark. Otherwise copy bytes losslessly. Then optionally inject EXIF+XMP
-    metadata (JPEG only), and optionally hash the result.
-
-    Returns a dict of outcome flags for the ledger.
+    watermark. Otherwise copy bytes losslessly. Then optionally embed JPEG EXIF
+    metadata and optionally hash the result.
     """
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     enabled = bool(forensics_cfg.get("enabled", False))
     sort_enabled = enabled and bool(forensics_cfg.get("sort_enabled", False))
     want_meta = sort_enabled and bool(forensics_cfg.get("jpeg_metadata_enabled", True))
     want_hash = sort_enabled and bool(forensics_cfg.get("sha256_enabled", True))
-    want_watermark = bool(fcfg is not None and getattr(fcfg, "watermark_enabled", False))
+    want_watermark = bool(fcfg is not None and fcfg.watermark_enabled)
 
-    # Source creation time: use file mtime (best-effort; images rarely have EXIF
-    # "created" in the source picture sense — this is the source file's timestamp)
     try:
         src_creation_time = datetime.fromtimestamp(
             os.path.getmtime(src_path), _resolve_tzinfo(tz_spec)
@@ -815,21 +921,17 @@ def write_sorted_image(
     watermarked = False
     metadata_embedded = False
 
-    # 1) Write the base file (copy or watermarked re-encode)
     if want_watermark and img_bgr is not None:
         try:
-            wm_img = fmod.apply_forensic_watermark(img_bgr, meta, fcfg)
-            ok, buf = cv2.imencode(
-                ".jpg", wm_img, [cv2.IMWRITE_JPEG_QUALITY, fcfg.jpeg_quality]
-            )
+            wm_img = _apply_watermark_bgr(img_bgr, meta, fcfg)
+            q = fcfg.jpeg_quality if fcfg is not None else 92
+            ok, buf = cv2.imencode(".jpg", wm_img, [cv2.IMWRITE_JPEG_QUALITY, q])
             if not ok:
                 raise RuntimeError("cv2.imencode failed")
             with open(dest_path, "wb") as f:
                 f.write(buf.tobytes())
             watermarked = True
-            # Watermarked output is always JPEG regardless of source ext
             if Path(dest_path).suffix.lower() not in JPEG_EXTENSIONS:
-                # rename to .jpg so readers don't try to decode it as PNG/etc.
                 new_dest = os.path.splitext(dest_path)[0] + ".jpg"
                 os.replace(dest_path, new_dest)
                 dest_path = new_dest
@@ -839,27 +941,24 @@ def write_sorted_image(
     else:
         shutil.copy2(src_path, dest_path)
 
-    # 2) Inject metadata into JPEGs (lossless, zero recompression)
-    if want_meta and fmod is not None and hasattr(fmod, "inject_jpeg_metadata_bytes"):
-        if Path(dest_path).suffix.lower() in JPEG_EXTENSIONS:
-            try:
-                data = Path(dest_path).read_bytes()
-                injected = fmod.inject_jpeg_metadata_bytes(data, meta)
+    if want_meta and Path(dest_path).suffix.lower() in JPEG_EXTENSIONS:
+        try:
+            raw_bytes = Path(dest_path).read_bytes()
+            injected = _inject_jpeg_metadata(raw_bytes, meta)
+            if injected != raw_bytes:
                 tmp = dest_path + ".meta.tmp"
                 with open(tmp, "wb") as f:
                     f.write(injected)
                 os.replace(tmp, dest_path)
                 metadata_embedded = True
-            except Exception as exc:
-                print(f"\n[metadata-warn] {dest_path}: {exc}", file=sys.stderr)
-                # If injection fails, drop a leftover temp if present
-                try:
-                    if os.path.exists(dest_path + ".meta.tmp"):
-                        os.remove(dest_path + ".meta.tmp")
-                except OSError:
-                    pass
+        except Exception as exc:
+            print(f"\n[metadata-warn] {dest_path}: {exc}", file=sys.stderr)
+            try:
+                if os.path.exists(dest_path + ".meta.tmp"):
+                    os.remove(dest_path + ".meta.tmp")
+            except OSError:
+                pass
 
-    # 3) Hash the final output
     dest_sha = ""
     if want_hash:
         try:
@@ -878,23 +977,6 @@ def write_sorted_image(
     }
 
 
-def _collect_origin_context(forensics_cfg: dict) -> dict:
-    ctx: dict = {}
-    if fmod is not None and hasattr(fmod, "collect_processor_context"):
-        try:
-            ctx = dict(fmod.collect_processor_context(
-                backend_name="", model_path="", device="AUTO",
-            ))
-        except Exception:
-            ctx = {}
-    origin = forensics_cfg.get("origin") if isinstance(forensics_cfg.get("origin"), dict) else {}
-    for key in ("site", "operator", "location"):
-        val = origin.get(key)
-        if isinstance(val, str) and val.strip():
-            ctx[f"origin_{key}"] = val.strip()
-    return ctx
-
-
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -908,7 +990,6 @@ def main() -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    # Resolve detection thresholds
     conf_thresh = args.conf if args.conf is not None else (
         cfg_data["confidence"] if cfg_data["confidence"] is not None else DEFAULT_CONF
     )
@@ -919,11 +1000,7 @@ def main() -> int:
     tile_size = args.tile_size if args.tile_size is not None else (
         cfg_data["tile_size"] if cfg_data["tile_size"] is not None else DEFAULT_TILE_SIZE
     )
-    # Backend constructors read args.tile_size (rknn) / args.device (ov).
-    # Backfill the resolved value so YAML detection.tile_size reaches them.
     args.tile_size = tile_size
-    # Backend constructors read args.tile_size (rknn) / args.device (ov).
-    # Backfill the resolved value so YAML detection.tile_size reaches them.
     tile_overlap = args.tile_overlap if args.tile_overlap is not None else (
         cfg_data["tile_overlap"] if cfg_data["tile_overlap"] is not None else DEFAULT_TILE_OVERLAP
     )
@@ -935,9 +1012,6 @@ def main() -> int:
     if tile_size <= 0:
         print("Error: tile_size must be positive.", file=sys.stderr)
         return 2
-
-    # Backend constructors read args.tile_size (rknn) / args.device (ov).
-    # Backfill the resolved value so YAML detection.tile_size reaches them.
     if tile_threshold < 0:
         print("Error: tile_threshold must be >= 0.", file=sys.stderr)
         return 2
@@ -954,13 +1028,11 @@ def main() -> int:
     tz_spec = cfg_data["timezone"]
     forensics_cfg = cfg_data["forensics"]
 
-    # Device precedence: CLI > config > default
     device = args.device if args.device is not None else (
         cfg_data["device"] if cfg_data["device"] else DEFAULT_DEVICE
     )
     args.device = device
 
-    # Model path precedence: CLI > config
     model_source = "cli"
     if args.model is not None and str(args.model).strip() != "":
         raw_model = os.path.abspath(os.path.expandvars(os.path.expanduser(args.model)))
@@ -992,7 +1064,6 @@ def main() -> int:
         print(f"Error: model path not found: {model_path}", file=sys.stderr)
         return 1
 
-    # Backend resolution: CLI > config > auto-detect
     requested_backend = args.backend
     if requested_backend == "auto" and cfg_data.get("backend"):
         requested_backend = cfg_data["backend"]
@@ -1003,7 +1074,6 @@ def main() -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    # Directory → engine-file resolution for rtx
     if backend_name == "rtx":
         try:
             resolved = resolve_rtx_engine(model_path)
@@ -1019,29 +1089,22 @@ def main() -> int:
         f"| tile_size={tile_size} | conf={conf_thresh:.2f} | multi_mode={multi_mode}"
     )
 
-    # Forensic config bridge
-    fcfg = build_forensic_config(forensics_cfg) if forensics_cfg else None
-    # CLI overrides for watermark
-    if fcfg is not None:
-        if args.watermark is not None:
-            fcfg.watermark_enabled = bool(args.watermark)
-        if args.watermark_position is not None:
-            fcfg.watermark_position = args.watermark_position
-        if args.watermark_compact is not None:
-            fcfg.watermark_compact = (
-                "auto" if args.watermark_compact == "auto"
-                else (args.watermark_compact == "true")
-            )
-        if args.no_snapshot_hash:
-            fcfg.snapshot_hash_enabled = False
-        # Per policy, metadata is unconditional
-        fcfg.jpeg_metadata_enabled = True
-        fcfg.processor_metadata_enabled = True
+    fcfg = build_forensic_config(forensics_cfg) if forensics_cfg else StandaloneForensicConfig()
+    if args.watermark is not None:
+        fcfg.watermark_enabled = bool(args.watermark)
+    if args.watermark_position is not None:
+        fcfg.watermark_position = args.watermark_position
+    if args.watermark_compact is not None:
+        fcfg.watermark_compact = (
+            "auto" if args.watermark_compact == "auto"
+            else (args.watermark_compact == "true")
+        )
+    if args.no_snapshot_hash:
+        fcfg.snapshot_hash_enabled = False
+    fcfg.jpeg_metadata_enabled = True
+    fcfg.processor_metadata_enabled = True
 
-    forensic_enabled = (
-        fcfg is not None
-        and bool(forensics_cfg.get("enabled", False))
-    )
+    forensic_enabled = bool(forensics_cfg.get("enabled", False))
     if forensic_enabled:
         print(
             f"--> Forensics: watermark={fcfg.watermark_enabled} "
@@ -1161,13 +1224,12 @@ def main() -> int:
                         tz_spec=tz_spec,
                         forensics_cfg=forensics_cfg,
                         fcfg=fcfg if forensic_enabled else None,
-                        img_bgr=img if (fcfg is not None and fcfg.watermark_enabled) else None,
+                        img_bgr=img if fcfg.watermark_enabled else None,
                         backend_name=backend_name,
                         model_path=model_path,
                         origin=origin_ctx,
                     )
                     final_dest = result["dest_path"]
-                    # Ledger row (append-only)
                     if forensic_enabled:
                         _append_csv(
                             ledger_path, LEDGER_FIELDS,
@@ -1235,11 +1297,14 @@ def main() -> int:
             if manifest_records:
                 with open(manifest_path, "w", encoding="utf-8") as mf:
                     json.dump(
-                        {"generated_at": run_stamp,
-                         "backend": backend_name,
-                         "model": model_path,
-                         "entries": manifest_records},
-                        mf, indent=2,
+                        {
+                            "generated_at": run_stamp,
+                            "backend": backend_name,
+                            "model": model_path,
+                            "entries": manifest_records,
+                        },
+                        mf,
+                        indent=2,
                     )
                 print(f"\nForensic manifest saved to: {manifest_path}")
             if forensic_enabled:

@@ -7,7 +7,8 @@ Architecture:
   * One supervised inference process sharing a single backend detector
     (`ov`, `rtx`, `rknn`, or `auto`) across all cameras.
   * Main process owns event recording, pre-event buffers, SQLite archive,
-    per-camera timelapse scheduling, stationary vehicle gating, and cleanup.
+    per-camera timelapse scheduling, peak-confidence track snapshots,
+    stationary vehicle gating, and cleanup.
   * Bounded IPC queues with active request/generation tracking and recovery.
 """
 from __future__ import annotations
@@ -82,7 +83,6 @@ def resolve_path(value: str | Path, base: Path = SCRIPT_DIR) -> Path:
 
 def safe_name(value) -> str:
     value = str(value)
-
     return "".join(
         c if c.isalnum() or c in "-_"
         else "_"
@@ -107,6 +107,71 @@ def _resolve_folder_order(raw_order: Any) -> list[str]:
         if tok in allowed and tok not in out:
             out.append(tok)
     return out
+
+
+def _get_snapshot_cfg(cfg: dict[str, Any] | None) -> dict[str, Any]:
+    """Read snapshot config supporting both 'snapshots' and 'snapshot' keys."""
+    if not isinstance(cfg, dict):
+        return {}
+    for key in ("snapshots", "snapshot"):
+        val = cfg.get(key)
+        if isinstance(val, dict):
+            return val
+    return {}
+
+
+def _crop_frame_with_padding(
+    frame: np.ndarray,
+    xyxy: list[float] | tuple[float, ...] | None,
+    padding: float = 0.15,
+    fallback_full_frame: bool = True,
+) -> np.ndarray:
+    """Crop a padded bounding box from frame; fall back to full frame if invalid."""
+    if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+        return frame
+    if not xyxy or len(xyxy) < 4:
+        return frame if fallback_full_frame else np.empty((0, 0, 3), dtype=frame.dtype)
+
+    h, w = frame.shape[:2]
+    try:
+        x1, y1, x2, y2 = float(xyxy[0]), float(xyxy[1]), float(xyxy[2]), float(xyxy[3])
+    except (TypeError, ValueError):
+        return frame if fallback_full_frame else np.empty((0, 0, 3), dtype=frame.dtype)
+
+    if x2 <= x1 or y2 <= y1:
+        return frame if fallback_full_frame else np.empty((0, 0, 3), dtype=frame.dtype)
+
+    bw = x2 - x1
+    bh = y2 - y1
+    pad = max(0.0, float(padding))
+    px1 = max(0, int(np.floor(x1 - bw * pad)))
+    py1 = max(0, int(np.floor(y1 - bh * pad)))
+    px2 = min(w, int(np.ceil(x2 + bw * pad)))
+    py2 = min(h, int(np.ceil(y2 + bh * pad)))
+
+    if px2 <= px1 or py2 <= py1:
+        return frame if fallback_full_frame else np.empty((0, 0, 3), dtype=frame.dtype)
+
+    return frame[py1:py2, px1:px2]
+
+
+def _write_plain_jpeg_atomic(image: np.ndarray, final_path: Path, quality: int = 85) -> bool:
+    """Encode a BGR numpy image as a plain JPEG and write atomically."""
+    if image is None or not isinstance(image, np.ndarray) or image.size == 0:
+        return False
+    q = max(1, min(100, int(quality)))
+    ok, enc = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), q])
+    if not ok or enc is None:
+        return False
+    tmp_path = final_path.parent / f".{final_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+    try:
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_bytes(enc.tobytes())
+        os.replace(tmp_path, final_path)
+        return True
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        return False
 
 
 CLASS_PRIORITY: list[str] = [
@@ -309,6 +374,20 @@ def validate_config(cfg: dict[str, Any]) -> None:
     if "min_free_disk_gb" in timelapse and float(timelapse["min_free_disk_gb"]) < 0:
         raise ValueError("timelapse.min_free_disk_gb must be >=0")
 
+    for snap_key in ("snapshots", "snapshot"):
+        if snap_key in cfg and cfg[snap_key] is not None:
+            scfg = cfg[snap_key]
+            if not isinstance(scfg, dict):
+                raise ValueError(f"'{snap_key}' must be a YAML mapping")
+            if "mode" in scfg and str(scfg["mode"]).strip().lower() not in {"crop", "full"}:
+                raise ValueError(f"{snap_key}.mode must be 'crop' or 'full'")
+            if "crop_padding" in scfg and float(scfg["crop_padding"]) < 0.0:
+                raise ValueError(f"{snap_key}.crop_padding must be >= 0.0")
+            if "min_confidence" in scfg and not 0.0 <= float(scfg["min_confidence"]) <= 1.0:
+                raise ValueError(f"{snap_key}.min_confidence must be between 0.0 and 1.0")
+            if "jpeg_quality" in scfg and not 1 <= int(scfg["jpeg_quality"]) <= 100:
+                raise ValueError(f"{snap_key}.jpeg_quality must be 1..100")
+
     storage = cfg.get("storage", {})
     trigger = float(storage.get("cleanup_trigger_percent", 95))
     target = float(storage.get("cleanup_target_percent", 85))
@@ -326,14 +405,6 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ValueError("health.inference_timeout_seconds must be >0")
     if float(health.get("camera_frame_timeout_seconds", 45)) <= 0:
         raise ValueError("health.camera_frame_timeout_seconds must be >0")
-
-    forensics_cfg = cfg.get("forensics", {})
-    if forensics_cfg is not None and not isinstance(forensics_cfg, dict):
-        raise ValueError("'forensics' must be a YAML mapping")
-    if isinstance(forensics_cfg, dict) and "watermark_transparency" in forensics_cfg:
-        tr = float(forensics_cfg["watermark_transparency"])
-        if not 0.0 <= tr <= 1.0:
-            raise ValueError("forensics.watermark_transparency must be between 0.0 and 1.0")
 
 
 def sd_notify(message: str) -> None:
@@ -1022,165 +1093,6 @@ def _filter_detections_by_policy(
         keep_flags.append(not bool(tokens & g_excl))
 
     return det[np.asarray(keep_flags, dtype=bool)]
-
-
-_FORENSICS_MOD: Any = None
-_FORENSICS_LOAD_ATTEMPTED = False
-_FORENSICS_WARNED = False
-
-
-def _load_forensics_module(cfg: dict[str, Any] | None = None) -> Any:
-    """Lazily load bipod_forensic.py or forensics.py without impacting startup or inference."""
-    global _FORENSICS_MOD, _FORENSICS_LOAD_ATTEMPTED, _FORENSICS_WARNED
-    if _FORENSICS_MOD is not None:
-        return _FORENSICS_MOD
-    if _FORENSICS_LOAD_ATTEMPTED:
-        return None
-    _FORENSICS_LOAD_ATTEMPTED = True
-
-    fcfg = (cfg or {}).get("forensics", {}) if isinstance(cfg, dict) else {}
-    custom_path = fcfg.get("module_path") if isinstance(fcfg, dict) else None
-    candidates: list[Path] = []
-    if custom_path:
-        candidates.append(resolve_path(custom_path))
-    candidates.extend([
-        SCRIPT_DIR / "bipod_forensic.py",
-        SCRIPT_DIR / "forensics.py",
-        SCRIPT_DIR.parent / "bipod_forensic.py",
-        SCRIPT_DIR.parent / "forensics.py",
-        Path.cwd() / "bipod_forensic.py",
-        Path.cwd() / "forensics.py",
-    ])
-
-    for cand in candidates:
-        if cand.is_file():
-            try:
-                import importlib.util
-
-                spec = importlib.util.spec_from_file_location("bipod_forensics_runtime", str(cand))
-                if spec and spec.loader:
-                    mod = importlib.util.module_from_spec(spec)
-                    sys.modules.setdefault("bipod_forensics_runtime", mod)
-                    spec.loader.exec_module(mod)
-                    _FORENSICS_MOD = mod
-                    LOG.info("Loaded forensics module from %s", cand)
-                    return _FORENSICS_MOD
-            except Exception as exc:
-                if not _FORENSICS_WARNED:
-                    LOG.warning("Failed loading forensics module from %s: %s", cand, exc)
-                    _FORENSICS_WARNED = True
-
-    for mod_name in ("bipod_forensic", "forensics"):
-        try:
-            mod = __import__(mod_name)
-            _FORENSICS_MOD = mod
-            LOG.info("Loaded forensics module %s from PYTHONPATH", mod_name)
-            return _FORENSICS_MOD
-        except ImportError:
-            continue
-
-    if not _FORENSICS_WARNED:
-        LOG.warning("No forensics module found (bipod_forensic.py / forensics.py); forensic features disabled")
-        _FORENSICS_WARNED = True
-    return None
-
-
-def _build_forensic_config(cfg: dict[str, Any], fmod: Any, cam_name: str = "") -> Any:
-    fcfg = cfg.get("forensics", {}) if isinstance(cfg.get("forensics"), dict) else {}
-    if not hasattr(fmod, "ForensicConfig"):
-        return None
-    if hasattr(fmod.ForensicConfig, "from_dict"):
-        obj = fmod.ForensicConfig.from_dict(cfg)
-        if "jpeg_quality" not in fcfg and isinstance(cfg.get("timelapse"), dict):
-            tl_q = cfg["timelapse"].get("jpeg_quality")
-            if tl_q is not None and hasattr(obj, "jpeg_quality"):
-                obj.jpeg_quality = max(50, min(100, int(tl_q)))
-        if hasattr(obj, "origin") and not obj.origin:
-            obj.origin = _build_origin_for_camera(cfg, fmod, cam_name)
-        return obj
-    return fmod.ForensicConfig(
-        watermark_enabled=bool(fcfg.get("watermark_enabled", True)),
-        watermark_position=str(fcfg.get("watermark_position", "bottom_left")),
-        watermark_compact=str(fcfg.get("watermark_compact", "auto")),
-        jpeg_metadata_enabled=bool(fcfg.get("jpeg_metadata_enabled", True)),
-        sha256_snapshot_enabled=bool(fcfg.get("sha256_snapshot_enabled", True)),
-        sha256_source_enabled=bool(fcfg.get("sha256_source_enabled", False)),
-        watermark_transparency=float(fcfg.get("watermark_transparency", 0.85)),
-        watermark_bg_dark=bool(fcfg.get("watermark_bg_dark", True)),
-        watermark_font_weight=int(fcfg.get("watermark_font_weight", 400)),
-        watermark_font_size_scale=float(fcfg.get("watermark_font_size_scale", 0.001)),
-    )
-
-
-def _build_origin_for_camera(cfg: dict[str, Any], fmod: Any, cam_name: str) -> dict[str, Any]:
-    fcfg = cfg.get("forensics", {}) if isinstance(cfg.get("forensics"), dict) else {}
-    origin_cfg = fcfg.get("origin", {}) if isinstance(fcfg.get("origin"), dict) else {}
-    tz_str = str(cfg.get("timezone") or os.environ.get("TZ", DEFAULT_TZ_POSIX))
-    if hasattr(fmod, "build_origin_metadata"):
-        return fmod.build_origin_metadata(
-            site=str(origin_cfg.get("site", "")),
-            operator=str(origin_cfg.get("operator", "")),
-            location=str(origin_cfg.get("location", "")),
-            camera=cam_name,
-            device_id=origin_cfg.get("device_id"),
-            timezone_name=tz_str,
-            extra=origin_cfg.get("extra") if isinstance(origin_cfg.get("extra"), dict) else None,
-        )
-    origin = {
-        "site": str(origin_cfg.get("site", "")),
-        "operator": str(origin_cfg.get("operator", "")),
-        "location": str(origin_cfg.get("location", "")),
-        "camera": cam_name,
-        "timezone": tz_str,
-    }
-    if origin_cfg.get("device_id") is not None:
-        origin["device_id"] = origin_cfg.get("device_id")
-    if isinstance(origin_cfg.get("extra"), dict):
-        origin["extra"] = origin_cfg["extra"]
-    return origin
-
-
-def _collect_live_processor_context(cfg: dict[str, Any], fmod: Any) -> dict[str, str]:
-    det_cfg = cfg.get("detection", {}) if isinstance(cfg.get("detection"), dict) else {}
-    raw_model_path = str(det_cfg.get("model", "unknown"))
-    resolved_model_path = str(resolve_path(raw_model_path)) if raw_model_path != "unknown" else "unknown"
-    backend_str = str(det_cfg.get("backend", "auto"))
-    device_str = str(det_cfg.get("device") or "AUTO")
-    tile_sz = int(det_cfg.get("tile_size") or det_cfg.get("imgsz") or 640)
-    max_edge = int(det_cfg.get("auto_max") or 1920)
-    mode_str = str(det_cfg.get("frame_mode") or "auto")
-
-    if hasattr(fmod, "collect_processor_context"):
-        ctx = fmod.collect_processor_context(
-            backend_name=backend_str,
-            model_path=resolved_model_path,
-            device=device_str,
-            tile_size=tile_sz,
-            max_edge=max_edge,
-            mode=mode_str,
-        )
-        ctx["model_path"] = resolved_model_path
-        return ctx
-
-    now_local = datetime.now().astimezone()
-    tz_offset = now_local.strftime("%z")
-    if tz_offset and len(tz_offset) == 5:
-        tz_offset = f"{tz_offset[:3]}:{tz_offset[3:]}"
-    return {
-        "software": "Bipod",
-        "brand": "Bipod",
-        "software_version": f"{VERSION}-forensic",
-        "backend": backend_str,
-        "device": device_str,
-        "model": Path(resolved_model_path).name,
-        "model_path": resolved_model_path,
-        "precision": "unknown",
-        "model_input_size": f"{tile_sz}x{tile_sz}",
-        "inference_mode": mode_str,
-        "max_edge": str(max_edge),
-        "processing_timezone": f"{now_local.tzname() or 'unknown'} (UTC{tz_offset})" if tz_offset else (now_local.tzname() or "unknown"),
-        "processing_timezone_offset": tz_offset or "unknown",
-    }
 
 
 def _parse_vulkan_gpu_index(device: str | None) -> int:
@@ -2412,9 +2324,10 @@ class StorageManager:
                         continue
                     try:
                         ev_path = Path(raw)
-                        sidecar = Path(f"{ev_path}.forensic.json")
                         ev_path.unlink(missing_ok=True)
-                        sidecar.unlink(missing_ok=True)
+                        tracks_dir = ev_path.parent / f"{ev_path.stem}_tracks"
+                        if tracks_dir.is_dir():
+                            shutil.rmtree(tracks_dir, ignore_errors=True)
                         self.db.execute("DELETE FROM events WHERE id=?", (event_id,))
                         indexed_usage = max(0, indexed_usage - int(size))
                         total_usage = max(0, total_usage - int(size))
@@ -2477,7 +2390,7 @@ def _build_event_paths(
 
 
 class CameraRecorder:
-    """Per-camera ring buffer and isolated event writer."""
+    """Per-camera ring buffer, event video writer, and peak-track JPEG exporter."""
 
     def __init__(
         self,
@@ -2718,48 +2631,58 @@ class CameraRecorder:
                     ),
                 }
 
-    def _export_best_track_snapshots(
-        self,
-        final_path: Path,
-        rel_path: str,
-        event_id: str,
-        duration: float,
-    ) -> None:
-        """Export highest-probability per-track snapshots + JSON sidecars for an event."""
+    def _export_best_track_snapshots(self, final_path: Path) -> None:
+        """Export highest-probability per-track plain JPEG snapshots next to the event video."""
         if not self._best_track_candidates:
             return
-        fmod = _load_forensics_module(self.cfg)
-        if fmod is None:
+        snap_cfg = _get_snapshot_cfg(self.cfg)
+        forensics_cfg = self.cfg.get("forensics") if isinstance(self.cfg.get("forensics"), dict) else {}
+        cam_cfg = self.cfg.get("cameras", {}).get(self.name)
+        cam_cfg = cam_cfg if isinstance(cam_cfg, dict) else {}
+
+        cam_snap = cam_cfg.get("snapshots")
+        if not isinstance(cam_snap, dict):
+            cam_snap = cam_cfg.get("snapshot")
+        cam_snap = cam_snap if isinstance(cam_snap, dict) else {}
+
+        default_enabled = snap_cfg.get(
+            "enabled",
+            forensics_cfg.get("best_track_snapshots_enabled", True),
+        )
+        enabled = bool(cam_snap.get("enabled", default_enabled))
+        if not enabled:
             return
-        fcfg = _build_forensic_config(self.cfg, fmod, self.name)
-        if fcfg is None or not bool(getattr(fcfg, "best_track_snapshots_enabled", False)):
-            return
 
-        mode = str(getattr(fcfg, "best_track_snapshot_mode", "crop") or "crop").strip().lower()
-        padding = float(getattr(fcfg, "best_track_crop_padding", 0.15) or 0.15)
-        min_conf = float(getattr(fcfg, "best_track_min_confidence", 0.0) or 0.0)
+        raw_mode = cam_snap.get(
+            "mode",
+            snap_cfg.get("mode", forensics_cfg.get("best_track_snapshot_mode", "crop")),
+        )
+        mode = str(raw_mode or "crop").strip().lower()
+        if mode in {"full_frame", "full"}:
+            mode = "full"
 
-        snap_dir = final_path.parent / f"{final_path.stem}_tracks"
-        snap_dir.mkdir(parents=True, exist_ok=True)
-
-        proc_ctx = _collect_live_processor_context(self.cfg, fmod)
-        video_prov = (
-            fmod.VideoProvenance(
-                source_filename=final_path.name,
-                source_relpath=rel_path,
-                source_creation_time=self.event_start_iso or now_iso(),
-                source_creation_time_utc=now_iso_utc(),
-                source_creation_timezone=datetime.now().astimezone().tzname() or "unknown",
-                source_creation_source="live_event_start",
-                source_video_sha256="",
-                container_format="mp4",
-                duration_sec=duration,
+        padding = float(
+            cam_snap.get(
+                "crop_padding",
+                snap_cfg.get("crop_padding", forensics_cfg.get("best_track_crop_padding", 0.15)),
             )
-            if hasattr(fmod, "VideoProvenance")
-            else None
+        )
+        min_conf = float(
+            cam_snap.get(
+                "min_confidence",
+                snap_cfg.get("min_confidence", forensics_cfg.get("best_track_min_confidence", 0.0)),
+            )
+        )
+        quality = int(
+            cam_snap.get(
+                "jpeg_quality",
+                snap_cfg.get("jpeg_quality", forensics_cfg.get("jpeg_quality", 85)),
+            )
         )
 
+        snap_dir = final_path.parent
         exported_count = 0
+
         for tid, cand in sorted(self._best_track_candidates.items()):
             conf_f = float(cand.get("confidence", 0.0) or 0.0)
             if conf_f < min_conf:
@@ -2770,90 +2693,20 @@ class CameraRecorder:
 
             cls_name = str(cand.get("class_name") or "unknown")
             xyxy = cand.get("xyxy") or []
-            frame_ts = float(cand.get("frame_ts", self.event_start))
-            offset_sec = max(0.0, frame_ts - self.event_start) if self.event_start > 0 else max(0.0, frame_ts)
-            wall_ts = cand.get("frame_wall_ts")
-            cap_dt = (
-                datetime.fromtimestamp(float(wall_ts)).astimezone()
-                if wall_ts is not None
-                else datetime.now().astimezone()
-            )
-            cap_iso = cap_dt.isoformat(timespec="seconds")
-            cap_utc = cap_dt.astimezone(timezone.utc).isoformat(timespec="seconds")
 
-            subject_box_in_crop: tuple[int, int, int, int] | None = None
-            if mode == "crop" and len(xyxy) == 4 and hasattr(fmod, "crop_from_full_frame"):
-                crop_img, subject_box_in_crop = fmod.crop_from_full_frame(
+            if mode == "crop":
+                out_img = _crop_frame_with_padding(
                     full_frame, xyxy, padding=padding, fallback_full_frame=True
                 )
             else:
-                crop_img = full_frame
-                if len(xyxy) == 4:
-                    fh, fw = full_frame.shape[:2]
-                    subject_box_in_crop = (
-                        max(0, min(fw, int(round(float(xyxy[0]))))),
-                        max(0, min(fh, int(round(float(xyxy[1]))))),
-                        max(0, min(fw, int(round(float(xyxy[2]))))),
-                        max(0, min(fh, int(round(float(xyxy[3]))))),
-                    )
+                out_img = full_frame
 
-            snap_name = f"track_{tid:04d}_{_sanitise_label(cls_name)}_{conf_f:.2f}.jpg"
-            try:
-                if hasattr(fmod, "build_snapshot_provenance") and hasattr(fmod, "export_forensic_snapshot") and video_prov is not None:
-                    prov = fmod.build_snapshot_provenance(
-                        event_id=f"{event_id}-t{tid}",
-                        video_prov=video_prov,
-                        processor_ctx=proc_ctx,
-                        detection_class=cls_name,
-                        track_id=tid,
-                        confidence=conf_f,
-                        detection_timestamp_sec=offset_sec,
-                        snapshot_shape=crop_img.shape,
-                        capture_timestamp=cap_iso,
-                        capture_timestamp_utc=cap_utc,
-                        monotonic_timestamp_sec=round(frame_ts, 3),
-                        source_type="camera_event",
-                        camera=self.name,
-                    )
-                    ok_snap, _, _ = fmod.export_forensic_snapshot(
-                        snapshot_dir=str(snap_dir),
-                        filename=snap_name,
-                        crop_bgr=crop_img,
-                        provenance=prov,
-                        config=fcfg,
-                        subject_box_in_crop=subject_box_in_crop,
-                        logger=LOG.warning,
-                    )
-                    if ok_snap:
-                        exported_count += 1
-                elif hasattr(fmod, "process_snapshot_with_forensics"):
-                    ok_snap, _, _ = fmod.process_snapshot_with_forensics(
-                        image=crop_img,
-                        snapshot_dir=str(snap_dir),
-                        video_rel=rel_path,
-                        video_path=str(final_path),
-                        primary_class=cls_name,
-                        track_id=tid,
-                        confidence=conf_f,
-                        timestamp=offset_sec,
-                        video_duration=duration,
-                        event_id=f"{event_id}-t{tid}",
-                        config=fcfg,
-                        processor_ctx=proc_ctx,
-                        camera=self.name,
-                        source_type="camera_event",
-                        capture_timestamp=cap_iso,
-                        capture_timestamp_utc=cap_utc,
-                        monotonic_timestamp_sec=round(frame_ts, 3),
-                        filename=snap_name,
-                    )
-                    if ok_snap:
-                        exported_count += 1
-            except Exception as exc:
-                LOG.warning("Best-track snapshot export failed for %s track #%d: %s", self.name, tid, exc)
+            snap_name = f"{final_path.stem}_track_{tid:04d}_{_sanitise_label(cls_name)}_{conf_f:.2f}.jpg"
+            if _write_plain_jpeg_atomic(out_img, snap_dir / snap_name, quality=quality):
+                exported_count += 1
 
         if exported_count > 0:
-            LOG.info("Exported %d forensic track snapshot(s) for event %s to %s", exported_count, event_id, snap_dir)
+            LOG.info("Exported %d track JPEG snapshot(s) to %s", exported_count, snap_dir)
 
     def _finish(self, end_mono: float) -> None:
         if self.writer is None:
@@ -2910,10 +2763,6 @@ class CameraRecorder:
                 duration = round(max(0.0, end_mono - start_mono), 2)
                 ended_iso = now_iso()
                 objects_str = ",".join(sorted(recorded_classes))
-                try:
-                    rel_path = str(final.relative_to(self.output))
-                except ValueError:
-                    rel_path = str(final)
 
                 self.storage.register(
                     {
@@ -2928,12 +2777,7 @@ class CameraRecorder:
                         "protected": False,
                     }
                 )
-                self._export_best_track_snapshots(
-                    final_path=final,
-                    rel_path=rel_path,
-                    event_id=event_id or final.stem,
-                    duration=duration,
-                )
+                self._export_best_track_snapshots(final_path=final)
                 LOG.info(
                     "Finished event %s on %s (%.1fs, label=%s, objects=%s)",
                     event_id,
@@ -3001,7 +2845,7 @@ class CameraRecorder:
 
 
 class TimelapseScheduler:
-    """Periodic forensic snapshot saver per camera with disk safety checks."""
+    """Periodic plain-JPEG snapshot saver per camera with disk safety checks."""
 
     def __init__(
         self,
@@ -3022,7 +2866,6 @@ class TimelapseScheduler:
         self._last_err_log_mono: dict[str, float] = {}
         self._logged_disabled: bool = False
         self._logged_first_save: set[str] = set()
-        self._processor_ctx: dict[str, str] | None = None
 
     def _effective_settings(self, cam_name: str) -> tuple[bool, float, int]:
         override = self.cam_overrides.get(cam_name)
@@ -3079,117 +2922,16 @@ class TimelapseScheduler:
             if packet.captured_at_wall is not None
             else datetime.now().astimezone()
         )
-        now_utc = now_local.astimezone(timezone.utc)
         day_folder = now_local.strftime("%Y-%m-%d")
         stamp = now_local.strftime("%Y%m%d_%H%M%S_%f")[:-3]
         safe_cam = safe_name(cam_name)
         target_dir = self.output_root / TIMELAPSE_ROOT_NAME / safe_cam / day_folder
-        try:
-            target_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            self._log_throttled_error(cam_name, f"mkdir failed: {exc}")
-            return
-
         filename = f"{safe_cam}_{stamp}.jpg"
         final_path = target_dir / filename
-        tmp_path = target_dir / f".{filename}.{os.getpid()}.tmp"
-
-        fmod = _load_forensics_module(self.cfg)
-        if fmod is not None:
-            if self._processor_ctx is None:
-                self._processor_ctx = _collect_live_processor_context(self.cfg, fmod)
-            fcfg = _build_forensic_config(self.cfg, fmod, cam_name)
-            if fcfg is not None:
-                if hasattr(fcfg, "jpeg_quality"):
-                    fcfg.jpeg_quality = max(50, min(100, int(quality)))
-                rel_dir = f"{TIMELAPSE_ROOT_NAME}/{safe_cam}/{day_folder}"
-                cap_iso = now_local.isoformat(timespec="seconds")
-                cap_utc = now_utc.isoformat(timespec="seconds")
-                cap_tz = now_local.tzname() or "unknown"
-                event_id = (
-                    fmod.make_event_id(f"tl_{safe_cam}", int(packet.sequence), "timelapse")
-                    if hasattr(fmod, "make_event_id")
-                    else f"bipod-tl_{safe_cam}-s{int(packet.sequence)}"
-                )
-                try:
-                    if hasattr(fmod, "VideoProvenance") and hasattr(fmod, "build_snapshot_provenance") and hasattr(fmod, "export_forensic_snapshot"):
-                        tl_prov_src = fmod.VideoProvenance(
-                            source_filename=f"cam_{safe_cam}",
-                            source_relpath=rel_dir,
-                            source_creation_time=cap_iso,
-                            source_creation_time_utc=cap_utc,
-                            source_creation_timezone=cap_tz,
-                            source_creation_source="camera_capture_wall_clock",
-                            source_video_sha256="",
-                            container_format="camera_stream",
-                            duration_sec=None,
-                        )
-                        prov = fmod.build_snapshot_provenance(
-                            event_id=event_id,
-                            video_prov=tl_prov_src,
-                            processor_ctx=self._processor_ctx,
-                            detection_class="timelapse",
-                            track_id=0,
-                            confidence=0.0,
-                            detection_timestamp_sec=round(float(packet.timestamp), 2),
-                            snapshot_shape=packet.frame.shape,
-                            capture_timestamp=cap_iso,
-                            capture_timestamp_utc=cap_utc,
-                            monotonic_timestamp_sec=round(float(packet.timestamp), 3),
-                            source_type="camera_timelapse",
-                            camera=cam_name,
-                        )
-                        ok_f, _, _ = fmod.export_forensic_snapshot(
-                            snapshot_dir=str(target_dir),
-                            filename=filename,
-                            crop_bgr=packet.frame,
-                            provenance=prov,
-                            config=fcfg,
-                            logger=LOG.warning,
-                        )
-                        if ok_f:
-                            return True
-                        self._log_throttled_error(cam_name, "forensic snapshot export returned False")
-                    elif hasattr(fmod, "process_snapshot_with_forensics"):
-                        ok_f, _, _ = fmod.process_snapshot_with_forensics(
-                            image=packet.frame,
-                            snapshot_dir=str(target_dir),
-                            video_rel=rel_dir,
-                            video_path=None,
-                            primary_class="timelapse",
-                            track_id=0,
-                            confidence=0.0,
-                            timestamp=float(packet.timestamp),
-                            event_id=event_id,
-                            config=fcfg,
-                            processor_ctx=self._processor_ctx,
-                            camera=cam_name,
-                            source_type="camera_timelapse",
-                            capture_timestamp=cap_iso,
-                            capture_timestamp_utc=cap_utc,
-                            capture_timezone=cap_tz,
-                            capture_source="camera_capture_wall_clock",
-                            monotonic_timestamp_sec=round(float(packet.timestamp), 3),
-                            filename=filename,
-                        )
-                        if ok_f:
-                            return True
-                        self._log_throttled_error(cam_name, "forensic snapshot export returned False")
-                except Exception as exc:
-                    self._log_throttled_error(cam_name, f"forensic timelapse export failed: {exc}")
-
-        ok, enc = cv2.imencode(".jpg", packet.frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
-        if not ok or enc is None:
-            self._log_throttled_error(cam_name, "cv2.imencode(.jpg) failed")
-            return False
-        try:
-            tmp_path.write_bytes(enc.tobytes())
-            os.replace(tmp_path, final_path)
+        if _write_plain_jpeg_atomic(packet.frame, final_path, quality=quality):
             return True
-        except OSError as exc:
-            tmp_path.unlink(missing_ok=True)
-            self._log_throttled_error(cam_name, f"write failed: {exc}")
-            return False
+        self._log_throttled_error(cam_name, f"failed writing JPEG {final_path}")
+        return False
 
     def _log_throttled_error(self, cam_name: str, msg: str) -> None:
         now = time.monotonic()
