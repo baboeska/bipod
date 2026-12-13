@@ -9,6 +9,7 @@ Working backlog. Categories follow the repo structure: `bipod-live`, `bipod-imag
 ### Stability, storage & core reliability
 
 - [ ] **Fix dynamic camera resolution glitch**: lock inference engine to initial input resolution once running; if camera output resolution changes, cleanly restart `bipod-live` afterward for unattended operation
+- [ ] - [ ] *Get snapshot mode working.
 - [ ] **Audit inference restart criteria & input filters**: double-check edge cases that trigger unnecessary engine restarts or drop valid frames
 - [ ] **Fix self-test failure on synthetic junk frame**: cosmetic fix so startup self-tests pass cleanly without false-alarm noise
 - [ ] **Decouple timelapse storage limit from event detection**: ensure hitting the timelapse disk quota doesn't silently halt video event detection
