@@ -41,7 +41,7 @@ except ImportError:  # pragma: no cover
 
 # --- DEFAULT CONFIGURATION ---
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_CONFIG = "bipod-config.yaml"
+DEFAULT_CONFIG = "config.yaml"
 DEFAULT_BACKEND = "auto"
 DEFAULT_SOURCE = "~/Pictures"
 DEFAULT_OUTPUT = "~/Pictures_Sorted"
