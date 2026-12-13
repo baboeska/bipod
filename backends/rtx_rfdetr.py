@@ -83,19 +83,10 @@ class RtxRfdetrBackend(ImageDetector):
         if meta is not None:
             try:
                 self.predictor = RFDETRInference(engine_path, metadata=meta)
+                return
             except ValueError:
-                self.predictor = RFDETRInference(engine_path)
-        else:
-            self.predictor = RFDETRInference(engine_path)
-            
-        meta = _resolve_rfdetr_metadata(model_path)
-        if meta is not None:
-            try:
-                self.predictor = RFDETRInference(model_path, metadata=meta)
-            except ValueError:
-                self.predictor = RFDETRInference(model_path)
-        else:
-            self.predictor = RFDETRInference(model_path)
+                pass
+        self.predictor = RFDETRInference(engine_path)
 
     def predict_bgr(self, img_bgr: np.ndarray, conf_thresh: float) -> sv.Detections:
         """
