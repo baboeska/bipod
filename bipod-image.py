@@ -26,6 +26,7 @@ import socket
 import sys
 import time
 from zoneinfo import ZoneInfo
+from functools import lru_cache
 
 import cv2
 import numpy as np
@@ -53,6 +54,8 @@ DEFAULT_TILE_SIZE = 640
 DEFAULT_TILE_OVERLAP = 100
 DEFAULT_MAX_EDGE = 3840
 DEFAULT_DEVICE = "AUTO"
+
+_PERF_PATCHED = True
 
 DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 DEFAULT_MAX_PIXELS = 100_000_000
@@ -105,6 +108,7 @@ class StandaloneForensicConfig:
 # Timezone & config helpers
 # ---------------------------------------------------------------------------
 
+@lru_cache(maxsize=8)
 def _resolve_tzinfo(tz_spec: str | None):
     if not tz_spec or not str(tz_spec).strip():
         return datetime.now().astimezone().tzinfo
@@ -612,40 +616,64 @@ def load_and_validate_image(
     path: str,
     max_bytes: int = DEFAULT_MAX_BYTES,
     max_pixels: int = DEFAULT_MAX_PIXELS,
-) -> tuple[object | None, str, str]:
+    want_pixels: bool = True,
+) -> tuple[object | None, str, str, dict]:
+    """Validate + (optionally) decode the image.
+
+    Returns (img_or_None, why, category, src_exif).
+    When want_pixels is False, `img` is None and the caller must not use it.
+
+    Reuses a single Image.open() for header validation *and* EXIF extraction.
+    """
     p = Path(path)
+    src_exif: dict = {}
     try:
         if not p.is_file():
-            return None, "not a regular file", "junk"
+            return None, "not a regular file", "junk", src_exif
         size = p.stat().st_size
         if size == 0:
-            return None, "empty file (0 bytes)", "junk"
+            return None, "empty file (0 bytes)", "junk", src_exif
         if size > max_bytes:
-            return None, f"file too large ({size / 1e6:.1f} MB > {max_bytes / 1e6:.1f} MB)", "junk"
+            return None, f"file too large ({size / 1e6:.1f} MB > {max_bytes / 1e6:.1f} MB)", "junk", src_exif
         with Image.open(p) as im:
             w, h = im.size
             if w <= 0 or h <= 0:
-                return None, f"invalid header dimensions ({w}x{h})", "junk"
+                return None, f"invalid header dimensions ({w}x{h})", "junk", src_exif
             if w * h > max_pixels:
-                return None, f"decompression bomb ({w}x{h} = {w * h} px > {max_pixels})", "bomb"
+                return None, f"decompression bomb ({w}x{h} = {w * h} px > {max_pixels})", "bomb", src_exif
+            # Read EXIF from the handle we already have open (perf #1a)
+            try:
+                src_exif = _read_source_exif_from_handle(im)
+            except Exception:
+                src_exif = {}
+            if not want_pixels:
+                # Cheap decode-check without paying full cv2.imread cost (perf #1b)
+                try:
+                    im.load()
+                except Exception as exc:
+                    msg = str(exc)
+                    if "bomb" in msg.lower() or "exceeds" in msg.lower():
+                        return None, f"decompression bomb: {msg}", "bomb", src_exif
+                    return None, f"unreadable or corrupt image: {msg}", "junk", src_exif
+                return None, "ok", "ok", src_exif
         img = cv2.imread(str(p))
         if img is None or not hasattr(img, "size") or img.size == 0:
-            return None, "cv2.imread returned empty or corrupt image", "junk"
+            return None, "cv2.imread returned empty or corrupt image", "junk", src_exif
         h, w = img.shape[:2]
         if w <= 0 or h <= 0:
-            return None, f"invalid decoded dimensions ({w}x{h})", "junk"
+            return None, f"invalid decoded dimensions ({w}x{h})", "junk", src_exif
         if w * h > max_pixels:
-            return None, f"decompression bomb on decoded raster ({w}x{h})", "bomb"
-        return img, "ok", "ok"
+            return None, f"decompression bomb on decoded raster ({w}x{h})", "bomb", src_exif
+        return img, "ok", "ok", src_exif
     except Image.DecompressionBombError as exc:
-        return None, f"decompression bomb: {exc}", "bomb"
+        return None, f"decompression bomb: {exc}", "bomb", src_exif
     except UnidentifiedImageError:
-        return None, "unrecognised or fuzzed image format", "junk"
+        return None, "unrecognised or fuzzed image format", "junk", src_exif
     except (OSError, ValueError, SyntaxError, OverflowError, cv2.error) as exc:
         msg = str(exc)
         if "bomb" in msg.lower() or "exceeds" in msg.lower():
-            return None, f"decompression bomb: {msg}", "bomb"
-        return None, f"unreadable or corrupt image: {msg}", "junk"
+            return None, f"decompression bomb: {msg}", "bomb", src_exif
+        return None, f"unreadable or corrupt image: {msg}", "junk", src_exif
 
 
 def clamp_long_edge(img, max_edge: int):
@@ -666,18 +694,21 @@ def clamp_long_edge(img, max_edge: int):
 def extract_class_names(detections: sv.Detections, conf_thresh: float) -> set[str]:
     if detections is None or len(detections) == 0:
         return set()
-    filtered = (
-        detections[detections.confidence >= conf_thresh]
-        if getattr(detections, "confidence", None) is not None
-        else detections
-    )
-    if len(filtered) == 0:
-        return set()
-    data = getattr(filtered, "data", None) or {}
-    if "class_name" in data and data["class_name"] is not None:
-        return {str(name) for name in data["class_name"]}
-    if getattr(filtered, "class_id", None) is not None:
-        return {str(int(cid)) for cid in filtered.class_id}
+    conf = getattr(detections, "confidence", None)
+    if conf is not None:
+        mask = conf >= conf_thresh
+        if not mask.any():
+            return set()
+        detections = detections[mask]
+        if len(detections) == 0:
+            return set()
+    data = getattr(detections, "data", None) or {}
+    names = data.get("class_name")
+    if names is not None:
+        return set(map(str, names))
+    cids = getattr(detections, "class_id", None)
+    if cids is not None:
+        return {str(int(c)) for c in cids}
     return set()
 
 
@@ -730,70 +761,78 @@ def _gps_to_deg(coord, ref) -> float | None:
         return None
 
 
-def _read_source_exif(src_path: str) -> dict:
-    """Read EXIF/GPS/XMP from the source image. Returns {} on any failure."""
+def _read_source_exif_from_handle(im: Image.Image) -> dict:
+    """Extract EXIF/GPS/XMP from an already-open PIL image handle."""
     out: dict = {}
     try:
-        with Image.open(src_path) as im:
-            exif = im.getexif()
-            if not exif:
-                return out
-            for tag_id, key in (
-                (271, "Make"), (272, "Model"), (305, "Software"),
-                (315, "Artist"), (33432, "Copyright"),
+        exif = im.getexif()
+        if not exif:
+            return out
+        for tag_id, key in (
+            (271, "Make"), (272, "Model"), (305, "Software"),
+            (315, "Artist"), (33432, "Copyright"),
+        ):
+            val = exif.get(tag_id)
+            if val not in (None, ""):
+                out[key] = str(val).strip()
+        try:
+            exif_ifd = exif.get_ifd(0x8769) or {}
+        except Exception:
+            exif_ifd = {}
+        dt_orig = exif_ifd.get(36867) or exif.get(306)
+        if dt_orig:
+            out["DateTimeOriginal"] = str(dt_orig).strip()
+        off_orig = exif_ifd.get(36881)
+        if off_orig:
+            out["OffsetTimeOriginal"] = str(off_orig).strip()
+        try:
+            gps_ifd = exif.get_ifd(0x8825) or {}
+        except Exception:
+            gps_ifd = {}
+        if gps_ifd:
+            try:
+                from PIL.ExifTags import GPSTAGS
+                gps = {GPSTAGS.get(k, str(k)): v for k, v in gps_ifd.items()}
+                lat = _gps_to_deg(gps.get("GPSLatitude"),
+                                  gps.get("GPSLatitudeRef"))
+                lon = _gps_to_deg(gps.get("GPSLongitude"),
+                                  gps.get("GPSLongitudeRef"))
+                if lat is not None and lon is not None:
+                    out["GPSLatitude"] = lat
+                    out["GPSLongitude"] = lon
+            except Exception:
+                pass
+        info = getattr(im, "info", {}) or {}
+        xmp = info.get("xmp") or info.get("XML:com.adobe.xmp")
+        if xmp:
+            if isinstance(xmp, bytes):
+                xmp = xmp.decode("utf-8", "replace")
+            for tag, label in (
+                ("dc:creator", "xmp_creator"),
+                ("xmp:CreatorTool", "xmp_creator_tool"),
+                ("photoshop:Headline", "xmp_headline"),
+                ("dc:description", "xmp_description"),
             ):
-                val = exif.get(tag_id)
-                if val not in (None, ""):
-                    out[key] = str(val).strip()
-            try:
-                exif_ifd = exif.get_ifd(0x8769) or {}
-            except Exception:
-                exif_ifd = {}
-            dt_orig = exif_ifd.get(36867) or exif.get(306)
-            if dt_orig:
-                out["DateTimeOriginal"] = str(dt_orig).strip()
-            off_orig = exif_ifd.get(36881)
-            if off_orig:
-                out["OffsetTimeOriginal"] = str(off_orig).strip()
-            try:
-                gps_ifd = exif.get_ifd(0x8825) or {}
-            except Exception:
-                gps_ifd = {}
-            if gps_ifd:
-                try:
-                    from PIL.ExifTags import GPSTAGS
-                    gps = {GPSTAGS.get(k, str(k)): v for k, v in gps_ifd.items()}
-                    lat = _gps_to_deg(gps.get("GPSLatitude"),
-                                      gps.get("GPSLatitudeRef"))
-                    lon = _gps_to_deg(gps.get("GPSLongitude"),
-                                      gps.get("GPSLongitudeRef"))
-                    if lat is not None and lon is not None:
-                        out["GPSLatitude"] = lat
-                        out["GPSLongitude"] = lon
-                except Exception:
-                    pass
-            info = getattr(im, "info", {}) or {}
-            xmp = info.get("xmp") or info.get("XML:com.adobe.xmp")
-            if xmp:
-                if isinstance(xmp, bytes):
-                    xmp = xmp.decode("utf-8", "replace")
-                for tag, label in (
-                    ("dc:creator", "xmp_creator"),
-                    ("xmp:CreatorTool", "xmp_creator_tool"),
-                    ("photoshop:Headline", "xmp_headline"),
-                    ("dc:description", "xmp_description"),
-                ):
-                    m = re.search(
-                        rf"<{re.escape(tag)}[^>]*>(.*?)</{re.escape(tag)}>",
-                        xmp, re.DOTALL,
-                    )
-                    if m:
-                        out[label] = re.sub(r"<[^>]+>", "", m.group(1)).strip()
-            if info.get("icc_profile"):
-                out["has_icc_profile"] = True
+                m = re.search(
+                    rf"<{re.escape(tag)}[^>]*>(.*?)</{re.escape(tag)}>",
+                    xmp, re.DOTALL,
+                )
+                if m:
+                    out[label] = re.sub(r"<[^>]+>", "", m.group(1)).strip()
+        if info.get("icc_profile"):
+            out["has_icc_profile"] = True
     except Exception:
         pass
     return out
+
+
+def _read_source_exif(src_path: str) -> dict:
+    """Path-based variant, kept for callers that don't already have a handle."""
+    try:
+        with Image.open(src_path) as im:
+            return _read_source_exif_from_handle(im)
+    except Exception:
+        return {}
 
 
 def _collect_origin_context(forensics_cfg: dict) -> dict:
@@ -1165,12 +1204,16 @@ def write_sorted_image(
     model_path: str,
     origin: dict,
     detection_meta: dict | None = None,
+    src_exif: dict | None = None,
 ) -> dict:
     """
     Write the sorted output. When watermark is enabled, re-encode with the
     watermark. Otherwise copy bytes losslessly. Then merge source EXIF/GPS/
     XMP/IPTC/ICC and embed our JSON provenance (ImageDescription). Finally
     optionally hash the result.
+
+    `src_exif` may be pre-supplied by the caller (from load_and_validate_image)
+    to avoid re-opening the source file.
     """
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     enabled = bool(forensics_cfg.get("enabled", False))
@@ -1200,7 +1243,8 @@ def write_sorted_image(
         except Exception:
             src_sha = ""
 
-    src_exif = _read_source_exif(src_path)
+    if src_exif is None:
+        src_exif = _read_source_exif(src_path)
     dm = dict(detection_meta or {})
     if img_bgr is not None and hasattr(img_bgr, "shape"):
         dm.setdefault("snapshot_dimensions", f"{img_bgr.shape[1]}x{img_bgr.shape[0]}")
@@ -1264,7 +1308,14 @@ def write_sorted_image(
     dest_sha = ""
     if want_hash:
         try:
-            dest_sha = sha256_file(dest_path)
+            # Perf #3: hash what we already have in memory rather than re-reading
+            if metadata_embedded or watermarked:
+                dest_sha = hashlib.sha256(injected).hexdigest()
+            elif not watermarked and not metadata_embedded and src_sha:
+                # Verbatim copy — dest bytes identical to source bytes
+                dest_sha = src_sha
+            else:
+                dest_sha = sha256_file(dest_path)
         except Exception:
             dest_sha = ""
 
@@ -1437,9 +1488,13 @@ def main() -> int:
         print(f"--> Scanning images in {source_dir}...")
         all_image_paths: list[str] = []
         for root, dirs, files in os.walk(source_dir):
-            dirs[:] = [d for d in dirs if not is_within(os.path.join(root, d), output_root)]
+            dirs[:] = [
+                d for d in dirs
+                if not d.startswith(".")
+                and not is_within(os.path.join(root, d), output_root)
+            ]
             for filename in files:
-                if Path(filename).suffix.lower() in IMAGE_EXTENSIONS:
+                if os.path.splitext(filename)[1].lower() in IMAGE_EXTENSIONS:
                     all_image_paths.append(os.path.join(root, filename))
 
         all_image_paths.sort()
@@ -1471,9 +1526,35 @@ def main() -> int:
         copy_fail_count = 0
         last_update = time.time()
 
+        # Perf #1b: only decode pixels when we actually need them
+        want_pixels = bool(fcfg.watermark_enabled)
+        # Perf #4: in-run destination tracker to avoid O(n^2) exists() scans
+        used_dests: set[str] = set()
+
+        # Perf #8: buffer ledger rows; flush in batches and at end
+        ledger_buffer: list[dict] = []
+        LEDGER_BATCH = 200
+
+        def _flush_ledger_buffer() -> None:
+            if not ledger_buffer:
+                return
+            try:
+                p = Path(ledger_path)
+                is_new = not p.exists() or p.stat().st_size == 0
+                p.parent.mkdir(parents=True, exist_ok=True)
+                with p.open("a", newline="", encoding="utf-8") as f:
+                    w = csv.DictWriter(f, fieldnames=LEDGER_FIELDS, extrasaction="ignore")
+                    if is_new:
+                        w.writeheader()
+                    w.writerows(ledger_buffer)
+            finally:
+                ledger_buffer.clear()
+
         pbar = tqdm(all_image_paths, desc=f"Sorting ({backend_name})", unit="img")
         for img_path in pbar:
-            img, why, category = load_and_validate_image(img_path)
+            img, why, category, src_exif = load_and_validate_image(
+                img_path, want_pixels=want_pixels
+            )
             if img is None:
                 if category == "bomb":
                     decompression_bomb_count += 1
@@ -1512,7 +1593,16 @@ def main() -> int:
             for cat_name in categories:
                 target_folder = os.path.join(output_root, cat_name)
                 base_dest = make_destination(img_path, source_dir, target_folder)
-                dest_path = resolve_unique_destination(base_dest)
+                # Perf #4: consult the in-run set first to skip exists() storms
+                if base_dest in used_dests or os.path.exists(base_dest):
+                    stem, ext = os.path.splitext(base_dest)
+                    counter = 1
+                    while f"{stem}_{counter}{ext}" in used_dests or os.path.exists(f"{stem}_{counter}{ext}"):
+                        counter += 1
+                    dest_path = f"{stem}_{counter}{ext}"
+                else:
+                    dest_path = base_dest
+                used_dests.add(dest_path)
 
                 if args.dry_run:
                     print(f"\n[dry-run] {img_path} -> {dest_path}")
@@ -1532,6 +1622,7 @@ def main() -> int:
                         backend_name=backend_name,
                         model_path=model_path,
                         origin=origin_ctx,
+                        src_exif=src_exif,
                     )
                     final_dest = result["dest_path"]
                     if forensic_enabled:
@@ -1550,7 +1641,9 @@ def main() -> int:
                         }
                         if result.get("metadata_error"):
                             ledger_row["metadata_error"] = result["metadata_error"]
-                        _append_csv(ledger_path, LEDGER_FIELDS, ledger_row)
+                        ledger_buffer.append(ledger_row)
+                        if len(ledger_buffer) >= LEDGER_BATCH:
+                            _flush_ledger_buffer()
                         if bool(forensics_cfg.get("write_sidecar", True)):
                             manifest_records.append({
                                 "timestamp": result["stamp"],
@@ -1594,6 +1687,10 @@ def main() -> int:
         print(f"  junk_or_bad_images   {junk_image_count}")
         print(f"  inference_failures   {inference_fail_count}")
         print(f"  copy_failures        {copy_fail_count}")
+
+        # Perf #8: flush any buffered ledger rows before reporting
+        if not args.dry_run:
+            _flush_ledger_buffer()
 
         if args.dry_run:
             print("\nDry run complete. No files were written.")
