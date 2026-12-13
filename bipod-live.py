@@ -1328,6 +1328,13 @@ def inference_process(
         rr_names = list(input_queues.keys())
         rr_idx = 0
 
+        # Lightweight per-camera inference profiling. Set
+        # detection.performance_log_interval_sec: 0 to disable.
+        perf_interval_sec = max(
+            0.0, float(det_cfg.get("performance_log_interval_sec", 60.0) or 0.0)
+        )
+        perf_stats: dict[str, dict[str, float]] = {}
+
         while not stop_event.is_set():
             packet = None
             if rr_names:
@@ -1353,6 +1360,7 @@ def inference_process(
                 continue
 
             name, generation, sequence, timestamp, frame = packet
+            frame_started = time.perf_counter()
             cam_det = cam_overrides.get(name, {})
             conf_floor = float(det_cfg.get("confidence_floor", 0.25))
             conf_thresh = max(
@@ -1404,6 +1412,7 @@ def inference_process(
             score_chunks: list[np.ndarray] = []
             cid_chunks: list[np.ndarray] = []
             name_chunks: list[np.ndarray] = []
+            stage_started = time.perf_counter()
             batches = _prepare_inference_batches(
                 frame=frame,
                 frame_mode=frame_mode,
@@ -1412,8 +1421,13 @@ def inference_process(
                 tile_overlap=tile_overlap,
                 auto_max=auto_max,
             )
+            prepare_ms = (time.perf_counter() - stage_started) * 1000.0
+
+            backend_ms = 0.0
             for ox, oy, sx, sy, batch_img in batches:
+                backend_started = time.perf_counter()
                 tile_det = detector.predict_bgr(batch_img, conf_thresh)
+                backend_ms += (time.perf_counter() - backend_started) * 1000.0
                 if tile_det is None or len(tile_det) == 0:
                     continue
 
@@ -1446,6 +1460,7 @@ def inference_process(
                 cid_chunks.append(cids)
                 name_chunks.append(names_arr)
 
+            stage_started = time.perf_counter()
             id_to_name: dict[int, str] = {}
             if box_chunks:
                 all_boxes = box_chunks[0] if len(box_chunks) == 1 else np.vstack(box_chunks)
@@ -1491,6 +1506,9 @@ def inference_process(
             else:
                 det = sv.Detections.empty()
 
+            merge_nms_ms = (time.perf_counter() - stage_started) * 1000.0
+
+            stage_started = time.perf_counter()
             has_policy = bool(
                 has_cam_allow
                 or (global_allow_raw and len(global_allow_raw))
@@ -1507,7 +1525,9 @@ def inference_process(
                     global_exclude=global_exclude_raw,
                     cam_exclude=cam_exclude_raw,
                 )
+            policy_ms = (time.perf_counter() - stage_started) * 1000.0
 
+            stage_started = time.perf_counter()
             tracked = trackers[name].update(det)
             tracks_out: list[tuple[int, str]] = []
             trigger_classes_set: set[str] = set()
@@ -1572,6 +1592,8 @@ def inference_process(
                     track_details.append((tid, class_name, conf_val, box_list, should_fire))
 
             trigger_classes = sorted(trigger_classes_set)
+            tracking_ms = (time.perf_counter() - stage_started) * 1000.0
+            total_ms = (time.perf_counter() - frame_started) * 1000.0
             done_at = time.monotonic()
             last_heartbeat = done_at
             result = (
@@ -1585,10 +1607,82 @@ def inference_process(
                 max_confidence,
                 track_details,
             )
+            delivery_started = time.perf_counter()
             try:
                 output_queue.put(result, timeout=5.0)
             except (queue.Full, ValueError, OSError):
                 LOG.warning("Could not deliver inference result for %s seq=%s; dropping", name, sequence)
+            delivery_ms = (time.perf_counter() - delivery_started) * 1000.0
+
+            if perf_interval_sec > 0.0:
+                now_perf = time.monotonic()
+                stats = perf_stats.get(name)
+                if stats is None:
+                    stats = {
+                        "window_start": now_perf,
+                        "frames": 0.0,
+                        "tiles": 0.0,
+                        "detections": 0.0,
+                        "tracks": 0.0,
+                        "prepare_ms": 0.0,
+                        "backend_ms": 0.0,
+                        "merge_nms_ms": 0.0,
+                        "policy_ms": 0.0,
+                        "tracking_ms": 0.0,
+                        "total_ms": 0.0,
+                        "delivery_ms": 0.0,
+                    }
+                    perf_stats[name] = stats
+
+                stats["frames"] += 1.0
+                stats["tiles"] += float(len(batches))
+                stats["detections"] += float(len(det))
+                stats["tracks"] += float(len(tracked))
+                stats["prepare_ms"] += prepare_ms
+                stats["backend_ms"] += backend_ms
+                stats["merge_nms_ms"] += merge_nms_ms
+                stats["policy_ms"] += policy_ms
+                stats["tracking_ms"] += tracking_ms
+                stats["total_ms"] += total_ms
+                stats["delivery_ms"] += delivery_ms
+
+                elapsed = now_perf - stats["window_start"]
+                if elapsed >= perf_interval_sec and stats["frames"] > 0:
+                    count = stats["frames"]
+                    avg = lambda key: stats[key] / count
+                    LOG.info(
+                        "Performance %s: %.1f fps | frames=%d tiles/frame=%.2f "
+                        "detections/frame=%.2f tracks/frame=%.2f | avg ms/frame "
+                        "prepare=%.1f backend=%.1f merge_nms=%.1f policy=%.1f "
+                        "tracking=%.1f total=%.1f delivery=%.1f",
+                        name,
+                        count / max(elapsed, 0.001),
+                        int(count),
+                        stats["tiles"] / count,
+                        stats["detections"] / count,
+                        stats["tracks"] / count,
+                        avg("prepare_ms"),
+                        avg("backend_ms"),
+                        avg("merge_nms_ms"),
+                        avg("policy_ms"),
+                        avg("tracking_ms"),
+                        avg("total_ms"),
+                        avg("delivery_ms"),
+                    )
+                    perf_stats[name] = {
+                        "window_start": now_perf,
+                        "frames": 0.0,
+                        "tiles": 0.0,
+                        "detections": 0.0,
+                        "tracks": 0.0,
+                        "prepare_ms": 0.0,
+                        "backend_ms": 0.0,
+                        "merge_nms_ms": 0.0,
+                        "policy_ms": 0.0,
+                        "tracking_ms": 0.0,
+                        "total_ms": 0.0,
+                        "delivery_ms": 0.0,
+                    }
     except BaseException:
         LOG.exception("Inference process failed")
         raise
@@ -3061,27 +3155,61 @@ class TimelapseScheduler:
                     precision=str(origin_info.get("timezone", "")),
                     model_input_size=(int(det_cfg.get("imgsz", 640)), int(det_cfg.get("imgsz", 640))),
                 )
+
                 if ok_snap:
-                    final_sha = snap_hash or msg_or_hash
-                    saved_candidates = sorted(
-                        target_dir.glob(f"*{snap_event_id}*.jpg"),
-                        key=lambda p: p.stat().st_mtime,
-                        reverse=True,
-                    )
-                    if saved_candidates:
-                        disk_sha = hashlib.sha256(saved_candidates[0].read_bytes()).hexdigest()
-                        if final_sha and len(str(final_sha)) == 64 and str(final_sha).lower() != disk_sha:
-                            LOG.warning(
-                                "Forensic timelapse SHA256 mismatch for %s: reported=%s disk=%s",
-                                saved_candidates[0].name,
-                                final_sha,
+                    # The forensic helper returns:
+                    # (success, final_path, sha256)
+                    forensic_path = Path(str(msg_or_hash))
+
+                    if forensic_path.is_file():
+                        disk_sha = hashlib.sha256(
+                            forensic_path.read_bytes()
+                        ).hexdigest()
+
+                        reported_sha = str(snap_hash or "").lower()
+
+                        if (
+                            reported_sha
+                            and len(reported_sha) == 64
+                            and reported_sha != disk_sha
+                        ):
+                            LOG.error(
+                                "Forensic timelapse SHA256 mismatch for %s: "
+                                "reported=%s disk=%s",
+                                forensic_path,
+                                reported_sha,
                                 disk_sha,
                             )
-                        final_sha = disk_sha
-                    self.last_sequence[cam_name] = packet.sequence
-                    LOG.debug("Forensic timelapse saved (%s) sha256=%s", snap_event_id, final_sha)
-                    return
-                LOG.warning("Forensic timelapse fell back to raw JPEG for %s: %s", cam_name, msg_or_hash)
+                            return
+
+                        self.last_sequence[cam_name] = packet.sequence
+
+                        LOG.info(
+                            "Forensic timelapse saved: %s "
+                            "(camera=%s sequence=%s sha256=%s)",
+                            forensic_path,
+                            cam_name,
+                            packet.sequence,
+                            disk_sha,
+                        )
+                        return
+
+                    LOG.error(
+                        "Forensic timelapse reported success but file "
+                        "does not exist: camera=%s returned_path=%s",
+                        cam_name,
+                        msg_or_hash,
+                    )
+                    # Do not mark this sequence as saved.
+                    # Continue into direct JPEG fallback below.
+
+                else:
+                    LOG.warning(
+                        "Forensic timelapse fell back to raw JPEG for %s: %s",
+                        cam_name,
+                        msg_or_hash,
+                    )
+
             except Exception:
                 LOG.exception("Forensic timelapse hook failed for %s; falling back to direct JPEG", cam_name)
 
@@ -3463,10 +3591,29 @@ class Supervisor:
             self.start_camera(name)
         self.start_inference()
 
+
+        LOG.warning(
+            "TIMELAPSE DIAGNOSTIC: startup enabled=%s interval=%s output=%s cameras=%s",
+            self.timelapse.enabled,
+            self.timelapse.global_interval,
+            self.timelapse.output_dir,
+            list(self.cfg["cameras"].keys()),
+        )
+
         if self.timelapse.enabled:
             for name in self.cfg["cameras"]:
-                self.timelapse.configure_camera(name, self.cfg["cameras"][name].get("timelapse"))
+                self.timelapse.configure_camera(
+                    name,
+                    self.cfg["cameras"][name].get("timelapse"),
+                )
+
             self.timelapse.start()
+        else:
+            LOG.error(
+                "TIMELAPSE DIAGNOSTIC: startup skipped because enabled=False"
+            )
+
+
 
         health_cfg = self.cfg.get("health", {})
         health_interval = max(5, int(health_cfg.get("interval_seconds", 30)))
@@ -3914,7 +4061,7 @@ def run_self_test() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=f"Bipod Live v{VERSION} supervised event recorder")
-    parser.add_argument("-c", "--config", default="bipod-config.yaml")
+    parser.add_argument("-c", "--config", default="config.yaml")
     parser.add_argument("--backend", choices=["auto", "ov", "rtx", "rknn", "vulkan"], default=None, help="override detection.backend")
     parser.add_argument("--check-config", action="store_true", help="validate config and model path then exit")
     parser.add_argument("--self-test", action="store_true", help="run built-in reliability self-tests then exit")
