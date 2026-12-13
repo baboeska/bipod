@@ -1534,6 +1534,13 @@ def inference_process(
             trigger_count = 0
             max_confidence = 0.0
 
+
+            tracks_out: list[tuple[int, str]] = []
+            trigger_classes_set: set[str] = set()
+            trigger_count = 0
+            max_confidence = 0.0
+            track_details: list[tuple[int, str, float, list[float], bool]] = []
+
             if len(tracked):
                 tracker_ids = getattr(tracked, "tracker_id", None)
                 confs = getattr(tracked, "confidence", None)
@@ -1543,15 +1550,25 @@ def inference_process(
                 for idx in range(len(tracked)):
                     c_id = int(tracked.class_id[idx])
                     class_name = id_to_name.get(c_id, str(c_id))
-                    conf_val = float(confs[idx]) if confs is not None and idx < len(confs) else 0.0
-                    if conf_val > max_confidence:
-                        max_confidence = conf_val
+                    conf_val = (
+                        float(confs[idx])
+                        if confs is not None and idx < len(confs)
+                        else 0.0
+                    )
+
+                    max_confidence = max(max_confidence, conf_val)
 
                     raw_tid = tracker_ids[idx] if tracker_ids is not None else None
-                    tid = int(raw_tid) if raw_tid is not None and int(raw_tid) >= 0 else -1
+                    tid = (
+                        int(raw_tid)
+                        if raw_tid is not None and int(raw_tid) >= 0
+                        else -1
+                    )
+
                     if tid >= 0:
                         tracks_out.append((tid, class_name))
 
+                    # Evaluate stationary filtering exactly once per detection.
                     should_fire = True
                     if stationary_enabled and tid >= 0:
                         should_fire = stationary_filter.should_trigger(
@@ -1562,34 +1579,15 @@ def inference_process(
                             frame_width=frame_w,
                             now_ts=now_ts,
                         )
+
                     if should_fire:
                         trigger_classes_set.add(class_name)
                         trigger_count += 1
 
-            track_details: list[tuple[int, str, float, list[float], bool]] = []
-            if len(tracked):
-                tracker_ids = getattr(tracked, "tracker_id", None)
-                confs = getattr(tracked, "confidence", None)
-                now_ts = time.monotonic()
-                frame_w = frame.shape[1]
-                for idx in range(len(tracked)):
-                    c_id = int(tracked.class_id[idx])
-                    class_name = id_to_name.get(c_id, str(c_id))
-                    conf_val = float(confs[idx]) if confs is not None and idx < len(confs) else 0.0
-                    raw_tid = tracker_ids[idx] if tracker_ids is not None else None
-                    tid = int(raw_tid) if raw_tid is not None and int(raw_tid) >= 0 else -1
-                    should_fire = True
-                    if stationary_enabled and tid >= 0:
-                        should_fire = stationary_filter.should_trigger(
-                            cam_name=name,
-                            track_id=tid,
-                            class_name=class_name,
-                            xyxy=tracked.xyxy[idx],
-                            frame_width=frame_w,
-                            now_ts=now_ts,
-                        )
                     box_list = [float(v) for v in tracked.xyxy[idx]]
-                    track_details.append((tid, class_name, conf_val, box_list, should_fire))
+                    track_details.append(
+                        (tid, class_name, conf_val, box_list, should_fire)
+                    )
 
             trigger_classes = sorted(trigger_classes_set)
             tracking_ms = (time.perf_counter() - stage_started) * 1000.0
@@ -2660,7 +2658,7 @@ class CameraRecorder:
             return
 
         for tid, class_name, conf_val, xyxy, should_fire in track_details:
-            if tid < 0 or not should_fire:
+            if tid < 0:
                 continue
             if conf_val < min_conf:
                 continue
