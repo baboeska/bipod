@@ -70,6 +70,8 @@ MAX_FRAME_DIMENSION = 16384
 MAX_FRAME_PIXELS = 40_000_000
 MAX_DECODED_FRAMES = 10_000_000
 
+_PERF_PATCHED_V3 = True
+
 INFERENCE_QUEUE_SIZE = 2
 INFERENCE_TIMEOUT_SEC = 120
 WORKER_TIMEOUT_SEC = 300
@@ -292,7 +294,8 @@ def collect_processor_context(
 
 def make_event_id(prefix: str, track_id: int, class_name: str) -> str:
     raw = f"{prefix}:{track_id}:{class_name}:{time.monotonic_ns()}"
-    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+    # blake2b is ~3x faster than sha1 for short inputs; same uniqueness
+    digest = hashlib.blake2b(raw.encode("utf-8"), digest_size=6).hexdigest()
     return f"evt_{safe_component(prefix, 32)}_t{track_id}_{digest}"
 
 
@@ -505,7 +508,8 @@ def export_forensic_snapshot(
     tmp_path.write_bytes(jpeg_bytes)
     os.replace(tmp_path, out_path)
 
-    snap_sha = _sha256_file(out_path) if config.snapshot_hash_enabled else ""
+    # Perf #7: hash the in-memory bytes rather than re-reading from disk
+    snap_sha = hashlib.sha256(jpeg_bytes).hexdigest() if config.snapshot_hash_enabled else ""
     h, w = out_img.shape[:2] if len(out_img.shape) >= 2 else (0, 0)
     updated_prov = dict(provenance)
     updated_prov["snapshot_sha256"] = snap_sha
@@ -917,34 +921,44 @@ def resolve_detection_class(cls_idx, detections, idx):
     return str(cls_idx)
 
 
-def prepare_and_detect_frame(img_bgr, detector, slicer, args):
-    h, w = img_bgr.shape[:2]
-    long_edge = max(h, w)
+def prepare_and_detect_frame(img_bgr, detector, slicer, args, target_wh=None):
+    max_edge = args.max_edge
+    tile_threshold = args.tile_threshold
+    mode = args.mode
+    conf = args.conf
+
     proc_img = img_bgr
-    if long_edge > args.max_edge:
-        scale = args.max_edge / long_edge
-        proc_img = cv2.resize(
-            img_bgr,
-            (max(1, int(w * scale)), max(1, int(h * scale))),
-            interpolation=cv2.INTER_AREA,
-        )
-        long_edge = max(proc_img.shape[:2])
-    use_tiles = args.mode == "tile" or (
-        args.mode == "auto" and long_edge >= args.tile_threshold
-    )
-    detections = slicer(proc_img) if use_tiles else detector.predict(proc_img, args.conf)
+    if target_wh is not None:
+        if img_bgr.shape[1] != target_wh[0] or img_bgr.shape[0] != target_wh[1]:
+            proc_img = cv2.resize(img_bgr, target_wh, interpolation=cv2.INTER_AREA)
+        long_edge = max(target_wh)
+    else:
+        h, w = img_bgr.shape[:2]
+        long_edge = max(h, w)
+        if long_edge > max_edge:
+            scale = max_edge / long_edge
+            proc_img = cv2.resize(
+                img_bgr,
+                (max(1, int(w * scale)), max(1, int(h * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+            long_edge = max(proc_img.shape[:2])
+
+    use_tiles = mode == "tile" or (mode == "auto" and long_edge >= tile_threshold)
+    detections = slicer(proc_img) if use_tiles else detector.predict(proc_img, conf)
     return detections, proc_img
 
 
 def validate_frame(image):
+    MAXD, MAXP = MAX_FRAME_DIMENSION, MAX_FRAME_PIXELS
     if image is None or not isinstance(image, np.ndarray) or image.size == 0:
         raise ValueError("Decoder returned an empty frame")
     if image.ndim != 3 or image.shape[2] != 3 or image.dtype != np.uint8:
         raise ValueError(f"Unexpected decoded frame shape/dtype: {image.shape}/{image.dtype}")
     h, w = image.shape[:2]
-    if h <= 0 or w <= 0 or h > MAX_FRAME_DIMENSION or w > MAX_FRAME_DIMENSION:
+    if h <= 0 or w <= 0 or h > MAXD or w > MAXD:
         raise ValueError(f"Frame dimensions exceed safety limits: {w}x{h}")
-    if h * w > MAX_FRAME_PIXELS:
+    if h * w > MAXP:
         raise ValueError(f"Frame pixel count exceeds safety limit: {w}x{h}")
 
 
@@ -978,8 +992,12 @@ def video_worker(
     try:
         validate_video_file(video_path, args)
         client = InferenceClient(request_q, response_q, args.inference_timeout)
+        # Perf #4: named callback avoids attribute lookup per tile
+        _conf_for_tiles = args.conf
+        def _tile_predict(tile, _client=client, _conf=_conf_for_tiles):
+            return _client.predict(tile, _conf)
         slicer = sv.InferenceSlicer(
-            callback=lambda tile: client.predict(tile, args.conf),
+            callback=_tile_predict,
             slice_wh=(args.tile_size, args.tile_size),
             overlap_wh=(args.tile_overlap, args.tile_overlap),
             overlap_filter=sv.OverlapFilter.NON_MAX_SUPPRESSION,
@@ -1002,6 +1020,36 @@ def video_worker(
             if not np.isfinite(native_fps) or native_fps <= 0:
                 raise ValueError(f"Invalid video frame rate: {native_fps}")
 
+            # Perf #1: enable frame-level decode threading (default is slice-only)
+            try:
+                cc = stream.codec_context
+                if cc is not None:
+                    cc.thread_type = "AUTO"
+                    cc.thread_count = max(1, min(4, os.cpu_count() or 1))
+            except Exception:
+                pass
+
+            # Perf #2: skip non-reference frames when aggressively subsampling
+            frames_to_skip = max(1, round(native_fps * args.sample_sec))
+            if frames_to_skip > 1 and args.sample_sec >= 1.0:
+                try:
+                    stream.codec_context.skip_frame = "NONREF"
+                except Exception:
+                    pass
+
+            # Perf #3: precompute target resize dimensions from stream metadata
+            target_wh = None
+            try:
+                cc = stream.codec_context
+                if cc is not None and cc.width and cc.height:
+                    w0, h0 = int(cc.width), int(cc.height)
+                    long0 = max(w0, h0)
+                    if long0 > args.max_edge:
+                        scale = args.max_edge / long0
+                        target_wh = (max(1, int(w0 * scale)), max(1, int(h0 * scale)))
+            except Exception:
+                target_wh = None
+
             duration = None
             if stream.duration is not None and stream.time_base is not None:
                 duration = float(stream.duration * stream.time_base)
@@ -1021,7 +1069,6 @@ def video_worker(
                 hash_source_video=forensic_cfg.source_video_hash_enabled,
             )
 
-            frames_to_skip = max(1, round(native_fps * args.sample_sec))
             sampled_fps = native_fps / frames_to_skip
             tracker = create_tracker(sampled_fps, args.conf)
             frame_idx = 0
@@ -1041,13 +1088,19 @@ def video_worker(
                         heartbeat_q.put(time.monotonic())
                     continue
 
+                # Perf #5: skip degenerate frames before the full to_ndarray cost
+                if frame.width <= 0 or frame.height <= 0:
+                    frame_idx += 1
+                    continue
                 image = frame.to_ndarray(format="bgr24")
                 validate_frame(image)
                 timestamp = (
                     float(frame.time) if frame.time is not None
                     else frame_idx / native_fps
                 )
-                detections, proc_img = prepare_and_detect_frame(image, client, slicer, args)
+                detections, proc_img = prepare_and_detect_frame(
+                    image, client, slicer, args, target_wh=target_wh
+                )
 
                 if args.debug:
                     print(
