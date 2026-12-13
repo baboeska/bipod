@@ -43,6 +43,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import html
 import re
 import socket
 import struct
@@ -531,7 +532,7 @@ _ISO_TS_PATTERNS = [
 _FILENAME_TS_PATTERNS = [
     re.compile(
         r"(?<!\d)(?P<y>20\d{2})[-_]?(?P<m>0[1-9]|1[0-2])[-_]?(?P<d>[0-2]\d|3[01])"
-        r"[T _-](?P<H>[01]\d|2[0-3])[-_:]?(?P<M>[0-5]\d)[-_:]?(?P<S>[0-5]\d)(?!\d)"
+        r"[T _-](?P<H>[0-2]\d)[:_-]?(?P<M>[0-5]\d)[:_-]?(?P<S>[0-5]\d)(?!\d)"
     ),
 ]
 
@@ -1141,7 +1142,7 @@ def extract_jpeg_metadata_bytes(jpeg_bytes: bytes) -> dict[str, Any]:
                 rf"<bipod:{tag}>(.*?)</bipod:{tag}>", text, re.DOTALL
             )
             if m:
-                result[tag] = m.group(1)
+                result[tag] = html.unescape(m.group(1))
 
     # --- EXIF UserComment JSON -------------------------------------------
     if exif_payload:
@@ -2198,6 +2199,12 @@ def build_snapshot_provenance(
     confidence: float,
     detection_timestamp_sec: float,
     snapshot_shape: tuple[int, ...],
+    capture_timestamp: str = "",
+    capture_timestamp_utc: str = "",
+    monotonic_timestamp_sec: float | None = None,
+    source_type: str = "",
+    camera: str = "",
+    **extra: Any,
 ) -> dict[str, Any]:
     snap_h, snap_w = int(snapshot_shape[0]), int(snapshot_shape[1])
     now_local = datetime.now().astimezone()
@@ -2223,7 +2230,16 @@ def build_snapshot_provenance(
         "track_id": int(track_id),
         "confidence": round(float(confidence), 4),
         "snapshot_dimensions": f"{snap_w}x{snap_h}",
+        "capture_timestamp": capture_timestamp,
+        "capture_timestamp_utc": capture_timestamp_utc,
+        "capture_timestamp_exif": _iso_to_exif_datetime(capture_timestamp),
+        "monotonic_timestamp_sec": monotonic_timestamp_sec,
+        "source_type": source_type,
+        "camera": camera,
     })
+    for k, v in extra.items():
+        if v is not None:
+            record[k] = v
     return record
 
 
