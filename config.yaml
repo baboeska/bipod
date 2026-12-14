@@ -13,78 +13,129 @@
 #   RK3568   : yolo26s-rk3568-int8.rknn
 #
 # Backup this file before editing it.
-#
 # ============================================================================
 
-timezone: "NZST-12NZDT,M9.5.0,M4.1.0/3"  # local timezone
+timezone: "NZST-12NZDT,M9.5.0,M4.1.0/3"   # POSIX TZ; drives log/path/mtime clocks
 
 # ============================================================================
-# CAMERAS
+# CAMERAS  — one block per camera; every per-camera field is optional
 # ============================================================================
 
 cameras:
 
   webcam:
-    source: 0
+    source: 0                              # OpenCV device index
 
   driveway:
-    source: "rtsp://user:password@192.168.1.100:554/stream1"
-    frame_mode: tile        # optional per-camera override
-    auto_max: 2560          # optional per-camera cap
+    source: "rtsp://user:password@192.168.1.100:554/stream1"   # RTSP URL
+    frame_mode: tile                       # auto|resize|tile — override global
+    auto_max: 2560                         # long-edge cap in auto mode (0=off)
 
   backyard:
     source: "rtsp://user:password@192.168.1.101:554/stream1"
-    confidence: 0.35  # camera override
-
-    classes:
-      - person
-      - bird
+    confidence: 0.35                       # per-camera detection threshold
+    classes: [person, bird]                # per-camera allow-list
+    exclude: []                            # per-camera exclude-list
 
   shed_night:
-    source: "http://192.168.1.150:81/stream"
-
+    source: "http://192.168.1.150:81/stream"   # HTTP MJPEG endpoint
+    interval: 2.0                          # seconds between inferences (override)
     junk_filter:
-      enabled: false  # dark scenes
+      enabled: false                       # dark scenes trigger false junk
+      min_resolution: 120                  # reject frames smaller than this
+      log_interval_seconds: 60             # rate-limit junk warnings
+
+  # Per-camera overrides fully demonstrated:
+  # interval: 1.0
+  # imgsz: 640
+  # frame_mode: auto | resize | tile
+  # auto_max: 0
+  # tile_size: 640
+  # tile_overlap: 128
+  # classes: [person]
+  # exclude: [cat]
+  # snapshots:
+  #   enabled: true
+  #   mode: crop                          # crop|full
+  #   crop_padding: 0.15
+  #   min_confidence: 0.55
+  #   jpeg_quality: 85
+  # timelapse:
+  #   interval_seconds: 60
+  #   jpeg_quality: 90
+  # meshtastic: true
+  # meshtastic_classes: [person]
+  # meshtastic_blocked_classes: []
+  # meshtastic_cooldown_seconds: 60
 
 # ============================================================================
-# DETECTION
+# DETECTION  — model first, then thresholds, then classes, then geometry
 # ============================================================================
 
 detection:
 
-  frame_mode: auto          # auto | resize | tile
-  auto_max: 1920            # max width/height in auto mode before tiling/resizing (0 = off)
+  model: "./yolo26s_openvino_model"        # model path/dir
 
-  backend: auto  # auto | ov | rtx | rknn
+  backend: auto                            # auto|ov|rtx|rknn|vulkan
 
-  model: "./yolo26s_openvino_model"
+  device: AUTO                             # AUTO|CPU|GPU|NPU|<index>
 
-  device: AUTO
+  confidence: 0.40                         # primary threshold; lower=more detections
 
-  confidence: 0.40  # lower=more detections
-  confidence_floor: 0.25
+  confidence_floor: 0.25                   # lower bound after per-camera overrides
 
-  interval: 1.0  # seconds, less is better for detectionbut it's also nice to have a usable computer.
+  interval: 1.0                            # seconds between inferences
 
-  classes:
-    - person
-    - car
-    - truck
-    - bird
+  classes: [person, car, truck, bird]      # global allow-list
 
-  exclude:
-    - cat
+  exclude: [cat]                           # global exclude-list
 
-  tile_size: 640 # 704 for RF-DETR L
-  tile_overlap: 128
-  tile_nms_threshold: 0.5
+  frame_mode: auto                         # auto|resize|tile
+
+  auto_max: 1920                           # long-edge cap in auto mode (0=off)
+
+  imgsz: 640                               # target inference square size
+
+  tile_size: 640                           # tile edge in tile mode (704 for RF-DETR L)
+
+  tile_overlap: 128                        # tile overlap in pixels
+
+  tile_threshold: 1000                     # bipod-image: min long edge to tile
+
+  tile_nms_threshold: 0.5                  # NMS IoU used to merge tiles
+
+  log_level: INFO                          # DEBUG|INFO|WARNING|ERROR (inference process)
+
+  performance_log_interval_sec: 60         # per-camera perf log cadence (0=disable)
 
   stationary_vehicles:
-    enabled: true
-    iou_threshold: 0.75
-    min_move_ratio: 0.06
-    anchor_ttl_seconds: 120.0
-    hold_seconds: 8.0
+    enabled: true                          # suppress parked-vehicle re-triggers
+    iou_threshold: 0.75                    # IoU considered "same spot"
+    min_move_ratio: 0.06                   # movement fraction of width to confirm motion
+    anchor_ttl_seconds: 120.0              # forget parked anchors after this
+    hold_seconds: 8.0                      # ignore stationary triggers for this long
+
+# ============================================================================
+# SHARED CLASS POLICY (used by bipod-image.py)
+# ============================================================================
+
+priority:                                  # ordering for '+' labels and folder names
+  - person
+  - car
+  - truck
+  - bus
+  - motorcycle
+  - bicycle
+  - train
+  - boat
+  - cow
+  - sheep
+  - horse
+  - bird
+  - dog
+  - cat
+
+multi_category_mode: combine               # combine|copy_each|single
 
 # ============================================================================
 # RECORDING
@@ -92,40 +143,54 @@ detection:
 
 recording:
 
-  output_dir: "Bipod_Events"
+  output_dir: "Bipod_Events"               # root for mp4 events + snapshots
 
-  folder_order:
-    - label
-    - date
-    - camera
+  folder_order: [label, date, camera]      # folder nesting order
 
-  fourcc: "mp4v"
+  fourcc: "mp4v"                           # mp4v|avc1|...
 
-  fps: 15
+  fps: 15                                  # output video fps
 
-  prebuffer_seconds: 8
-  prebuffer_max_mb: 128
+  prebuffer_seconds: 8                     # seconds kept before trigger
 
-  post_event_seconds: 15
+  prebuffer_max_mb: 128                    # cap on ring-buffer memory
 
-  max_event_seconds: 3600
+  post_event_seconds: 15                   # continue recording after trigger ends
+
+  max_event_seconds: 3600                  # hard cap per event
 
 # ============================================================================
-# TIMELAPSE
+# TIMELAPSE  — periodic stills independent of events
 # ============================================================================
 
 timelapse:
 
   enabled: true
 
-  interval_seconds: 60
+  interval_seconds: 255
 
   jpeg_quality: 90
 
-  min_free_disk_gb: 5.0
+  min_free_disk_gb: 5.0                    # skip timelapse below this free space
 
 # ============================================================================
-# STORAGE
+# SNAPSHOTS  — peak-track JPEGs (precedence: per-cam > here > forensics.*)
+# ============================================================================
+
+snapshots:
+
+  enabled: true                            # save peak-confidence frame per track
+
+  mode: crop                               # crop|full — crop is ~10x smaller
+
+  crop_padding: 0.15                       # padding around box in crop mode
+
+  min_confidence: 0.55                     # skip weak detections
+
+  jpeg_quality: 85                         # 1..100
+
+# ============================================================================
+# STORAGE  — cleanup of archived mp4 events (snapshot JPEGs not tracked)
 # ============================================================================
 
 storage:
@@ -134,113 +199,135 @@ storage:
 
   max_size_gb: 100
 
-  minimum_free_disk_gb: 5.0
+  minimum_free_disk_gb: 5.0                # refuse events below this free space
 
-  cleanup_trigger_percent: 95
-  cleanup_target_percent: 85
+  cleanup_trigger_percent: 95              # start cleanup at this % of max_size_gb
+
+  cleanup_target_percent: 85               # stop cleanup at this %
 
   retention_days: 30
 
   cleanup_interval_minutes: 10
 
 # ============================================================================
-# TRACKING
+# TRACKING  — ByteTrack tuning
 # ============================================================================
 
 tracking:
 
-  activation_threshold: 0.5
+  activation_threshold: 0.5                # confidence to start a track
 
-  minimum_consecutive_frames: 2
+  minimum_consecutive_frames: 2            # frames before track is confirmed
 
-  minimum_iou_threshold: 0.1
+  minimum_iou_threshold: 0.1               # IoU for association
 
-  lost_track_buffer: 30
+  lost_track_buffer: 30                    # frames before track is dropped
 
-  reference_fps: 15
+  reference_fps: 15                        # fps used for buffer math
 
-  high_conf_det_threshold: 0.5
+  high_conf_det_threshold: 0.5             # second-stage activation threshold
 
 tracks:
 
-  enabled: true
+  enabled: true                            # write per-track CSV
 
-  csv: "tracks.csv"
+  csv: "tracks.csv"                        # filename inside output_dir
 
-  expiry_seconds: 15.0
+  expiry_seconds: 15.0                     # drop idle tracks after this
 
-  min_duration_seconds: 0.0
+  min_duration_seconds: 0.0                # only emit rows longer than this
 
 # ============================================================================
-# CAMERA CONNECTIONS
+# CAMERA CONNECTIONS  — network timeouts and reconnection
 # ============================================================================
 
 capture:
 
-  open_timeout_ms: 10000
+  open_timeout_ms: 10000                   # stream open timeout
 
-  read_timeout_ms: 10000
+  read_timeout_ms: 10000                   # per-read timeout
 
 reconnection:
 
-  enabled: true
+  enabled: true                            # auto-reconnect on failure
 
-  initial_delay: 1.0
+  initial_delay: 1.0                       # first retry delay (seconds)
 
-  maximum_delay: 30.0
+  maximum_delay: 30.0                      # cap on exponential backoff
 
-  backoff_multiplier: 2.0
+  backoff_multiplier: 2.0                  # multiplier per retry
 
-  maximum_failed_reads: 5
+  maximum_failed_reads: 5                  # consecutive failures before reconnect
 
-  frozen_frame_timeout: 0.0
+  frozen_frame_timeout: 0.0                # seconds before frozen-frame reset (0=off)
 
-  stable_connection_reset: 60.0
+  stable_connection_reset: 60.0            # reset backoff after this stable period
 
 # ============================================================================
-# FRAME FILTERING
+# FRAME FILTERING  — reject black/uniform/tiny frames before inference
 # ============================================================================
 
 junk_filter:
 
   enabled: true
 
-  min_resolution: 120
+  min_resolution: 120                      # reject frames smaller than this
 
-  log_interval_seconds: 60
+  log_interval_seconds: 60                 # rate-limit junk warnings
 
 # ============================================================================
-# MESHTASTIC
+# NOTIFICATIONS  — Meshtastic (LoRa) and MeshCore
 # ============================================================================
 
 meshtastic:
 
-  enabled: false
+  enabled: false                           # enable Meshtastic alerts
 
-  port: null
+  port: null                               # serial port; null = auto-detect
 
   channel_index: 0
 
-  classes:
-    - person
+  classes: [person]                        # classes that trigger alerts
 
-  cooldown_seconds: 60
+  blocked_classes: []                      # classes that never trigger
+
+  cooldown_seconds: 60                     # per-camera+class cooldown
+
+  prefix: "Bipod"
+
+meshcore:
+
+  enabled: false                           # enable MeshCore alerts
+
+  transport: serial                        # serial|ble|tcp
+
+  port: null                               # device or host; null = auto
+
+  tcp_port: 5000                           # only used when transport=tcp
+
+  channel_index: 0
+
+  recipient: null                          # null = broadcast; else contact name
+
+  classes: [person]                        # classes that trigger alerts
+
+  cooldown_seconds: 60                     # per-camera cooldown
 
   prefix: "Bipod"
 
 # ============================================================================
-# HEALTH
+# HEALTH  — supervisor timeouts
 # ============================================================================
 
 health:
 
-  interval_seconds: 30
+  interval_seconds: 30                     # health-check cadence
 
-  model_load_timeout_seconds: 180
+  model_load_timeout_seconds: 180          # abort startup after this
 
-  inference_timeout_seconds: 90
+  inference_timeout_seconds: 90            # per-frame inference timeout
 
-  camera_frame_timeout_seconds: 45
+  camera_frame_timeout_seconds: 45         # per-camera frame-stall timeout
 
 # ============================================================================
 # LOGGING
@@ -248,42 +335,57 @@ health:
 
 logging:
 
-  level: INFO
+  level: INFO                              # DEBUG|INFO|WARNING|ERROR
 
-  max_bytes: 10000000
+  max_bytes: 10000000                      # per-file size cap
 
-  backup_count: 5
+  backup_count: 5                          # rotated files kept
 
 # ============================================================================
-# FORENSICS
+# FORENSICS  — hashing, watermarking, provenance (advanced; last to touch)
 # ============================================================================
 
 forensics:
 
-  enabled: true
-  videos_enabled: true
-  snapshots_enabled: true
-  watermark_enabled: true
-  watermark_position: "bottom_left"
-  watermark_compact: "auto"
-  watermark_transparency: 0.85
-  sha256_snapshot_enabled: true
-  embed_container_metadata: true
-  write_sidecar: true
-  sample_frame_hashes: true
-  hmac_key_env: "BIPOD_FORENSIC_HMAC_KEY"
-  jpeg_quality: 92
+  enabled: true                            # master forensic enable
+
+  videos_enabled: true                     # apply policy to event videos
+
+  snapshots_enabled: true                  # apply policy to forensic snapshots
+
+  watermark_enabled: true                  # render visible watermark
+
+  watermark_position: "bottom_left"        # bottom_left|bottom_right|top_left|top_right
+
+  watermark_compact: "auto"                # auto|true|false
+
+  watermark_transparency: 0.85             # 0.0..1.0
+
+  sha256_snapshot_enabled: true            # bipod-live: hash exports (top-level wins)
+
+  sha256_enabled: true                     # bipod-image: hash sorted copies
+
+  embed_container_metadata: true           # write metadata into mp4 container
+
+  write_sidecar: true                      # write .json sidecar per asset
+
+  sample_frame_hashes: true                # hash sample frames per video
+
+  hmac_key_env: "BIPOD_FORENSIC_HMAC_KEY"  # env var holding HMAC key
+
+  jpeg_quality: 92                         # forensic JPEG quality
+
   sha256:
-    snapshot_hash_enabled: true                     # logged in events.csv
-    source_video_hash_enabled: false                # embedded in XMP + logged in CSVs
+    snapshot_hash_enabled: true            # fallback if top-level missing
+    source_video_hash_enabled: false       # hash source video on ingest (slow)
 
-  best_track_snapshots_enabled: true      # this is the one that's off by default
-  best_track_snapshot_mode: crop          # crop | full_frame
-  best_track_crop_padding: 0.15
-  best_track_min_confidence: 0.0          # raise to e.g. 0.5 to only save confident tracks
-
+  # Fallbacks if the `snapshots:` block above is absent. Keep in sync.
+  best_track_snapshots_enabled: true       # fallback for snapshots.enabled
+  best_track_snapshot_mode: crop           # crop|full_frame
+  best_track_crop_padding: 0.15            # padding around box in crop mode
+  best_track_min_confidence: 0.55          # skip weak detections (was 0.0)
 
   origin:
-    site: ""
-    operator: ""
-    location: ""
+    site: ""                               # free-form site name
+    operator: ""                           # operator name
+    location: ""                           # free-form location
