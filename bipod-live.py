@@ -45,6 +45,8 @@ except ImportError:  # pragma: no cover
     yaml = None  # type: ignore[assignment]
 
 VERSION = "4.24"
+
+_PERF_PATCHED_V4 = True
 SCRIPT_DIR = Path(__file__).resolve().parent
 LOG = logging.getLogger("bipod")
 
@@ -879,6 +881,52 @@ def _resolve_target_infer_size(imgsz: int, tile_size: int) -> int:
     return max(32, chosen) if chosen > 0 else 640
 
 
+# Perf: cached tile geometries keyed by (work_h, work_w, tile_size, overlap, target_sz).
+_TILE_GEOM_CACHE: dict[tuple[int, int, int, int, int], list[tuple[int, int, int, int, float, float, bool]]] = {}
+
+
+def _make_tile_geometry(
+    work_h: int, work_w: int, tile_size: int, overlap: int, target_sz: int,
+) -> list[tuple[int, int, int, int, float, float, bool]]:
+    """Return cached (ox, oy, th, tw, tsx_ratio, tsy_ratio, needs_resize) tuples.
+
+    Ratios are th/target_sz and tw/target_sz; multiply by cap_scale in the caller.
+    """
+    key = (int(work_h), int(work_w), int(tile_size), int(overlap), int(target_sz))
+    cached = _TILE_GEOM_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    out: list[tuple[int, int, int, int, float, float, bool]] = []
+    step = max(1, int(tile_size) - int(overlap))
+    h, w = int(work_h), int(work_w)
+    ts = int(tile_size)
+
+    if ts <= 0 or (h <= ts and w <= ts):
+        out.append((0, 0, h, w, 1.0, 1.0, h != target_sz or w != target_sz))
+        _TILE_GEOM_CACHE[key] = out
+        return out
+
+    ys = list(range(0, max(1, h - ts + 1), step))
+    xs = list(range(0, max(1, w - ts + 1), step))
+    if not ys or ys[-1] != max(0, h - ts):
+        ys.append(max(0, h - ts))
+    if not xs or xs[-1] != max(0, w - ts):
+        xs.append(max(0, w - ts))
+
+    for y in ys:
+        for x in xs:
+            th = min(h, y + ts) - y
+            tw = min(w, x + ts) - x
+            needs_resize = th != target_sz or tw != target_sz
+            tsx = float(tw) / float(target_sz)
+            tsy = float(th) / float(target_sz)
+            out.append((x, y, th, tw, tsx, tsy, needs_resize))
+
+    _TILE_GEOM_CACHE[key] = out
+    return out
+
+
 def _prepare_inference_batches(
     frame: np.ndarray,
     frame_mode: str,
@@ -886,11 +934,13 @@ def _prepare_inference_batches(
     tile_size: int,
     tile_overlap: int,
     auto_max: int = 0,
+    target_sz: int = 0,
 ) -> list[tuple[int, int, float, float, np.ndarray]]:
     """Return `(ox, oy, scale_x, scale_y, img_bgr)` batches for `detector.predict_bgr`."""
     orig_h, orig_w = frame.shape[:2]
     mode = _normalize_frame_mode(frame_mode, "auto")
-    target_sz = _resolve_target_infer_size(imgsz, tile_size)
+    # Perf #7: allow caller to pre-supply target_sz to skip re-resolution
+    target_sz = int(target_sz) if target_sz and int(target_sz) > 0 else _resolve_target_infer_size(imgsz, tile_size)
     t_size = int(tile_size) if int(tile_size) > 0 else target_sz
     t_overlap = max(0, int(tile_overlap))
     max_dim_cap = max(0, int(auto_max))
@@ -919,18 +969,23 @@ def _prepare_inference_batches(
         use_tile = t_size > 0 and (wh > t_size or ww > t_size)
 
     if use_tile:
+        geom = _make_tile_geometry(wh, ww, t_size, t_overlap, target_sz)
         out_batches: list[tuple[int, int, float, float, np.ndarray]] = []
-        for ox, oy, tile in make_tiles(work_frame, t_size, t_overlap):
-            th, tw = tile.shape[:2]
-            if th != target_sz or tw != target_sz:
+        for ox, oy, th, tw, tsx_ratio, tsy_ratio, needs_resize in geom:
+            tile = work_frame[oy : oy + th, ox : ox + tw]
+            if needs_resize:
                 interp = cv2.INTER_AREA if (target_sz < tw or target_sz < th) else cv2.INTER_LINEAR
                 tile_resized = cv2.resize(tile, (target_sz, target_sz), interpolation=interp)
-                tsx = (float(tw) / float(target_sz)) * cap_scale_x
-                tsy = (float(th) / float(target_sz)) * cap_scale_y
+                tsx = tsx_ratio * cap_scale_x
+                tsy = tsy_ratio * cap_scale_y
                 out_batches.append((ox, oy, tsx, tsy, tile_resized))
             else:
                 out_batches.append((ox, oy, cap_scale_x, cap_scale_y, tile))
         return out_batches
+
+    # Perf #4: skip resize when already at target size
+    if wh == target_sz and ww == target_sz:
+        return [(0, 0, cap_scale_x, cap_scale_y, work_frame)]
 
     if mode == "resize" or (wh != target_sz or ww != target_sz):
         interp = cv2.INTER_AREA if (target_sz < ww or target_sz < wh) else cv2.INTER_LINEAR
@@ -977,6 +1032,7 @@ class StationaryFilter:
         self.hold_sec = float(hold_sec)
         self.anchors: dict[str, list[dict[str, Any]]] = {}
         self.track_history: dict[tuple[str, int], dict[str, Any]] = {}
+        self._min_move_px_cache: dict[tuple[str, int], float] = {}
 
     @staticmethod
     def _iou(box_a, box_b) -> float:
@@ -1005,7 +1061,9 @@ class StationaryFilter:
             return True
 
         cam_anchors = self.anchors.setdefault(cam_name, [])
-        cam_anchors[:] = [a for a in cam_anchors if (now_ts - a["last_seen"]) < self.anchor_ttl_sec]
+        # Perf #5: only allocate a new list when there is something to prune
+        if cam_anchors:
+            cam_anchors[:] = [a for a in cam_anchors if (now_ts - a["last_seen"]) < self.anchor_ttl_sec]
 
         for anchor in cam_anchors:
             if anchor["cls"] == cls_norm and self._iou(xyxy, anchor["xyxy"]) >= self.iou_thresh:
@@ -1031,7 +1089,13 @@ class StationaryFilter:
         curr_cy = 0.5 * (float(xyxy[1]) + float(xyxy[3]))
 
         dist = ((curr_cx - start_cx) ** 2 + (curr_cy - start_cy) ** 2) ** 0.5
-        if dist >= (max(1, int(frame_width)) * self.min_move_ratio):
+        # Perf #5: min_move_px precomputed once per (cam, frame_width)
+        _min_move_key = (cam_name, int(frame_width))
+        _min_move_px = self._min_move_px_cache.get(_min_move_key)
+        if _min_move_px is None:
+            _min_move_px = max(1, int(frame_width)) * self.min_move_ratio
+            self._min_move_px_cache[_min_move_key] = _min_move_px
+        if dist >= _min_move_px:
             state["confirmed_moving"] = True
             return True
 
@@ -1051,6 +1115,37 @@ def _normalize_class_tokens(values: Any) -> set[str]:
     return {str(v).strip().lower() for v in values if str(v).strip()}
 
 
+# Perf: caches that persist for the life of the inference process.
+# Config is immutable at runtime, so these never need invalidation.
+_CLASS_TOKEN_CACHE: dict[int, frozenset[str]] = {}
+_POLICY_TOKEN_CACHE: dict[tuple, frozenset[str]] = {}
+
+
+def _cached_class_tokens(cid: int, id_to_name: dict[int, str]) -> frozenset[str]:
+    """Return the frozen token set for a class id, cached across frames."""
+    tokens = _CLASS_TOKEN_CACHE.get(cid)
+    if tokens is not None:
+        return tokens
+    cid_tok = str(int(cid)).strip().lower()
+    name_tok = str(id_to_name.get(int(cid), "")).strip().lower()
+    tokens = frozenset(t for t in (cid_tok, name_tok) if t)
+    _CLASS_TOKEN_CACHE[cid] = tokens
+    return tokens
+
+
+def _cached_policy_tokens(raw: Any) -> frozenset[str]:
+    """Return the frozen token set for a policy list, cached across frames."""
+    if not raw:
+        return frozenset()
+    key = tuple(str(v) for v in raw)
+    cached = _POLICY_TOKEN_CACHE.get(key)
+    if cached is not None:
+        return cached
+    frozen = frozenset(_normalize_class_tokens(raw))
+    _POLICY_TOKEN_CACHE[key] = frozen
+    return frozen
+
+
 def _filter_detections_by_policy(
     det: Any,
     id_to_name: dict[int, str],
@@ -1064,16 +1159,15 @@ def _filter_detections_by_policy(
     if len(det) == 0:
         return det
 
-    g_allow = _normalize_class_tokens(global_allow)
-    c_allow = _normalize_class_tokens(cam_allow)
-    g_excl = _normalize_class_tokens(global_exclude)
-    c_excl = _normalize_class_tokens(cam_exclude)
+    # Perf: policy token sets are cached; only class tokens need a lookup
+    g_allow = _cached_policy_tokens(global_allow)
+    c_allow = _cached_policy_tokens(cam_allow)
+    g_excl = _cached_policy_tokens(global_exclude)
+    c_excl = _cached_policy_tokens(cam_exclude)
 
     keep_flags: list[bool] = []
     for cid in det.class_id:
-        cid_tok = str(int(cid)).strip().lower()
-        name_tok = str(id_to_name.get(int(cid), "")).strip().lower()
-        tokens = {t for t in (cid_tok, name_tok) if t}
+        tokens = _cached_class_tokens(int(cid), id_to_name)
 
         if tokens & c_excl:
             keep_flags.append(False)
@@ -1279,6 +1373,8 @@ def inference_process(
 
         trackers: dict[str, Any] = {}
         generations: dict[str, int] = {}
+        # Perf #2: class-id → name mapping is stable per detector; persist across frames
+        id_to_name_persistent: dict[int, str] = {}
         last_heartbeat = time.monotonic()
         rr_names = list(input_queues.keys())
         rr_idx = 0
@@ -1373,6 +1469,7 @@ def inference_process(
                 tile_size=tile_size,
                 tile_overlap=tile_overlap,
                 auto_max=auto_max,
+                target_sz=effective_target_sz,
             )
             prepare_ms = (time.perf_counter() - stage_started) * 1000.0
 
@@ -1414,7 +1511,8 @@ def inference_process(
                 name_chunks.append(names_arr)
 
             stage_started = time.perf_counter()
-            id_to_name: dict[int, str] = {}
+            # Perf #2: reuse the persistent id→name map; update only with new mappings
+            id_to_name = id_to_name_persistent
             if box_chunks:
                 all_boxes = box_chunks[0] if len(box_chunks) == 1 else np.vstack(box_chunks)
                 all_scores = score_chunks[0] if len(score_chunks) == 1 else np.concatenate(score_chunks)
@@ -1446,8 +1544,12 @@ def inference_process(
                         all_names = np.empty((0,), dtype=object)
 
                 if len(all_boxes):
+                    # Perf #2: only write mappings whose value actually changed
                     for cid_val, cname_val in zip(all_cids.tolist(), all_names.tolist()):
-                        id_to_name[int(cid_val)] = str(cname_val)
+                        cid_int = int(cid_val)
+                        cname_str = str(cname_val)
+                        if id_to_name.get(cid_int) != cname_str:
+                            id_to_name[cid_int] = cname_str
                     det = sv.Detections(
                         xyxy=all_boxes,
                         confidence=all_scores,
@@ -1995,6 +2097,12 @@ class TrackLedger:
         now_mono: float,
         trigger_classes: list[str] | None = None,
     ) -> None:
+        # Perf #6: nothing to record — skip now_iso() syscall + format
+        if not tracks and not trigger_classes:
+            with self._lock:
+                self._expire_locked(now_mono)
+            return
+
         now_iso_local = now_iso()
         with self._lock:
             for track_id, class_name in tracks:
