@@ -1,3 +1,4 @@
+from __future__ import annotations
 from flask import (
     Flask, render_template, request, Response,
     send_file, abort, redirect, url_for,
@@ -8,6 +9,8 @@ import time
 import os
 import re
 import cv2
+
+
 
 BASE = Path(__file__).resolve().parent
 CONFIG_PATH = BASE / "config.yaml"
@@ -292,4 +295,4 @@ if __name__ == "__main__":
     import webbrowser
     import threading
     threading.Timer(1.5, lambda: webbrowser.open("http://127.0.0.1:6195/")).start()
-    app.run(host="127.0.0.1", port=6195, debug=False)
+    app.run(host="0.0.0.0", port=6195, debug=False)
