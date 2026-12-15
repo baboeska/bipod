@@ -2,27 +2,20 @@
 {% block title %}Bipod — Log{% endblock %}
 {% block content %}
   <h1>Log</h1>
-  <p class="muted">Last <strong>{{ lines_count }}</strong> lines of <code>bipod.log</code>.</p>
+  <p class="muted">Last {{ lines_count }} lines of <code>{{ log_path }}</code>.</p>
 
-  <form class="inline" method="get" action="{{ url_for('view_log') }}">
+  <form method="get" action="{{ url_for('view_log') }}" style="margin-bottom:0.75rem;display:flex;gap:0.5rem;align-items:center;">
     <label for="lines">Lines:</label>
-    <input type="number" id="lines" name="lines" value="{{ lines_count }}" min="10" max="10000" step="10">
+    <input type="number" id="lines" name="lines" value="{{ lines_count }}" min="10" max="10000" step="10" style="width:6rem;">
     <button type="submit">Refresh</button>
-    <label style="margin-left: 1rem;">
-      <input type="checkbox" id="live-toggle" checked> Live
-    </label>
+    <label><input type="checkbox" id="live-toggle" checked> Live</label>
   </form>
 
-  {% if lines %}
-    <pre id="log-pre">{% for line in lines %}{{ line }}
+  <pre id="log-pre">{% for line in lines %}{{ line }}
 {% endfor %}</pre>
-  {% else %}
-    <pre id="log-pre"></pre>
-    <div class="card"><p class="muted">Log file is empty or not found.</p></div>
-  {% endif %}
 
   <script>
-    (function () {
+    (() => {
       const pre = document.getElementById('log-pre');
       const toggle = document.getElementById('live-toggle');
       let es = null;
@@ -30,19 +23,12 @@
       function connect() {
         if (es) return;
         es = new EventSource("{{ url_for('stream_logs') }}");
-
-        es.onmessage = function (e) {
-          // Append the new line to the bottom of the <pre>
-          pre.textContent += e.data + "\n";
-          // Keep the scroll pinned to the bottom only if already near it
+        es.onmessage = e => {
           const nearBottom = (window.innerHeight + window.scrollY) >= (document.body.offsetHeight - 100);
-          if (nearBottom) {
-            window.scrollTo(0, document.body.scrollHeight);
-          }
+          pre.textContent += e.data + "\n";
+          if (nearBottom) window.scrollTo(0, document.body.scrollHeight);
         };
-
-        es.onerror = function () {
-          // Browser retries automatically; drop the reference so toggling works
+        es.onerror = () => {
           if (es) { es.close(); es = null; }
         };
       }
@@ -51,14 +37,8 @@
         if (es) { es.close(); es = null; }
       }
 
-      toggle.addEventListener('change', function () {
-        if (toggle.checked) connect(); else disconnect();
-      });
-
-      // Start connected (checkbox defaults to checked)
+      toggle.addEventListener('change', () => (toggle.checked ? connect() : disconnect()));
       if (toggle.checked) connect();
-
-      // Clean up if the page is navigated away from
       window.addEventListener('beforeunload', disconnect);
     })();
   </script>
