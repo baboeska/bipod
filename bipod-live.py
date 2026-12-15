@@ -3166,6 +3166,7 @@ class Supervisor:
         self.cam_procs[name] = proc
         self.cam_stops[name] = stop_ev
         self.cam_state[name] = "starting"
+        self.cam_last_packet_at[name] = time.monotonic()
         LOG.info("Started camera worker %s (pid=%s)", name, proc.pid)
 
     def _stop_camera(self, name: str, reason: str, force: bool = False) -> None:
@@ -3175,6 +3176,7 @@ class Supervisor:
             terminate_process(proc, stop_ev, grace_sec=2.0, force_immediately=force)
         self.recorders[name].close(reason=reason)
         self.cam_state[name] = "stopped"
+        self.cam_last_packet_at.pop(name, None)
 
     def _start_inference(self) -> None:
         det = self.cfg.get("detection", {})
@@ -3258,6 +3260,7 @@ class Supervisor:
             self.cam_detail[name] = detail
             if state == "connected":
                 self.cam_restarts[name] = 0
+                self.cam_last_packet_at[name] = time.monotonic()
             LOG.info("Camera %s -> %s %s", name, state, f"({detail})" if detail else "")
 
         while True:
@@ -3385,9 +3388,17 @@ class Supervisor:
                 self._restart_inference(f"model load exceeded {model_load_timeout:.0f}s")
             return
 
+        # Remove pending entries for cameras that are no longer connected
+        active_pending = {
+            k: since for k, since in self.infer_pending_since.items()
+            if self.cam_state.get(k[0]) == "connected"
+        }
+        self.infer_pending_since = active_pending
+
         stale_pending = [k for k, since in self.infer_pending_since.items() if now - since > infer_timeout]
-        if stale_pending and (now - self.infer_last_activity > infer_timeout):
-            self._restart_inference(f"no inference output for >{infer_timeout:.0f}s")
+        if stale_pending:
+            self._restart_inference(f"no inference output for >{infer_timeout:.0f}s (stalled on {stale_pending[0][0]})")
+
 
     def _log_health_summary(self) -> None:
         cams = ", ".join(f"{n}:{self.cam_state.get(n, '?')}" for n in self.cfg["cameras"])
