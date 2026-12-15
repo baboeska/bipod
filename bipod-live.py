@@ -204,6 +204,7 @@ def is_junk_frame(
     frame: np.ndarray,
     min_resolution: int = 120,
     small_64: np.ndarray | None = None,
+    small_gray_64: np.ndarray | None = None,
 ) -> str | None:
     """Reject empty, tiny, extreme-aspect, black, uniform, or blown-white frames."""
     if frame is None or frame.size == 0:
@@ -217,8 +218,12 @@ def is_junk_frame(
     if aspect < 0.25 or aspect > 4.0:
         return f"aspect_ratio_out_of_range ({aspect:.2f})"
 
-    small = small_64 if small_64 is not None else cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA)
-    grey = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    if small_gray_64 is not None:
+        grey = small_gray_64
+    else:
+        small = small_64 if small_64 is not None else cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA)
+        grey = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
     mean_val = float(grey.mean())
     std_val = float(grey.std())
 
@@ -606,10 +611,13 @@ class HttpMjpegStream:
                 if start != -1:
                     end = self._buf.find(eoi, start + 2)
                     if end != -1:
-                        jpg = bytes(self._buf[start : end + 2])
-                        del self._buf[: end + 2]
-                        arr = np.frombuffer(jpg, dtype=np.uint8)
+                        mv = memoryview(self._buf)[start : end + 2]
+                        arr = np.frombuffer(mv, dtype=np.uint8)
                         frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                        del arr
+                        mv.release()
+                        del mv
+                        del self._buf[: end + 2]
                         if frame is not None and frame.size > 0:
                             return True, frame
                         continue
@@ -633,7 +641,10 @@ class HttpMjpegStream:
 
     def release(self) -> None:
         self._opened = False
-        self._buf.clear()
+        try:
+            self._buf.clear()
+        except BufferError:
+            self._buf = bytearray()
         if self._resp is not None:
             try:
                 self._resp.close()
@@ -797,11 +808,13 @@ def camera_process(
                 failed = 0
                 reason = ""
                 small_64: np.ndarray | None = None
+                small_gray_64: np.ndarray | None = None
                 if frozen_timeout > 0 or junk_enabled:
                     small_64 = cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA)
+                    small_gray_64 = cv2.cvtColor(small_64, cv2.COLOR_BGR2GRAY)
 
-                if frozen_timeout > 0 and small_64 is not None:
-                    signature = hash(small_64[::2, ::2].tobytes())
+                if frozen_timeout > 0 and small_gray_64 is not None:
+                    signature = hash(small_gray_64[::2, ::2].tobytes())
                     if signature != last_sig:
                         last_sig, last_change = signature, now
                     elif now - last_change >= frozen_timeout:
@@ -813,6 +826,7 @@ def camera_process(
                         frame,
                         min_resolution=junk_min_resolution,
                         small_64=small_64,
+                        small_gray_64=small_gray_64,
                     )
                     if junk_reason is not None:
                         junk_counts[junk_reason] = junk_counts.get(junk_reason, 0) + 1
@@ -881,17 +895,13 @@ def _resolve_target_infer_size(imgsz: int, tile_size: int) -> int:
     return max(32, chosen) if chosen > 0 else 640
 
 
-# Perf: cached tile geometries keyed by (work_h, work_w, tile_size, overlap, target_sz).
 _TILE_GEOM_CACHE: dict[tuple[int, int, int, int, int], list[tuple[int, int, int, int, float, float, bool]]] = {}
 
 
 def _make_tile_geometry(
     work_h: int, work_w: int, tile_size: int, overlap: int, target_sz: int,
 ) -> list[tuple[int, int, int, int, float, float, bool]]:
-    """Return cached (ox, oy, th, tw, tsx_ratio, tsy_ratio, needs_resize) tuples.
-
-    Ratios are th/target_sz and tw/target_sz; multiply by cap_scale in the caller.
-    """
+    """Return cached (ox, oy, th, tw, tsx_ratio, tsy_ratio, needs_resize) tuples."""
     key = (int(work_h), int(work_w), int(tile_size), int(overlap), int(target_sz))
     cached = _TILE_GEOM_CACHE.get(key)
     if cached is not None:
@@ -939,7 +949,6 @@ def _prepare_inference_batches(
     """Return `(ox, oy, scale_x, scale_y, img_bgr)` batches for `detector.predict_bgr`."""
     orig_h, orig_w = frame.shape[:2]
     mode = _normalize_frame_mode(frame_mode, "auto")
-    # Perf #7: allow caller to pre-supply target_sz to skip re-resolution
     target_sz = int(target_sz) if target_sz and int(target_sz) > 0 else _resolve_target_infer_size(imgsz, tile_size)
     t_size = int(tile_size) if int(tile_size) > 0 else target_sz
     t_overlap = max(0, int(tile_overlap))
@@ -983,7 +992,6 @@ def _prepare_inference_batches(
                 out_batches.append((ox, oy, cap_scale_x, cap_scale_y, tile))
         return out_batches
 
-    # Perf #4: skip resize when already at target size
     if wh == target_sz and ww == target_sz:
         return [(0, 0, cap_scale_x, cap_scale_y, work_frame)]
 
@@ -1033,6 +1041,7 @@ class StationaryFilter:
         self.anchors: dict[str, list[dict[str, Any]]] = {}
         self.track_history: dict[tuple[str, int], dict[str, Any]] = {}
         self._min_move_px_cache: dict[tuple[str, int], float] = {}
+        self._last_prune_ts: float = 0.0
 
     @staticmethod
     def _iou(box_a, box_b) -> float:
@@ -1047,6 +1056,18 @@ class StationaryFilter:
         area_b = max(0.0, float(box_b[2] - box_b[0])) * max(0.0, float(box_b[3] - box_b[1]))
         return inter / max(1e-6, area_a + area_b - inter)
 
+    def _prune_stale_tracks(self, now_ts: float) -> None:
+        if (now_ts - self._last_prune_ts) < 10.0:
+            return
+        self._last_prune_ts = now_ts
+        max_age = max(self.anchor_ttl_sec, self.hold_sec * 4.0, 30.0)
+        stale_keys = [
+            k for k, st in self.track_history.items()
+            if (now_ts - float(st.get("last_seen", st.get("first_seen", now_ts)))) > max_age
+        ]
+        for k in stale_keys:
+            self.track_history.pop(k, None)
+
     def should_trigger(
         self,
         cam_name: str,
@@ -1060,8 +1081,9 @@ class StationaryFilter:
         if cls_norm not in self.VEHICLE_CLASSES:
             return True
 
+        self._prune_stale_tracks(now_ts)
+
         cam_anchors = self.anchors.setdefault(cam_name, [])
-        # Perf #5: only allocate a new list when there is something to prune
         if cam_anchors:
             cam_anchors[:] = [a for a in cam_anchors if (now_ts - a["last_seen"]) < self.anchor_ttl_sec]
 
@@ -1076,10 +1098,13 @@ class StationaryFilter:
             self.track_history[key] = {
                 "start_xyxy": np.asarray(xyxy, dtype=np.float32).copy(),
                 "confirmed_moving": False,
+                "anchored": False,
                 "first_seen": now_ts,
+                "last_seen": now_ts,
             }
             return False
 
+        state["last_seen"] = now_ts
         if state["confirmed_moving"]:
             return True
 
@@ -1089,7 +1114,6 @@ class StationaryFilter:
         curr_cy = 0.5 * (float(xyxy[1]) + float(xyxy[3]))
 
         dist = ((curr_cx - start_cx) ** 2 + (curr_cy - start_cy) ** 2) ** 0.5
-        # Perf #5: min_move_px precomputed once per (cam, frame_width)
         _min_move_key = (cam_name, int(frame_width))
         _min_move_px = self._min_move_px_cache.get(_min_move_key)
         if _min_move_px is None:
@@ -1099,7 +1123,12 @@ class StationaryFilter:
             state["confirmed_moving"] = True
             return True
 
-        if (now_ts - state["first_seen"]) > self.hold_sec and self._iou(xyxy, state["start_xyxy"]) >= self.iou_thresh:
+        if (
+            not state.get("anchored")
+            and (now_ts - state["first_seen"]) > self.hold_sec
+            and self._iou(xyxy, state["start_xyxy"]) >= self.iou_thresh
+        ):
+            state["anchored"] = True
             cam_anchors.append({
                 "cls": cls_norm,
                 "xyxy": np.asarray(xyxy, dtype=np.float32).copy(),
@@ -1115,8 +1144,6 @@ def _normalize_class_tokens(values: Any) -> set[str]:
     return {str(v).strip().lower() for v in values if str(v).strip()}
 
 
-# Perf: caches that persist for the life of the inference process.
-# Config is immutable at runtime, so these never need invalidation.
 _CLASS_TOKEN_CACHE: dict[int, frozenset[str]] = {}
 _POLICY_TOKEN_CACHE: dict[tuple, frozenset[str]] = {}
 
@@ -1159,7 +1186,6 @@ def _filter_detections_by_policy(
     if len(det) == 0:
         return det
 
-    # Perf: policy token sets are cached; only class tokens need a lookup
     g_allow = _cached_policy_tokens(global_allow)
     c_allow = _cached_policy_tokens(cam_allow)
     g_excl = _cached_policy_tokens(global_exclude)
@@ -1373,7 +1399,6 @@ def inference_process(
 
         trackers: dict[str, Any] = {}
         generations: dict[str, int] = {}
-        # Perf #2: class-id → name mapping is stable per detector; persist across frames
         id_to_name_persistent: dict[int, str] = {}
         last_heartbeat = time.monotonic()
         rr_names = list(input_queues.keys())
@@ -1511,7 +1536,6 @@ def inference_process(
                 name_chunks.append(names_arr)
 
             stage_started = time.perf_counter()
-            # Perf #2: reuse the persistent id→name map; update only with new mappings
             id_to_name = id_to_name_persistent
             if box_chunks:
                 all_boxes = box_chunks[0] if len(box_chunks) == 1 else np.vstack(box_chunks)
@@ -1544,7 +1568,6 @@ def inference_process(
                         all_names = np.empty((0,), dtype=object)
 
                 if len(all_boxes):
-                    # Perf #2: only write mappings whose value actually changed
                     for cid_val, cname_val in zip(all_cids.tolist(), all_names.tolist()):
                         cid_int = int(cid_val)
                         cname_str = str(cname_val)
@@ -2097,7 +2120,6 @@ class TrackLedger:
         now_mono: float,
         trigger_classes: list[str] | None = None,
     ) -> None:
-        # Perf #6: nothing to record — skip now_iso() syscall + format
         if not tracks and not trigger_classes:
             with self._lock:
                 self._expire_locked(now_mono)
@@ -2215,6 +2237,10 @@ class StorageManager:
         self.interval = max(30, int(cfg.get("cleanup_interval_minutes", 10)) * 60)
         self.lock = threading.RLock()
         self._closed = False
+        self._partial_cache_bytes: int = 0
+        self._partial_cache_at: float = 0.0
+        self._disk_free_cache_bytes: int = 0
+        self._disk_free_cache_at: float = 0.0
         self.db = sqlite3.connect(output / "bipod-index.sqlite3", timeout=30, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
@@ -2242,6 +2268,15 @@ class StorageManager:
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_events_label ON events(label)")
         self.db.commit()
         self.reconcile()
+
+    def get_free_disk_bytes(self, max_age_sec: float = 2.0) -> int:
+        now = time.monotonic()
+        if (now - self._disk_free_cache_at) < max_age_sec:
+            return self._disk_free_cache_bytes
+        free_bytes = shutil.disk_usage(self.output).free
+        self._disk_free_cache_bytes = int(free_bytes)
+        self._disk_free_cache_at = now
+        return self._disk_free_cache_bytes
 
     def _validate_media(self, path: Path) -> tuple[bool, float]:
         if not path.is_file() or path.stat().st_size < 4096:
@@ -2368,21 +2403,28 @@ class StorageManager:
             )
             self.db.commit()
 
-    def disk_accounting(self) -> dict[str, int]:
+    def disk_accounting(self, force_refresh: bool = False) -> dict[str, int]:
         with self.lock:
             row = self.db.execute("SELECT COALESCE(SUM(size), 0) FROM events").fetchone()
             indexed_bytes = int(row[0] or 0)
-        partial_bytes = 0
+        now = time.monotonic()
+        if force_refresh or (now - self._partial_cache_at) >= 5.0:
+            partial_bytes = 0
+            try:
+                for p in self.output.glob("**/*.partial.mp4"):
+                    try:
+                        partial_bytes += p.stat().st_size
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            self._partial_cache_bytes = partial_bytes
+            self._partial_cache_at = now
+        else:
+            partial_bytes = self._partial_cache_bytes
+
         try:
-            for p in self.output.glob("**/*.partial.mp4"):
-                try:
-                    partial_bytes += p.stat().st_size
-                except OSError:
-                    pass
-        except OSError:
-            pass
-        try:
-            free_bytes = shutil.disk_usage(self.output).free
+            free_bytes = self.get_free_disk_bytes(max_age_sec=0.0 if force_refresh else 2.0)
         except OSError:
             free_bytes = 0
         return {
@@ -2403,7 +2445,7 @@ class StorageManager:
                     "SELECT id, path, size, started, protected FROM events "
                     "WHERE status IN ('complete', 'recovered') ORDER BY started ASC"
                 ).fetchall()
-                acct = self.disk_accounting()
+                acct = self.disk_accounting(force_refresh=True)
                 indexed_usage = acct["indexed_bytes"]
                 total_usage = acct["total_archive_bytes"]
                 free = acct["disk_free_bytes"]
@@ -2529,6 +2571,7 @@ class CameraRecorder:
         self.primary_track_id: int = 0
         self._best_track_candidates: dict[int, dict[str, Any]] = {}
         self.writer: cv2.VideoWriter | None = None
+        self.writer_size: tuple[int, int] | None = None
         self.tmp: Path | None = None
         self.final: Path | None = None
         self.event_id: str | None = None
@@ -2574,7 +2617,7 @@ class CameraRecorder:
 
     def _start(self, packet: FramePacket) -> None:
         try:
-            free_bytes = shutil.disk_usage(self.output).free
+            free_bytes = self.storage.get_free_disk_bytes(max_age_sec=2.0)
             if free_bytes < self.storage.min_free:
                 now_mono = time.monotonic()
                 self.suppressed_disk_refusals += 1
@@ -2670,6 +2713,7 @@ class CameraRecorder:
             return
 
         self.writer = writer
+        self.writer_size = (w, h)
         self.event_start = packet.timestamp
         self.event_start_iso = now_iso()
         self.last_written = -1.0
@@ -2677,18 +2721,23 @@ class CameraRecorder:
         self._best_track_candidates.clear()
 
         cutoff = packet.timestamp - self.pre_seconds
-        pre_packets = [item for item in self.buffer if item.timestamp >= cutoff]
-        if not pre_packets and self.buffer:
+        pre_packets = [
+            item for item in self.buffer
+            if item.timestamp >= cutoff and item.frame.shape[:2] == (h, w)
+        ]
+        if not pre_packets and self.buffer and self.buffer[-1].frame.shape[:2] == (h, w):
             pre_packets = [self.buffer[-1]]
         for item in pre_packets:
             self._write_frame(item)
 
-        LOG.info("Recording event %s on %s -> %s", self.event_id, self.name, self.final)
+        LOG.info("Recording event %s (%dx%d) on %s -> %s", self.event_id, w, h, self.name, self.final)
 
     def _write_frame(self, item: FramePacket) -> None:
         if self.writer is None:
             return
         if item.timestamp <= self.last_written:
+            return
+        if self.writer_size is not None and item.frame.shape[:2] != (self.writer_size[1], self.writer_size[0]):
             return
         try:
             self.writer.write(item.frame)
@@ -2716,6 +2765,7 @@ class CameraRecorder:
         if matched_pkt is None or matched_pkt.frame is None or matched_pkt.frame.size == 0:
             return
 
+        copied_frame: np.ndarray | None = None
         for tid, cls_name, conf_val, box_xyxy, _should_fire in track_details:
             if int(tid) < 0:
                 continue
@@ -2725,12 +2775,14 @@ class CameraRecorder:
                 conf_f = 0.0
             prev = self._best_track_candidates.get(int(tid))
             if prev is None or conf_f > float(prev.get("confidence", -1.0)):
+                if copied_frame is None:
+                    copied_frame = matched_pkt.frame.copy()
                 self._best_track_candidates[int(tid)] = {
                     "track_id": int(tid),
                     "class_name": str(cls_name or "unknown"),
                     "confidence": conf_f,
                     "xyxy": list(box_xyxy) if box_xyxy else [],
-                    "frame": matched_pkt.frame.copy(),
+                    "frame": copied_frame,
                     "frame_ts": float(matched_pkt.timestamp),
                     "frame_wall_ts": (
                         float(matched_pkt.captured_at_wall)
@@ -2829,6 +2881,7 @@ class CameraRecorder:
         start_iso = self.event_start_iso
 
         self.writer = None
+        self.writer_size = None
         self.tmp = None
         self.final = None
         self.event_id = None
@@ -2925,6 +2978,19 @@ class CameraRecorder:
         self._trim_buffer(packet.timestamp - self.pre_seconds)
 
         active = (packet.timestamp - self.last_activity) <= self.grace
+        if self.writer is not None and self.writer_size is not None:
+            w, h = packet.frame.shape[1], packet.frame.shape[0]
+            if (w, h) != self.writer_size:
+                LOG.info(
+                    "Resolution changed on %s (%dx%d -> %dx%d); rotating event recording",
+                    self.name,
+                    self.writer_size[0],
+                    self.writer_size[1],
+                    w,
+                    h,
+                )
+                self._finish(packet.timestamp)
+
         if self.writer is None and active:
             self._start(packet)
 
@@ -2937,7 +3003,7 @@ class CameraRecorder:
             elif packet.timestamp - self.last_disk_check >= 5.0:
                 self.last_disk_check = packet.timestamp
                 try:
-                    if shutil.disk_usage(self.output).free < self.storage.min_free:
+                    if self.storage.get_free_disk_bytes(max_age_sec=2.0) < self.storage.min_free:
                         LOG.critical("Stopping event %s on %s: disk below reserve", self.event_id, self.name)
                         self._finish(packet.timestamp)
                 except OSError:
@@ -3247,8 +3313,7 @@ class Supervisor:
             if gen > prev_gen:
                 self.cam_generations[name] = gen
                 self.recorders[name].close(reason=f"stream generation {gen}")
-                self.cam_pending = {k: v for k, v in self.infer_pending_since.items() if k[0] != name}
-                self.infer_pending_since = self.cam_pending
+                self.infer_pending_since = {k: v for k, v in self.infer_pending_since.items() if k[0] != name}
                 q_in = self.infer_input_queues.get(name)
                 if q_in is not None:
                     while True:
@@ -3388,7 +3453,6 @@ class Supervisor:
                 self._restart_inference(f"model load exceeded {model_load_timeout:.0f}s")
             return
 
-        # Remove pending entries for cameras that are no longer connected
         active_pending = {
             k: since for k, since in self.infer_pending_since.items()
             if self.cam_state.get(k[0]) == "connected"
@@ -3398,7 +3462,6 @@ class Supervisor:
         stale_pending = [k for k, since in self.infer_pending_since.items() if now - since > infer_timeout]
         if stale_pending:
             self._restart_inference(f"no inference output for >{infer_timeout:.0f}s (stalled on {stale_pending[0][0]})")
-
 
     def _log_health_summary(self) -> None:
         cams = ", ".join(f"{n}:{self.cam_state.get(n, '?')}" for n in self.cfg["cameras"])
@@ -3511,15 +3574,24 @@ def main(argv: list[str] | None = None) -> int:
 
     ctx = mp.get_context("spawn")
     supervisor = Supervisor(cfg, ctx)
+    force_exit_timer: threading.Timer | None = None
 
     def _handle_signal(signum, _frame) -> None:
+        nonlocal force_exit_timer
         LOG.info("Received signal %s; requesting shutdown", signum)
         supervisor.stop_event.set()
-        threading.Timer(4.0, lambda: os._exit(1)).start()
+        if force_exit_timer is None:
+            force_exit_timer = threading.Timer(4.0, lambda: os._exit(1))
+            force_exit_timer.daemon = True
+            force_exit_timer.start()
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
-    return supervisor.run()
+    try:
+        return supervisor.run()
+    finally:
+        if force_exit_timer is not None:
+            force_exit_timer.cancel()
 
 
 if __name__ == "__main__":
