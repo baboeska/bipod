@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Bipod Live v4.24 - supervised multi-camera event recorder (unified backends).
+1823-16122026
 
 Architecture:
   * One restartable capture process per camera (RTSP/HTTP/OpenCV reconnection,
