@@ -3616,22 +3616,65 @@ class Supervisor:
             self._restart_inference(f"no inference output for >{infer_timeout:.0f}s (stalled on {stale_pending[0][0]})")
 
 
+    @staticmethod
+    def _proc_rss_mb(pid: int | None) -> float:
+        if not pid:
+            return 0.0
+        try:
+            with open(f"/proc/{pid}/statm", "r", encoding="utf-8") as f:
+                pages = int(f.read().split()[1])
+            return pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024)
+        except OSError:
+            return 0.0
+
     def _log_health_summary(self) -> None:
-        cams = ", ".join(f"{n}:{self.cam_state.get(n, '?')}" for n in self.cfg["cameras"])
+        now = time.monotonic()
+        cam_parts = []
+        child_pids = []
+
+        for n in self.cfg["cameras"]:
+            state = self.cam_state.get(n, "?")
+            proc = self.cam_procs.get(n)
+            if proc is not None and proc.pid:
+                child_pids.append(proc.pid)
+            last_pkt = self.cam_last_packet_at.get(n)
+            age = f"{max(0.0, now - last_pkt):.1f}s" if last_pkt is not None else "-"
+            restarts = self.cam_restarts.get(n, 0)
+            rec = self.recorders.get(n)
+            rec_tag = ",rec" if (rec is not None and rec.writer is not None) else ""
+            cam_parts.append(f"{n}:{state}(age={age},rst={restarts}{rec_tag})")
+
+        if self.infer_proc is not None and self.infer_proc.pid:
+            child_pids.append(self.infer_proc.pid)
+
+        sup_mb = self._proc_rss_mb(os.getpid())
+        children_mb = sum(self._proc_rss_mb(pid) for pid in child_pids)
+        infer_age = max(0.0, now - self.infer_last_activity)
+        pending = len(self.infer_pending_since)
+
         acct = self.storage.disk_accounting()
         free_gib = acct["disk_free_bytes"] / (1024**3)
         idx_gib = acct["indexed_bytes"] / (1024**3)
         part_gib = acct["partial_bytes"] / (1024**3)
         active_events = sum(1 for r in self.recorders.values() if r.writer is not None)
+
         LOG.info(
-            "Health: infer=%s cameras=[%s] active_events=%d archive=%.2fGiB (partial=%.2fGiB) free=%.2fGiB",
+            "Health: infer=%s(age=%.1fs,pending=%d) cameras=[%s] active_events=%d "
+            "archive=%.2fGiB (partial=%.2fGiB) free=%.2fGiB mem=%.0f+%.0f=%.0fMiB",
             "ready" if self.infer_ready else "starting",
-            cams,
+            infer_age,
+            pending,
+            ", ".join(cam_parts),
             active_events,
             idx_gib,
             part_gib,
             free_gib,
+            sup_mb,
+            children_mb,
+            sup_mb + children_mb,
         )
+
+
 
     def run(self) -> int:
         interval = float(self.cfg.get("health", {}).get("interval_seconds", 30))
