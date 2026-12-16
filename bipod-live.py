@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Bipod Live v4.24 - supervised multi-camera event recorder (unified backends).
-1823-16122026
 
 Architecture:
   * One restartable capture process per camera (RTSP/HTTP/OpenCV reconnection,
@@ -8,8 +7,7 @@ Architecture:
   * One supervised inference process sharing a single backend detector
     (`ov`, `rtx`, `rknn`, or `auto`) across all cameras.
   * Main process owns event recording, pre-event buffers, SQLite archive,
-    per-camera timelapse scheduling, peak-confidence track snapshots,
-    stationary vehicle gating, and cleanup.
+    per-camera timelapse scheduling, stationary vehicle gating, and cleanup.
   * Bounded IPC queues with active request/generation tracking and recovery.
 """
 from __future__ import annotations
@@ -46,8 +44,6 @@ except ImportError:  # pragma: no cover
     yaml = None  # type: ignore[assignment]
 
 VERSION = "4.24"
-
-_PERF_PATCHED_V4 = True
 SCRIPT_DIR = Path(__file__).resolve().parent
 LOG = logging.getLogger("bipod")
 
@@ -86,6 +82,7 @@ def resolve_path(value: str | Path, base: Path = SCRIPT_DIR) -> Path:
 
 def safe_name(value) -> str:
     value = str(value)
+
     return "".join(
         c if c.isalnum() or c in "-_"
         else "_"
@@ -110,189 +107,6 @@ def _resolve_folder_order(raw_order: Any) -> list[str]:
         if tok in allowed and tok not in out:
             out.append(tok)
     return out
-
-
-def _get_snapshot_cfg(cfg: dict[str, Any] | None) -> dict[str, Any]:
-    """Read canonical 'snapshots' config mapping."""
-    if not isinstance(cfg, dict):
-        return {}
-    val = cfg.get("snapshots")
-    return val if isinstance(val, dict) else {}
-
-
-def _crop_frame_with_padding(
-    frame: np.ndarray,
-    xyxy: list[float] | tuple[float, ...] | None,
-    padding: float = 0.15,
-    fallback_full_frame: bool = True,
-) -> np.ndarray:
-    """Crop a padded bounding box from frame; fall back to full frame if invalid."""
-    if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
-        return frame
-    if not xyxy or len(xyxy) < 4:
-        return frame if fallback_full_frame else np.empty((0, 0, 3), dtype=frame.dtype)
-
-    h, w = frame.shape[:2]
-    try:
-        x1, y1, x2, y2 = float(xyxy[0]), float(xyxy[1]), float(xyxy[2]), float(xyxy[3])
-    except (TypeError, ValueError):
-        return frame if fallback_full_frame else np.empty((0, 0, 3), dtype=frame.dtype)
-
-    if x2 <= x1 or y2 <= y1:
-        return frame if fallback_full_frame else np.empty((0, 0, 3), dtype=frame.dtype)
-
-    bw = x2 - x1
-    bh = y2 - y1
-    pad = max(0.0, float(padding))
-    px1 = max(0, int(np.floor(x1 - bw * pad)))
-    py1 = max(0, int(np.floor(y1 - bh * pad)))
-    px2 = min(w, int(np.ceil(x2 + bw * pad)))
-    py2 = min(h, int(np.ceil(y2 + bh * pad)))
-
-    if px2 <= px1 or py2 <= py1:
-        return frame if fallback_full_frame else np.empty((0, 0, 3), dtype=frame.dtype)
-
-    return frame[py1:py2, px1:px2]
-
-
-def _write_plain_jpeg_atomic(image: np.ndarray, final_path: Path, quality: int = 85) -> bool:
-    """Encode a BGR numpy image as a plain JPEG and write atomically."""
-    if image is None or not isinstance(image, np.ndarray) or image.size == 0:
-        return False
-    q = max(1, min(100, int(quality)))
-    ok, enc = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), q])
-    if not ok or enc is None:
-        return False
-    tmp_path = final_path.parent / f".{final_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
-    try:
-        final_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path.write_bytes(enc.tobytes())
-        os.replace(tmp_path, final_path)
-        return True
-    except OSError:
-        tmp_path.unlink(missing_ok=True)
-        return False
-
-
-class FfmpegPipeWriter:
-    """VideoWriter-compatible adapter piping raw BGR frames to ffmpeg.
-
-    `codec` is passed straight to ffmpeg's -c:v, so hardware encoders are
-    selectable per platform without touching OpenCV's build. Examples:
-      - h264_rkmpp    (Rockchip MPP, RK3568)
-      - h264_v4l2m2m  (generic ARM Linux)
-      - h264_vaapi    (Intel/AMD Linux)
-      - h264_nvenc    (NVIDIA)
-      - h264_qsv      (Intel)
-      - h264_mf       (Windows Media Foundation)
-    """
-
-    def __init__(
-        self,
-        path: Path,
-        fps: float,
-        width: int,
-        height: int,
-        codec: str = "libx264",
-        ffmpeg_bin: str = "ffmpeg",
-        extra_args: list[str] | None = None,
-    ) -> None:
-        self.path = Path(path)
-        self.width = int(width)
-        self.height = int(height)
-        self._proc: subprocess.Popen | None = None
-        self._broken = False
-        args = [
-            ffmpeg_bin, "-y", "-loglevel", "error",
-            "-f", "rawvideo", "-pix_fmt", "bgr24",
-            "-s", f"{self.width}x{self.height}",
-            "-r", str(float(fps)),
-            "-i", "-",
-            "-an", "-c:v", codec,
-            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            "-pix_fmt", "yuv420p",
-            *(extra_args or []),
-            str(self.path),
-        ]
-        try:
-            self._proc = subprocess.Popen(
-                args,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-            )
-        except OSError:
-            self._broken = True
-
-    def isOpened(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None and not self._broken
-
-    def write(self, frame: np.ndarray) -> None:
-        if not self.isOpened() or frame is None:
-            self._broken = True
-            return
-        buf = frame if frame.flags["C_CONTIGUOUS"] else np.ascontiguousarray(frame)
-        try:
-            self._proc.stdin.write(buf.data)
-        except (BrokenPipeError, OSError):
-            self._broken = True
-
-    def release(self) -> None:
-        if self._proc is None:
-            return
-        try:
-            if self._proc.stdin is not None:
-                self._proc.stdin.close()
-        except Exception:
-            pass
-        try:
-            self._proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            self._proc.kill()
-        self._proc = None
-
-
-def _make_video_writer(path: Path, fps: float, w: int, h: int, rec_cfg: dict[str, Any]):
-    """Resolve encoder config to a writer, falling back safely.
-
-    recording.encoder accepts:
-      - "mp4v"             : current safe default (software MPEG-4)
-      - "auto"             : try OpenCV software H.264 (avc1), then mp4v
-      - "ffmpeg:<codec>"   : pipe to ffmpeg -c:v <codec> (hardware or software)
-    """
-    encoder = str(rec_cfg.get("encoder", rec_cfg.get("fourcc", "mp4v"))).strip().lower()
-
-    if encoder in {"mp4v", "mp4"}:
-        wr = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
-        return wr if wr.isOpened() else None
-
-    if encoder.startswith("ffmpeg:"):
-        codec = encoder.split(":", 1)[1].strip()
-        if not codec:
-            LOG.error("recording.encoder='ffmpeg:' with empty codec; falling back to mp4v")
-        else:
-            wr = FfmpegPipeWriter(path, fps, w, h, codec=codec)
-            if wr.isOpened():
-                return wr
-            wr.release()
-            LOG.warning("ffmpeg encoder %r failed to open; falling back to OpenCV", codec)
-
-    # Backward-compat: if user set a non-mp4v fourcc explicitly, honor it.
-    if "encoder" not in rec_cfg and "fourcc" in rec_cfg:
-        explicit = str(rec_cfg["fourcc"]).strip()
-        if explicit and explicit.lower() not in {"mp4v", "mp4"}:
-            wr = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*explicit), fps, (w, h))
-            if wr.isOpened():
-                return wr
-            wr.release()
-
-    for cc in ("avc1", "mp4v"):
-        wr = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*cc), fps, (w, h))
-        if wr.isOpened():
-            return wr
-        wr.release()
-    return None
 
 
 CLASS_PRIORITY: list[str] = [
@@ -323,7 +137,6 @@ def is_junk_frame(
     frame: np.ndarray,
     min_resolution: int = 120,
     small_64: np.ndarray | None = None,
-    small_gray_64: np.ndarray | None = None,
 ) -> str | None:
     """Reject empty, tiny, extreme-aspect, black, uniform, or blown-white frames."""
     if frame is None or frame.size == 0:
@@ -337,12 +150,8 @@ def is_junk_frame(
     if aspect < 0.25 or aspect > 4.0:
         return f"aspect_ratio_out_of_range ({aspect:.2f})"
 
-    if small_gray_64 is not None:
-        grey = small_gray_64
-    else:
-        small = small_64 if small_64 is not None else cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA)
-        grey = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-
+    small = small_64 if small_64 is not None else cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA)
+    grey = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     mean_val = float(grey.mean())
     std_val = float(grey.std())
 
@@ -385,7 +194,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
                 raise ValueError(f"Camera {name!r} frame_mode must be one of: auto, resize, tile")
         if "auto_max" in item and item["auto_max"] is not None and int(item["auto_max"]) < 0:
             raise ValueError(f"Camera {name!r} auto_max must be >=0")
-        for list_key in ("classes", "exclude"):
+        for list_key in ("classes", "exclude", "exclude_classes"):
             if list_key in item and item[list_key] is not None and not isinstance(item[list_key], list):
                 raise ValueError(f"Camera {name!r} {list_key} must be a YAML list")
 
@@ -418,7 +227,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ValueError("junk_filter.log_interval_seconds must be >= 1")
 
     detection = cfg.get("detection", {})
-    for list_key in ("classes", "exclude"):
+    for list_key in ("classes", "exclude", "exclude_classes"):
         if list_key in detection and detection[list_key] is not None and not isinstance(detection[list_key], list):
             raise ValueError(f"detection.{list_key} must be a YAML list")
     if not 0 < float(detection.get("confidence", 0.4)) <= 1:
@@ -500,19 +309,6 @@ def validate_config(cfg: dict[str, Any]) -> None:
     if "min_free_disk_gb" in timelapse and float(timelapse["min_free_disk_gb"]) < 0:
         raise ValueError("timelapse.min_free_disk_gb must be >=0")
 
-    if "snapshots" in cfg and cfg["snapshots"] is not None:
-        scfg = cfg["snapshots"]
-        if not isinstance(scfg, dict):
-            raise ValueError("'snapshots' must be a YAML mapping")
-        if "mode" in scfg and str(scfg["mode"]).strip().lower() not in {"crop", "full"}:
-            raise ValueError("snapshots.mode must be 'crop' or 'full'")
-        if "crop_padding" in scfg and float(scfg["crop_padding"]) < 0.0:
-            raise ValueError("snapshots.crop_padding must be >= 0.0")
-        if "min_confidence" in scfg and not 0.0 <= float(scfg["min_confidence"]) <= 1.0:
-            raise ValueError("snapshots.min_confidence must be between 0.0 and 1.0")
-        if "jpeg_quality" in scfg and not 1 <= int(scfg["jpeg_quality"]) <= 100:
-            raise ValueError("snapshots.jpeg_quality must be 1..100")
-
     storage = cfg.get("storage", {})
     trigger = float(storage.get("cleanup_trigger_percent", 95))
     target = float(storage.get("cleanup_target_percent", 85))
@@ -530,6 +326,14 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ValueError("health.inference_timeout_seconds must be >0")
     if float(health.get("camera_frame_timeout_seconds", 45)) <= 0:
         raise ValueError("health.camera_frame_timeout_seconds must be >0")
+
+    forensics_cfg = cfg.get("forensics", {})
+    if forensics_cfg is not None and not isinstance(forensics_cfg, dict):
+        raise ValueError("'forensics' must be a YAML mapping")
+    if isinstance(forensics_cfg, dict) and "watermark_transparency" in forensics_cfg:
+        tr = float(forensics_cfg["watermark_transparency"])
+        if not 0.0 <= tr <= 1.0:
+            raise ValueError("forensics.watermark_transparency must be between 0.0 and 1.0")
 
 
 def sd_notify(message: str) -> None:
@@ -729,13 +533,10 @@ class HttpMjpegStream:
                 if start != -1:
                     end = self._buf.find(eoi, start + 2)
                     if end != -1:
-                        mv = memoryview(self._buf)[start : end + 2]
-                        arr = np.frombuffer(mv, dtype=np.uint8)
-                        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                        del arr
-                        mv.release()
-                        del mv
+                        jpg = bytes(self._buf[start : end + 2])
                         del self._buf[: end + 2]
+                        arr = np.frombuffer(jpg, dtype=np.uint8)
+                        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
                         if frame is not None and frame.size > 0:
                             return True, frame
                         continue
@@ -759,10 +560,7 @@ class HttpMjpegStream:
 
     def release(self) -> None:
         self._opened = False
-        try:
-            self._buf.clear()
-        except BufferError:
-            self._buf = bytearray()
+        self._buf.clear()
         if self._resp is not None:
             try:
                 self._resp.close()
@@ -776,7 +574,6 @@ def _ignore_worker_sigint() -> None:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
     except Exception:
         pass
-
 
 def _isolate_process_group() -> None:
     """Detach child from parent PGID on POSIX so os.killpg only targets this worker tree."""
@@ -803,9 +600,7 @@ def camera_process(
         level=getattr(logging, str(cfg.get("logging", {}).get("level", "INFO")).upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(processName)s %(message)s",
     )
-    # Camera worker does resize/cvtColor/decode; give it 2 threads on a
-    # quad-A55. Inference stays at 1 (NPU-bound). Tunable via capture.cv_threads.
-    cv2.setNumThreads(max(1, int(cfg.get("capture", {}).get("cv_threads", 2))))
+    cv2.setNumThreads(1)
     capture_cfg = cfg.get("capture", {})
     reconnect = cfg.get("reconnection", {})
     initial = max(0.2, float(reconnect.get("initial_delay", 1.0)))
@@ -916,7 +711,6 @@ def camera_process(
 
             ok, frame = cap.read()
             now = time.monotonic()
-            wall_now = time.time()
             if not ok or frame is None or frame.size == 0:
                 failed += 1
                 if failed < max_failed:
@@ -928,16 +722,11 @@ def camera_process(
                 failed = 0
                 reason = ""
                 small_64: np.ndarray | None = None
-                small_gray_64: np.ndarray | None = None
                 if frozen_timeout > 0 or junk_enabled:
-                    # INTER_NEAREST is ~5-10x faster than INTER_AREA for the
-                    # 64x64 downsample and is statistically adequate for
-                    # mean/std junk detection and the frozen-frame signature.
-                    small_64 = cv2.resize(frame, (64, 64), interpolation=cv2.INTER_NEAREST)
-                    small_gray_64 = cv2.cvtColor(small_64, cv2.COLOR_BGR2GRAY)
+                    small_64 = cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA)
 
-                if frozen_timeout > 0 and small_gray_64 is not None:
-                    signature = hash(small_gray_64[::2, ::2].tobytes())
+                if frozen_timeout > 0 and small_64 is not None:
+                    signature = hash(small_64[::2, ::2].tobytes())
                     if signature != last_sig:
                         last_sig, last_change = signature, now
                     elif now - last_change >= frozen_timeout:
@@ -949,7 +738,6 @@ def camera_process(
                         frame,
                         min_resolution=junk_min_resolution,
                         small_64=small_64,
-                        small_gray_64=small_gray_64,
                     )
                     if junk_reason is not None:
                         junk_counts[junk_reason] = junk_counts.get(junk_reason, 0) + 1
@@ -972,7 +760,7 @@ def camera_process(
 
                 if ok:
                     sequence += 1
-                    put_latest(output, (name, generation, sequence, now, frame, wall_now))
+                    put_latest(output, (name, generation, sequence, now, frame))
                     if now - connected_at >= stable_reset:
                         delay = initial
                     continue
@@ -1018,48 +806,6 @@ def _resolve_target_infer_size(imgsz: int, tile_size: int) -> int:
     return max(32, chosen) if chosen > 0 else 640
 
 
-_TILE_GEOM_CACHE: dict[tuple[int, int, int, int, int], list[tuple[int, int, int, int, float, float, bool]]] = {}
-
-
-def _make_tile_geometry(
-    work_h: int, work_w: int, tile_size: int, overlap: int, target_sz: int,
-) -> list[tuple[int, int, int, int, float, float, bool]]:
-    """Return cached (ox, oy, th, tw, tsx_ratio, tsy_ratio, needs_resize) tuples."""
-    key = (int(work_h), int(work_w), int(tile_size), int(overlap), int(target_sz))
-    cached = _TILE_GEOM_CACHE.get(key)
-    if cached is not None:
-        return cached
-
-    out: list[tuple[int, int, int, int, float, float, bool]] = []
-    step = max(1, int(tile_size) - int(overlap))
-    h, w = int(work_h), int(work_w)
-    ts = int(tile_size)
-
-    if ts <= 0 or (h <= ts and w <= ts):
-        out.append((0, 0, h, w, 1.0, 1.0, h != target_sz or w != target_sz))
-        _TILE_GEOM_CACHE[key] = out
-        return out
-
-    ys = list(range(0, max(1, h - ts + 1), step))
-    xs = list(range(0, max(1, w - ts + 1), step))
-    if not ys or ys[-1] != max(0, h - ts):
-        ys.append(max(0, h - ts))
-    if not xs or xs[-1] != max(0, w - ts):
-        xs.append(max(0, w - ts))
-
-    for y in ys:
-        for x in xs:
-            th = min(h, y + ts) - y
-            tw = min(w, x + ts) - x
-            needs_resize = th != target_sz or tw != target_sz
-            tsx = float(tw) / float(target_sz)
-            tsy = float(th) / float(target_sz)
-            out.append((x, y, th, tw, tsx, tsy, needs_resize))
-
-    _TILE_GEOM_CACHE[key] = out
-    return out
-
-
 def _prepare_inference_batches(
     frame: np.ndarray,
     frame_mode: str,
@@ -1067,12 +813,11 @@ def _prepare_inference_batches(
     tile_size: int,
     tile_overlap: int,
     auto_max: int = 0,
-    target_sz: int = 0,
 ) -> list[tuple[int, int, float, float, np.ndarray]]:
     """Return `(ox, oy, scale_x, scale_y, img_bgr)` batches for `detector.predict_bgr`."""
     orig_h, orig_w = frame.shape[:2]
     mode = _normalize_frame_mode(frame_mode, "auto")
-    target_sz = int(target_sz) if target_sz and int(target_sz) > 0 else _resolve_target_infer_size(imgsz, tile_size)
+    target_sz = _resolve_target_infer_size(imgsz, tile_size)
     t_size = int(tile_size) if int(tile_size) > 0 else target_sz
     t_overlap = max(0, int(tile_overlap))
     max_dim_cap = max(0, int(auto_max))
@@ -1101,22 +846,18 @@ def _prepare_inference_batches(
         use_tile = t_size > 0 and (wh > t_size or ww > t_size)
 
     if use_tile:
-        geom = _make_tile_geometry(wh, ww, t_size, t_overlap, target_sz)
         out_batches: list[tuple[int, int, float, float, np.ndarray]] = []
-        for ox, oy, th, tw, tsx_ratio, tsy_ratio, needs_resize in geom:
-            tile = work_frame[oy : oy + th, ox : ox + tw]
-            if needs_resize:
+        for ox, oy, tile in make_tiles(work_frame, t_size, t_overlap):
+            th, tw = tile.shape[:2]
+            if th != target_sz or tw != target_sz:
                 interp = cv2.INTER_AREA if (target_sz < tw or target_sz < th) else cv2.INTER_LINEAR
                 tile_resized = cv2.resize(tile, (target_sz, target_sz), interpolation=interp)
-                tsx = tsx_ratio * cap_scale_x
-                tsy = tsy_ratio * cap_scale_y
+                tsx = (float(tw) / float(target_sz)) * cap_scale_x
+                tsy = (float(th) / float(target_sz)) * cap_scale_y
                 out_batches.append((ox, oy, tsx, tsy, tile_resized))
             else:
                 out_batches.append((ox, oy, cap_scale_x, cap_scale_y, tile))
         return out_batches
-
-    if wh == target_sz and ww == target_sz:
-        return [(0, 0, cap_scale_x, cap_scale_y, work_frame)]
 
     if mode == "resize" or (wh != target_sz or ww != target_sz):
         interp = cv2.INTER_AREA if (target_sz < ww or target_sz < wh) else cv2.INTER_LINEAR
@@ -1163,8 +904,6 @@ class StationaryFilter:
         self.hold_sec = float(hold_sec)
         self.anchors: dict[str, list[dict[str, Any]]] = {}
         self.track_history: dict[tuple[str, int], dict[str, Any]] = {}
-        self._min_move_px_cache: dict[tuple[str, int], float] = {}
-        self._last_prune_ts: float = 0.0
 
     @staticmethod
     def _iou(box_a, box_b) -> float:
@@ -1179,18 +918,6 @@ class StationaryFilter:
         area_b = max(0.0, float(box_b[2] - box_b[0])) * max(0.0, float(box_b[3] - box_b[1]))
         return inter / max(1e-6, area_a + area_b - inter)
 
-    def _prune_stale_tracks(self, now_ts: float) -> None:
-        if (now_ts - self._last_prune_ts) < 10.0:
-            return
-        self._last_prune_ts = now_ts
-        max_age = max(self.anchor_ttl_sec, self.hold_sec * 4.0, 30.0)
-        stale_keys = [
-            k for k, st in self.track_history.items()
-            if (now_ts - float(st.get("last_seen", st.get("first_seen", now_ts)))) > max_age
-        ]
-        for k in stale_keys:
-            self.track_history.pop(k, None)
-
     def should_trigger(
         self,
         cam_name: str,
@@ -1204,11 +931,8 @@ class StationaryFilter:
         if cls_norm not in self.VEHICLE_CLASSES:
             return True
 
-        self._prune_stale_tracks(now_ts)
-
         cam_anchors = self.anchors.setdefault(cam_name, [])
-        if cam_anchors:
-            cam_anchors[:] = [a for a in cam_anchors if (now_ts - a["last_seen"]) < self.anchor_ttl_sec]
+        cam_anchors[:] = [a for a in cam_anchors if (now_ts - a["last_seen"]) < self.anchor_ttl_sec]
 
         for anchor in cam_anchors:
             if anchor["cls"] == cls_norm and self._iou(xyxy, anchor["xyxy"]) >= self.iou_thresh:
@@ -1221,13 +945,10 @@ class StationaryFilter:
             self.track_history[key] = {
                 "start_xyxy": np.asarray(xyxy, dtype=np.float32).copy(),
                 "confirmed_moving": False,
-                "anchored": False,
                 "first_seen": now_ts,
-                "last_seen": now_ts,
             }
             return False
 
-        state["last_seen"] = now_ts
         if state["confirmed_moving"]:
             return True
 
@@ -1237,21 +958,11 @@ class StationaryFilter:
         curr_cy = 0.5 * (float(xyxy[1]) + float(xyxy[3]))
 
         dist = ((curr_cx - start_cx) ** 2 + (curr_cy - start_cy) ** 2) ** 0.5
-        _min_move_key = (cam_name, int(frame_width))
-        _min_move_px = self._min_move_px_cache.get(_min_move_key)
-        if _min_move_px is None:
-            _min_move_px = max(1, int(frame_width)) * self.min_move_ratio
-            self._min_move_px_cache[_min_move_key] = _min_move_px
-        if dist >= _min_move_px:
+        if dist >= (max(1, int(frame_width)) * self.min_move_ratio):
             state["confirmed_moving"] = True
             return True
 
-        if (
-            not state.get("anchored")
-            and (now_ts - state["first_seen"]) > self.hold_sec
-            and self._iou(xyxy, state["start_xyxy"]) >= self.iou_thresh
-        ):
-            state["anchored"] = True
+        if (now_ts - state["first_seen"]) > self.hold_sec and self._iou(xyxy, state["start_xyxy"]) >= self.iou_thresh:
             cam_anchors.append({
                 "cls": cls_norm,
                 "xyxy": np.asarray(xyxy, dtype=np.float32).copy(),
@@ -1267,35 +978,6 @@ def _normalize_class_tokens(values: Any) -> set[str]:
     return {str(v).strip().lower() for v in values if str(v).strip()}
 
 
-_CLASS_TOKEN_CACHE: dict[int, frozenset[str]] = {}
-_POLICY_TOKEN_CACHE: dict[tuple, frozenset[str]] = {}
-
-
-def _cached_class_tokens(cid: int, id_to_name: dict[int, str]) -> frozenset[str]:
-    """Return the frozen token set for a class id, cached across frames."""
-    tokens = _CLASS_TOKEN_CACHE.get(cid)
-    if tokens is not None:
-        return tokens
-    cid_tok = str(int(cid)).strip().lower()
-    name_tok = str(id_to_name.get(int(cid), "")).strip().lower()
-    tokens = frozenset(t for t in (cid_tok, name_tok) if t)
-    _CLASS_TOKEN_CACHE[cid] = tokens
-    return tokens
-
-
-def _cached_policy_tokens(raw: Any) -> frozenset[str]:
-    """Return the frozen token set for a policy list, cached across frames."""
-    if not raw:
-        return frozenset()
-    key = tuple(str(v) for v in raw)
-    cached = _POLICY_TOKEN_CACHE.get(key)
-    if cached is not None:
-        return cached
-    frozen = frozenset(_normalize_class_tokens(raw))
-    _POLICY_TOKEN_CACHE[key] = frozen
-    return frozen
-
-
 def _filter_detections_by_policy(
     det: Any,
     id_to_name: dict[int, str],
@@ -1309,14 +991,16 @@ def _filter_detections_by_policy(
     if len(det) == 0:
         return det
 
-    g_allow = _cached_policy_tokens(global_allow)
-    c_allow = _cached_policy_tokens(cam_allow)
-    g_excl = _cached_policy_tokens(global_exclude)
-    c_excl = _cached_policy_tokens(cam_exclude)
+    g_allow = _normalize_class_tokens(global_allow)
+    c_allow = _normalize_class_tokens(cam_allow)
+    g_excl = _normalize_class_tokens(global_exclude)
+    c_excl = _normalize_class_tokens(cam_exclude)
 
     keep_flags: list[bool] = []
     for cid in det.class_id:
-        tokens = _cached_class_tokens(int(cid), id_to_name)
+        cid_tok = str(int(cid)).strip().lower()
+        name_tok = str(id_to_name.get(int(cid), "")).strip().lower()
+        tokens = {t for t in (cid_tok, name_tok) if t}
 
         if tokens & c_excl:
             keep_flags.append(False)
@@ -1336,6 +1020,124 @@ def _filter_detections_by_policy(
         keep_flags.append(not bool(tokens & g_excl))
 
     return det[np.asarray(keep_flags, dtype=bool)]
+
+
+_FORENSICS_MOD: Any = None
+_FORENSICS_LOAD_ATTEMPTED = False
+_FORENSICS_WARNED = False
+
+
+def _load_forensics_module(cfg: dict[str, Any] | None = None) -> Any:
+    """Lazily load bipod_forensic.py or forensics.py without impacting startup or inference."""
+    global _FORENSICS_MOD, _FORENSICS_LOAD_ATTEMPTED, _FORENSICS_WARNED
+    if _FORENSICS_MOD is not None:
+        return _FORENSICS_MOD
+    if _FORENSICS_LOAD_ATTEMPTED:
+        return None
+    _FORENSICS_LOAD_ATTEMPTED = True
+
+    fcfg = (cfg or {}).get("forensics", {}) if isinstance(cfg, dict) else {}
+    custom_path = fcfg.get("module_path") if isinstance(fcfg, dict) else None
+    candidates: list[Path] = []
+    if custom_path:
+        candidates.append(resolve_path(custom_path))
+    candidates.extend([
+        SCRIPT_DIR / "bipod_forensic.py",
+        SCRIPT_DIR / "forensics.py",
+        SCRIPT_DIR.parent / "bipod_forensic.py",
+        SCRIPT_DIR.parent / "forensics.py",
+        Path.cwd() / "bipod_forensic.py",
+        Path.cwd() / "forensics.py",
+    ])
+
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                import importlib.util
+
+                spec = importlib.util.spec_from_file_location("bipod_forensics_runtime", str(cand))
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    # Register BEFORE exec_module so @dataclass can resolve
+                    # sys.modules[cls.__module__] during class creation.
+                    sys.modules.setdefault("bipod_forensics_runtime", mod)
+                    spec.loader.exec_module(mod)
+                    _FORENSICS_MOD = mod
+                    LOG.info("Loaded forensics module from %s", cand)
+                    return _FORENSICS_MOD
+            except Exception as exc:
+                if not _FORENSICS_WARNED:
+                    LOG.warning("Failed loading forensics module from %s: %s", cand, exc)
+                    _FORENSICS_WARNED = True
+
+    for mod_name in ("bipod_forensic", "forensics"):
+        try:
+            mod = __import__(mod_name)
+            _FORENSICS_MOD = mod
+            LOG.info("Loaded forensics module %s from PYTHONPATH", mod_name)
+            return _FORENSICS_MOD
+        except ImportError:
+            continue
+
+    if not _FORENSICS_WARNED:
+        LOG.warning("No forensics module found (bipod_forensic.py / forensics.py); forensic features disabled")
+        _FORENSICS_WARNED = True
+    return None
+
+
+def _build_forensic_config(cfg: dict[str, Any], fmod: Any) -> Any:
+    fcfg = cfg.get("forensics", {}) if isinstance(cfg.get("forensics"), dict) else {}
+    if not hasattr(fmod, "ForensicConfig"):
+        return None
+    if hasattr(fmod.ForensicConfig, "from_dict"):
+        obj = fmod.ForensicConfig.from_dict(cfg)
+        if "jpeg_quality" not in fcfg and isinstance(cfg.get("timelapse"), dict):
+            tl_q = cfg["timelapse"].get("jpeg_quality")
+            if tl_q is not None and hasattr(obj, "jpeg_quality"):
+                obj.jpeg_quality = max(50, min(100, int(tl_q)))
+        if hasattr(obj, "origin") and not obj.origin:
+            obj.origin = _build_origin_for_camera(cfg, fmod, "")
+        return obj
+    return fmod.ForensicConfig(
+        watermark_enabled=bool(fcfg.get("watermark_enabled", True)),
+        watermark_position=str(fcfg.get("watermark_position", "bottom_left")),
+        watermark_compact=str(fcfg.get("watermark_compact", "auto")),
+        jpeg_metadata_enabled=bool(fcfg.get("jpeg_metadata_enabled", True)),
+        sha256_snapshot_enabled=bool(fcfg.get("sha256_snapshot_enabled", True)),
+        sha256_source_enabled=bool(fcfg.get("sha256_source_enabled", False)),
+        watermark_transparency=float(fcfg.get("watermark_transparency", 0.85)),
+        watermark_bg_dark=bool(fcfg.get("watermark_bg_dark", True)),
+        watermark_font_weight=int(fcfg.get("watermark_font_weight", 400)),
+        watermark_font_size_scale=float(fcfg.get("watermark_font_size_scale", 0.001)),
+    )
+
+
+def _build_origin_for_camera(cfg: dict[str, Any], fmod: Any, cam_name: str) -> dict[str, Any]:
+    fcfg = cfg.get("forensics", {}) if isinstance(cfg.get("forensics"), dict) else {}
+    origin_cfg = fcfg.get("origin", {}) if isinstance(fcfg.get("origin"), dict) else {}
+    tz_str = str(cfg.get("timezone") or os.environ.get("TZ", DEFAULT_TZ_POSIX))
+    if hasattr(fmod, "build_origin_metadata"):
+        return fmod.build_origin_metadata(
+            site=str(origin_cfg.get("site", "")),
+            operator=str(origin_cfg.get("operator", "")),
+            location=str(origin_cfg.get("location", "")),
+            camera=cam_name,
+            device_id=origin_cfg.get("device_id"),
+            timezone_name=tz_str,
+            extra=origin_cfg.get("extra") if isinstance(origin_cfg.get("extra"), dict) else None,
+        )
+    origin = {
+        "site": str(origin_cfg.get("site", "")),
+        "operator": str(origin_cfg.get("operator", "")),
+        "location": str(origin_cfg.get("location", "")),
+        "camera": cam_name,
+        "timezone": tz_str,
+    }
+    if origin_cfg.get("device_id") is not None:
+        origin["device_id"] = origin_cfg.get("device_id")
+    if isinstance(origin_cfg.get("extra"), dict):
+        origin["extra"] = origin_cfg["extra"]
+    return origin
 
 
 def _parse_vulkan_gpu_index(device: str | None) -> int:
@@ -1404,54 +1206,6 @@ def _build_live_backend(
         )
 
     raise ValueError(f"Unsupported backend: {choice}")
-
-
-def _build_camera_runtime_configs(
-    det_cfg: dict[str, Any],
-    cam_overrides: dict[str, dict[str, Any]],
-    cam_names: list[str],
-    default_tile_size: int,
-) -> dict[str, dict[str, Any]]:
-    """Precompute per-camera detection parameters once per inference process."""
-    default_frame_mode = _normalize_frame_mode(det_cfg.get("frame_mode"), "auto")
-    default_auto_max = max(0, int(det_cfg.get("auto_max", 0) or 0))
-    default_imgsz = int(det_cfg.get("imgsz", 0) or 0)
-    global_allow_raw = det_cfg.get("classes") or []
-    global_exclude_raw = (
-        det_cfg.get("exclude")
-        if det_cfg.get("exclude") is not None
-        else (det_cfg.get("exclude_classes") or [])
-    )
-    conf_floor = float(det_cfg.get("confidence_floor", 0.25))
-    out: dict[str, dict[str, Any]] = {}
-    for cname in cam_names:
-        cd = cam_overrides.get(cname, {}) or {}
-        has_cam_allow = "classes" in cd and cd.get("classes") is not None
-        tile_raw = cd.get("tile_size", default_tile_size)
-        tile_size = int(tile_raw) if tile_raw is not None else 0
-        imgsz = int(cd.get("imgsz", default_imgsz) or 0)
-        out[cname] = {
-            "conf_thresh": max(
-                conf_floor,
-                float(cd.get("confidence", det_cfg.get("confidence", 0.4))),
-            ),
-            "frame_mode": _normalize_frame_mode(cd.get("frame_mode"), default_frame_mode),
-            "auto_max": max(0, int(cd.get("auto_max", default_auto_max) or 0)),
-            "imgsz": imgsz,
-            "tile_size": tile_size,
-            "tile_overlap": int(cd.get("tile_overlap", det_cfg.get("tile_overlap", 128))),
-            "effective_target_sz": _resolve_target_infer_size(imgsz, tile_size),
-            "has_cam_allow": has_cam_allow,
-            "cam_allow_raw": (cd.get("classes") or []) if has_cam_allow else [],
-            "global_allow_raw": global_allow_raw,
-            "global_exclude_raw": global_exclude_raw,
-            "cam_exclude_raw": (
-                cd.get("exclude")
-                if cd.get("exclude") is not None
-                else (cd.get("exclude_classes") or [])
-            ),
-        }
-    return out
 
 
 def inference_process(
@@ -1570,21 +1324,9 @@ def inference_process(
 
         trackers: dict[str, Any] = {}
         generations: dict[str, int] = {}
-        id_to_name_persistent: dict[int, str] = {}
         last_heartbeat = time.monotonic()
         rr_names = list(input_queues.keys())
         rr_idx = 0
-        cam_runtime = _build_camera_runtime_configs(
-            det_cfg=det_cfg,
-            cam_overrides=cam_overrides,
-            cam_names=rr_names,
-            default_tile_size=int(det_cfg.get("tile_size", 640)),
-        )
-
-        perf_interval_sec = max(
-            0.0, float(det_cfg.get("performance_log_interval_sec", 60.0) or 0.0)
-        )
-        perf_stats: dict[str, dict[str, float]] = {}
 
         while not stop_event.is_set():
             packet = None
@@ -1598,17 +1340,9 @@ def inference_process(
                         continue
                     try:
                         packet = iq.get_nowait()
+                        break
                     except (queue.Empty, ValueError, OSError):
                         continue
-                    # Drain to latest: if the queue backed up, drop superseded
-                    # frames so inference always works on the freshest one.
-                    while True:
-                        try:
-                            newer = iq.get_nowait()
-                        except (queue.Empty, ValueError, OSError):
-                            break
-                        packet = newer
-                    break
 
             if packet is None:
                 now = time.monotonic()
@@ -1618,31 +1352,42 @@ def inference_process(
                 stop_event.wait(0.02)
                 continue
 
-            name, generation, sequence, timestamp, frame = packet[:5]
-            frame_started = time.perf_counter()
-            cr = cam_runtime.get(name)
-            if cr is None:
-                cr = _build_camera_runtime_configs(
-                    det_cfg, cam_overrides, [name], int(det_cfg.get("tile_size", 640))
-                )[name]
-                cam_runtime[name] = cr
-            conf_thresh = cr["conf_thresh"]
-            frame_mode = cr["frame_mode"]
-            auto_max = cr["auto_max"]
-            imgsz = cr["imgsz"]
-            tile_size = cr["tile_size"]
-            tile_overlap = cr["tile_overlap"]
-            effective_target_sz = cr["effective_target_sz"]
-            has_cam_allow = cr["has_cam_allow"]
-            cam_allow_raw = cr["cam_allow_raw"]
-            global_allow_raw = cr["global_allow_raw"]
-            global_exclude_raw = cr["global_exclude_raw"]
-            cam_exclude_raw = cr["cam_exclude_raw"]
+            name, generation, sequence, timestamp, frame = packet
+            cam_det = cam_overrides.get(name, {})
+            conf_floor = float(det_cfg.get("confidence_floor", 0.25))
+            conf_thresh = max(
+                conf_floor,
+                float(cam_det.get("confidence", det_cfg.get("confidence", 0.4))),
+            )
+            default_frame_mode = _normalize_frame_mode(det_cfg.get("frame_mode"), "auto")
+            frame_mode = _normalize_frame_mode(cam_det.get("frame_mode"), default_frame_mode)
+            default_auto_max = max(0, int(det_cfg.get("auto_max", 0) or 0))
+            auto_max = max(0, int(cam_det.get("auto_max", default_auto_max) or 0))
+            default_imgsz = int(det_cfg.get("imgsz", 0) or 0)
+            imgsz = int(cam_det.get("imgsz", default_imgsz) or 0)
+            raw_tile = cam_det.get("tile_size", default_tile_size)
+            tile_size = int(raw_tile) if raw_tile is not None else 0
+            tile_overlap = int(cam_det.get("tile_overlap", det_cfg.get("tile_overlap", 128)))
+            effective_target_sz = _resolve_target_infer_size(imgsz, tile_size)
             if hasattr(detector, "input_size") and int(getattr(detector, "input_size", 0) or 0) != effective_target_sz:
                 try:
                     detector.input_size = effective_target_sz
                 except Exception:
                     pass
+
+            has_cam_allow = "classes" in cam_det and cam_det.get("classes") is not None
+            cam_allow_raw = cam_det.get("classes") or [] if has_cam_allow else []
+            global_allow_raw = det_cfg.get("classes") or []
+            global_exclude_raw = (
+                det_cfg.get("exclude")
+                if det_cfg.get("exclude") is not None
+                else (det_cfg.get("exclude_classes") or [])
+            )
+            cam_exclude_raw = (
+                cam_det.get("exclude")
+                if cam_det.get("exclude") is not None
+                else (cam_det.get("exclude_classes") or [])
+            )
 
             if generations.get(name) != generation:
                 generations[name] = generation
@@ -1659,7 +1404,6 @@ def inference_process(
             score_chunks: list[np.ndarray] = []
             cid_chunks: list[np.ndarray] = []
             name_chunks: list[np.ndarray] = []
-            stage_started = time.perf_counter()
             batches = _prepare_inference_batches(
                 frame=frame,
                 frame_mode=frame_mode,
@@ -1667,15 +1411,9 @@ def inference_process(
                 tile_size=tile_size,
                 tile_overlap=tile_overlap,
                 auto_max=auto_max,
-                target_sz=effective_target_sz,
             )
-            prepare_ms = (time.perf_counter() - stage_started) * 1000.0
-
-            backend_ms = 0.0
             for ox, oy, sx, sy, batch_img in batches:
-                backend_started = time.perf_counter()
                 tile_det = detector.predict_bgr(batch_img, conf_thresh)
-                backend_ms += (time.perf_counter() - backend_started) * 1000.0
                 if tile_det is None or len(tile_det) == 0:
                     continue
 
@@ -1708,8 +1446,7 @@ def inference_process(
                 cid_chunks.append(cids)
                 name_chunks.append(names_arr)
 
-            stage_started = time.perf_counter()
-            id_to_name = id_to_name_persistent
+            id_to_name: dict[int, str] = {}
             if box_chunks:
                 all_boxes = box_chunks[0] if len(box_chunks) == 1 else np.vstack(box_chunks)
                 all_scores = score_chunks[0] if len(score_chunks) == 1 else np.concatenate(score_chunks)
@@ -1742,10 +1479,7 @@ def inference_process(
 
                 if len(all_boxes):
                     for cid_val, cname_val in zip(all_cids.tolist(), all_names.tolist()):
-                        cid_int = int(cid_val)
-                        cname_str = str(cname_val)
-                        if id_to_name.get(cid_int) != cname_str:
-                            id_to_name[cid_int] = cname_str
+                        id_to_name[int(cid_val)] = str(cname_val)
                     det = sv.Detections(
                         xyxy=all_boxes,
                         confidence=all_scores,
@@ -1757,9 +1491,6 @@ def inference_process(
             else:
                 det = sv.Detections.empty()
 
-            merge_nms_ms = (time.perf_counter() - stage_started) * 1000.0
-
-            stage_started = time.perf_counter()
             has_policy = bool(
                 has_cam_allow
                 or (global_allow_raw and len(global_allow_raw))
@@ -1776,15 +1507,12 @@ def inference_process(
                     global_exclude=global_exclude_raw,
                     cam_exclude=cam_exclude_raw,
                 )
-            policy_ms = (time.perf_counter() - stage_started) * 1000.0
 
-            stage_started = time.perf_counter()
             tracked = trackers[name].update(det)
             tracks_out: list[tuple[int, str]] = []
             trigger_classes_set: set[str] = set()
             trigger_count = 0
             max_confidence = 0.0
-            track_details: list[tuple[int, str, float, list[float], bool]] = []
 
             if len(tracked):
                 tracker_ids = getattr(tracked, "tracker_id", None)
@@ -1795,21 +1523,12 @@ def inference_process(
                 for idx in range(len(tracked)):
                     c_id = int(tracked.class_id[idx])
                     class_name = id_to_name.get(c_id, str(c_id))
-                    conf_val = (
-                        float(confs[idx])
-                        if confs is not None and idx < len(confs)
-                        else 0.0
-                    )
-
-                    max_confidence = max(max_confidence, conf_val)
+                    conf_val = float(confs[idx]) if confs is not None and idx < len(confs) else 0.0
+                    if conf_val > max_confidence:
+                        max_confidence = conf_val
 
                     raw_tid = tracker_ids[idx] if tracker_ids is not None else None
-                    tid = (
-                        int(raw_tid)
-                        if raw_tid is not None and int(raw_tid) >= 0
-                        else -1
-                    )
-
+                    tid = int(raw_tid) if raw_tid is not None and int(raw_tid) >= 0 else -1
                     if tid >= 0:
                         tracks_out.append((tid, class_name))
 
@@ -1823,19 +1542,36 @@ def inference_process(
                             frame_width=frame_w,
                             now_ts=now_ts,
                         )
-
                     if should_fire:
                         trigger_classes_set.add(class_name)
                         trigger_count += 1
 
+            track_details: list[tuple[int, str, float, list[float], bool]] = []
+            if len(tracked):
+                tracker_ids = getattr(tracked, "tracker_id", None)
+                confs = getattr(tracked, "confidence", None)
+                now_ts = time.monotonic()
+                frame_w = frame.shape[1]
+                for idx in range(len(tracked)):
+                    c_id = int(tracked.class_id[idx])
+                    class_name = id_to_name.get(c_id, str(c_id))
+                    conf_val = float(confs[idx]) if confs is not None and idx < len(confs) else 0.0
+                    raw_tid = tracker_ids[idx] if tracker_ids is not None else None
+                    tid = int(raw_tid) if raw_tid is not None and int(raw_tid) >= 0 else -1
+                    should_fire = True
+                    if stationary_enabled and tid >= 0:
+                        should_fire = stationary_filter.should_trigger(
+                            cam_name=name,
+                            track_id=tid,
+                            class_name=class_name,
+                            xyxy=tracked.xyxy[idx],
+                            frame_width=frame_w,
+                            now_ts=now_ts,
+                        )
                     box_list = [float(v) for v in tracked.xyxy[idx]]
-                    track_details.append(
-                        (tid, class_name, conf_val, box_list, should_fire)
-                    )
+                    track_details.append((tid, class_name, conf_val, box_list, should_fire))
 
             trigger_classes = sorted(trigger_classes_set)
-            tracking_ms = (time.perf_counter() - stage_started) * 1000.0
-            total_ms = (time.perf_counter() - frame_started) * 1000.0
             done_at = time.monotonic()
             last_heartbeat = done_at
             result = (
@@ -1849,82 +1585,10 @@ def inference_process(
                 max_confidence,
                 track_details,
             )
-            delivery_started = time.perf_counter()
             try:
                 output_queue.put(result, timeout=5.0)
             except (queue.Full, ValueError, OSError):
                 LOG.warning("Could not deliver inference result for %s seq=%s; dropping", name, sequence)
-            delivery_ms = (time.perf_counter() - delivery_started) * 1000.0
-
-            if perf_interval_sec > 0.0:
-                now_perf = time.monotonic()
-                stats = perf_stats.get(name)
-                if stats is None:
-                    stats = {
-                        "window_start": now_perf,
-                        "frames": 0.0,
-                        "tiles": 0.0,
-                        "detections": 0.0,
-                        "tracks": 0.0,
-                        "prepare_ms": 0.0,
-                        "backend_ms": 0.0,
-                        "merge_nms_ms": 0.0,
-                        "policy_ms": 0.0,
-                        "tracking_ms": 0.0,
-                        "total_ms": 0.0,
-                        "delivery_ms": 0.0,
-                    }
-                    perf_stats[name] = stats
-
-                stats["frames"] += 1.0
-                stats["tiles"] += float(len(batches))
-                stats["detections"] += float(len(det))
-                stats["tracks"] += float(len(tracked))
-                stats["prepare_ms"] += prepare_ms
-                stats["backend_ms"] += backend_ms
-                stats["merge_nms_ms"] += merge_nms_ms
-                stats["policy_ms"] += policy_ms
-                stats["tracking_ms"] += tracking_ms
-                stats["total_ms"] += total_ms
-                stats["delivery_ms"] += delivery_ms
-
-                elapsed = now_perf - stats["window_start"]
-                if elapsed >= perf_interval_sec and stats["frames"] > 0:
-                    count = stats["frames"]
-                    avg = lambda key: stats[key] / count
-                    LOG.info(
-                        "Performance %s: %.1f fps | frames=%d tiles/frame=%.2f "
-                        "detections/frame=%.2f tracks/frame=%.2f | avg ms/frame "
-                        "prepare=%.1f backend=%.1f merge_nms=%.1f policy=%.1f "
-                        "tracking=%.1f total=%.1f delivery=%.1f",
-                        name,
-                        count / max(elapsed, 0.001),
-                        int(count),
-                        stats["tiles"] / count,
-                        stats["detections"] / count,
-                        stats["tracks"] / count,
-                        avg("prepare_ms"),
-                        avg("backend_ms"),
-                        avg("merge_nms_ms"),
-                        avg("policy_ms"),
-                        avg("tracking_ms"),
-                        avg("total_ms"),
-                        avg("delivery_ms"),
-                    )
-                    perf_stats[name] = {
-                        "window_start": now_perf,
-                        "frames": 0.0,
-                        "tiles": 0.0,
-                        "detections": 0.0,
-                        "tracks": 0.0,
-                        "prepare_ms": 0.0,
-                        "backend_ms": 0.0,
-                        "merge_nms_ms": 0.0,
-                        "policy_ms": 0.0,
-                        "tracking_ms": 0.0,
-                        "total_ms": 0.0,
-                        "delivery_ms": 0.0,
-                    }
     except BaseException:
         LOG.exception("Inference process failed")
         raise
@@ -1942,7 +1606,6 @@ class FramePacket:
     timestamp: float
     sequence: int
     generation: int
-    captured_at_wall: float | None = None
 
 
 @dataclass
@@ -2093,7 +1756,6 @@ class MeshtasticNotifier:
                 iface.close()
             except Exception:
                 pass
-
 
 class MeshCoreNotifier:
     """Asynchronous MeshCore alert sender running on a dedicated worker thread."""
@@ -2293,11 +1955,6 @@ class TrackLedger:
         now_mono: float,
         trigger_classes: list[str] | None = None,
     ) -> None:
-        if not tracks and not trigger_classes:
-            with self._lock:
-                self._expire_locked(now_mono)
-            return
-
         now_iso_local = now_iso()
         with self._lock:
             for track_id, class_name in tracks:
@@ -2410,10 +2067,6 @@ class StorageManager:
         self.interval = max(30, int(cfg.get("cleanup_interval_minutes", 10)) * 60)
         self.lock = threading.RLock()
         self._closed = False
-        self._partial_cache_bytes: int = 0
-        self._partial_cache_at: float = 0.0
-        self._disk_free_cache_bytes: int = 0
-        self._disk_free_cache_at: float = 0.0
         self.db = sqlite3.connect(output / "bipod-index.sqlite3", timeout=30, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
@@ -2441,15 +2094,6 @@ class StorageManager:
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_events_label ON events(label)")
         self.db.commit()
         self.reconcile()
-
-    def get_free_disk_bytes(self, max_age_sec: float = 2.0) -> int:
-        now = time.monotonic()
-        if (now - self._disk_free_cache_at) < max_age_sec:
-            return self._disk_free_cache_bytes
-        free_bytes = shutil.disk_usage(self.output).free
-        self._disk_free_cache_bytes = int(free_bytes)
-        self._disk_free_cache_at = now
-        return self._disk_free_cache_bytes
 
     def _validate_media(self, path: Path) -> tuple[bool, float]:
         if not path.is_file() or path.stat().st_size < 4096:
@@ -2576,28 +2220,21 @@ class StorageManager:
             )
             self.db.commit()
 
-    def disk_accounting(self, force_refresh: bool = False) -> dict[str, int]:
+    def disk_accounting(self) -> dict[str, int]:
         with self.lock:
             row = self.db.execute("SELECT COALESCE(SUM(size), 0) FROM events").fetchone()
             indexed_bytes = int(row[0] or 0)
-        now = time.monotonic()
-        if force_refresh or (now - self._partial_cache_at) >= 5.0:
-            partial_bytes = 0
-            try:
-                for p in self.output.glob("**/*.partial.mp4"):
-                    try:
-                        partial_bytes += p.stat().st_size
-                    except OSError:
-                        pass
-            except OSError:
-                pass
-            self._partial_cache_bytes = partial_bytes
-            self._partial_cache_at = now
-        else:
-            partial_bytes = self._partial_cache_bytes
-
+        partial_bytes = 0
         try:
-            free_bytes = self.get_free_disk_bytes(max_age_sec=0.0 if force_refresh else 2.0)
+            for p in self.output.glob("**/*.partial.mp4"):
+                try:
+                    partial_bytes += p.stat().st_size
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        try:
+            free_bytes = shutil.disk_usage(self.output).free
         except OSError:
             free_bytes = 0
         return {
@@ -2618,7 +2255,7 @@ class StorageManager:
                     "SELECT id, path, size, started, protected FROM events "
                     "WHERE status IN ('complete', 'recovered') ORDER BY started ASC"
                 ).fetchall()
-                acct = self.disk_accounting(force_refresh=True)
+                acct = self.disk_accounting()
                 indexed_usage = acct["indexed_bytes"]
                 total_usage = acct["total_archive_bytes"]
                 free = acct["disk_free_bytes"]
@@ -2647,10 +2284,9 @@ class StorageManager:
                         continue
                     try:
                         ev_path = Path(raw)
+                        sidecar = Path(f"{ev_path}.forensic.json")
                         ev_path.unlink(missing_ok=True)
-                        tracks_dir = ev_path.parent / f"{ev_path.stem}_tracks"
-                        if tracks_dir.is_dir():
-                            shutil.rmtree(tracks_dir, ignore_errors=True)
+                        sidecar.unlink(missing_ok=True)
                         self.db.execute("DELETE FROM events WHERE id=?", (event_id,))
                         indexed_usage = max(0, indexed_usage - int(size))
                         total_usage = max(0, total_usage - int(size))
@@ -2713,7 +2349,7 @@ def _build_event_paths(
 
 
 class CameraRecorder:
-    """Per-camera ring buffer, event video writer, and peak-track JPEG exporter."""
+    """Per-camera ring buffer and isolated event writer."""
 
     def __init__(
         self,
@@ -2744,7 +2380,6 @@ class CameraRecorder:
         self.primary_track_id: int = 0
         self._best_track_candidates: dict[int, dict[str, Any]] = {}
         self.writer: cv2.VideoWriter | None = None
-        self.writer_size: tuple[int, int] | None = None
         self.tmp: Path | None = None
         self.final: Path | None = None
         self.event_id: str | None = None
@@ -2790,7 +2425,7 @@ class CameraRecorder:
 
     def _start(self, packet: FramePacket) -> None:
         try:
-            free_bytes = self.storage.get_free_disk_bytes(max_age_sec=2.0)
+            free_bytes = shutil.disk_usage(self.output).free
             if free_bytes < self.storage.min_free:
                 now_mono = time.monotonic()
                 self.suppressed_disk_refusals += 1
@@ -2861,82 +2496,53 @@ class CameraRecorder:
             return
 
         h, w = packet.frame.shape[:2]
-        # Warn once per event if the byte cap truncates the configured pre-roll.
-        if self.prebuffer_max_bytes > 0 and self.pre_seconds > 0:
-            fps_est = float(self.rec.get("fps", 15))
-            est_frame_bytes = int(w) * int(h) * 3
-            needed_bytes = int(est_frame_bytes * fps_est * self.pre_seconds)
-            if needed_bytes > self.prebuffer_max_bytes:
-                effective_s = self.prebuffer_max_bytes / max(1.0, est_frame_bytes * fps_est)
-                LOG.warning(
-                    "Camera %s prebuffer capped: prebuffer_seconds=%.1f but "
-                    "prebuffer_max_mb=%.0f only allows ~%.1fs at %dx%d@%.0ffps; "
-                    "raise recording.prebuffer_max_mb to >=%.0f MB for full pre-roll",
-                    self.name,
-                    self.pre_seconds,
-                    self.prebuffer_max_bytes / (1024 ** 2),
-                    effective_s,
-                    w, h, fps_est,
-                    (needed_bytes / (1024 ** 2)) * 1.2,
-                )
         try:
-            fps = float(self.rec.get("fps", 15))
-            writer = _make_video_writer(self.tmp, fps, w, h, self.rec)
+            writer = cv2.VideoWriter(
+                str(self.tmp),
+                cv2.VideoWriter_fourcc(*str(self.rec.get("fourcc", "mp4v"))),
+                max(1.0, float(self.rec.get("fps", 15))),
+                (w, h),
+            )
         except Exception as exc:
             self.error_count += 1
             self.last_error = str(exc)
             self.tmp = self.final = self.event_id = None
-            LOG.exception("Could not initialize video writer for %s", self.name)
+            LOG.exception("VideoWriter threw exception for camera %s", self.name)
             return
 
-        if writer is None or not writer.isOpened():
-            self.error_count += 1
-            self.last_error = "VideoWriter did not open"
-            try:
-                if writer is not None:
-                    writer.release()
-            except Exception:
-                pass
-            if self.tmp is not None:
+        if not writer.isOpened():
+            writer.release()
+            if self.tmp:
                 self.tmp.unlink(missing_ok=True)
             self.tmp = self.final = self.event_id = None
-            LOG.error("Video writer did not open for %s", self.name)
+            self.error_count += 1
+            self.last_error = "VideoWriter failed to open"
+            LOG.error("VideoWriter could not open for camera %s", self.name)
             return
 
         self.writer = writer
-        self.writer_size = (w, h)
         self.event_start = packet.timestamp
         self.event_start_iso = now_iso()
         self.last_written = -1.0
-        self.last_disk_check = packet.timestamp
-        self._best_track_candidates.clear()
+        self.peak_confidence = 0.0
+        self.primary_track_id = 0
 
-        cutoff = packet.timestamp - self.pre_seconds
-        pre_packets = [
-            item for item in self.buffer
-            if item.timestamp >= cutoff and item.frame.shape[:2] == (h, w)
-        ]
-        if not pre_packets and self.buffer and self.buffer[-1].frame.shape[:2] == (h, w):
-            pre_packets = [self.buffer[-1]]
-        for item in pre_packets:
-            self._write_frame(item)
+        for old in list(self.buffer):
+            if (
+                old.generation == packet.generation
+                and old.timestamp <= packet.timestamp
+                and packet.timestamp - old.timestamp <= self.pre_seconds + 0.5
+            ):
+                try:
+                    self.writer.write(old.frame)
+                    self.last_written = old.timestamp
+                except Exception as exc:
+                    self.error_count += 1
+                    self.last_error = str(exc)
+                    LOG.exception("Prebuffer write failed for %s", self.name)
+                    self._close("prebuffer_write_error")
+                    return
 
-        LOG.info("Recording event %s (%dx%d) on %s -> %s", self.event_id, w, h, self.name, self.final)
-
-    def _write_frame(self, item: FramePacket) -> None:
-        if self.writer is None:
-            return
-        if item.timestamp <= self.last_written:
-            return
-        if self.writer_size is not None and item.frame.shape[:2] != (self.writer_size[1], self.writer_size[0]):
-            return
-        try:
-            self.writer.write(item.frame)
-            self.last_written = item.timestamp
-        except Exception as exc:
-            self.error_count += 1
-            self.last_error = str(exc)
-            LOG.exception("Frame write failed for %s event %s", self.name, self.event_id)
 
     def _update_best_track_candidates(
         self,
@@ -2945,819 +2551,1466 @@ class CameraRecorder:
         result_time: float,
         track_details: list[tuple[int, str, float, list[float], bool]],
     ) -> None:
-        """Record highest-confidence frame per track_id for the current event."""
-        matched_pkt: FramePacket | None = None
-        for pkt in reversed(self.buffer):
-            if pkt.generation == generation and pkt.sequence == sequence:
-                matched_pkt = pkt
+        fcfg = self.cfg.get("forensics", {}) if isinstance(self.cfg, dict) else {}
+        if not bool(fcfg.get("enabled", True)) or not bool(fcfg.get("snapshots_enabled", True)):
+            return
+        if not bool(fcfg.get("best_track_snapshots_enabled", False)):
+            return
+        min_conf = float(fcfg.get("best_track_min_confidence", 0.0) or 0.0)
+        pkt = None
+        for item in reversed(self.buffer):
+            if item.generation == generation and item.sequence == sequence:
+                pkt = item
                 break
-        if matched_pkt is None and self.buffer:
-            matched_pkt = self.buffer[-1]
-        if matched_pkt is None or matched_pkt.frame is None or matched_pkt.frame.size == 0:
+        if pkt is None or pkt.frame is None or pkt.frame.size == 0:
             return
 
-        copied_frame: np.ndarray | None = None
-        for tid, cls_name, conf_val, box_xyxy, _should_fire in track_details:
-            if int(tid) < 0:
+        for tid, class_name, conf_val, xyxy, should_fire in track_details:
+            if tid < 0 or not should_fire:
                 continue
-            try:
-                conf_f = float(conf_val)
-            except (TypeError, ValueError):
-                conf_f = 0.0
-            prev = self._best_track_candidates.get(int(tid))
-            if prev is None or conf_f > float(prev.get("confidence", -1.0)):
-                if copied_frame is None:
-                    copied_frame = matched_pkt.frame.copy()
-                self._best_track_candidates[int(tid)] = {
+            if conf_val < min_conf:
+                continue
+            existing = self._best_track_candidates.get(tid)
+            if existing is None or conf_val > existing["confidence"]:
+                self._best_track_candidates[tid] = {
                     "track_id": int(tid),
-                    "class_name": str(cls_name or "unknown"),
-                    "confidence": conf_f,
-                    "xyxy": list(box_xyxy) if box_xyxy else [],
-                    "frame": copied_frame,
-                    "frame_ts": float(matched_pkt.timestamp),
-                    "frame_wall_ts": (
-                        float(matched_pkt.captured_at_wall)
-                        if matched_pkt.captured_at_wall is not None
-                        else None
-                    ),
+                    "class_name": str(class_name),
+                    "confidence": float(conf_val),
+                    "xyxy": list(xyxy),
+                    "frame": pkt.frame.copy(),
+                    "timestamp": float(pkt.timestamp),
+                    "offset_sec": max(0.0, float(pkt.timestamp - self.event_start)),
                 }
 
-    def _export_best_track_snapshots(self, final_path: Path) -> None:
-        """Export highest-probability per-track plain JPEG snapshots next to the event video."""
+    def _export_best_track_snapshots(
+        self,
+        event_id: str,
+        target_final: Path,
+        started_iso: str,
+        ended_iso: str,
+        duration_sec: float,
+    ) -> None:
         if not self._best_track_candidates:
             return
-        snap_cfg = _get_snapshot_cfg(self.cfg)
-        cam_cfg = self.cfg.get("cameras", {}).get(self.name)
-        cam_cfg = cam_cfg if isinstance(cam_cfg, dict) else {}
-
-        cam_snap = cam_cfg.get("snapshots")
-        cam_snap = cam_snap if isinstance(cam_snap, dict) else {}
-
-        enabled = bool(cam_snap.get("enabled", snap_cfg.get("enabled", True)))
-        if not enabled:
+        fcfg = self.cfg.get("forensics", {}) if isinstance(self.cfg, dict) else {}
+        if not bool(fcfg.get("enabled", True)) or not bool(fcfg.get("snapshots_enabled", True)):
+            return
+        if not bool(fcfg.get("best_track_snapshots_enabled", False)):
+            return
+        fmod = _load_forensics_module(self.cfg)
+        if fmod is None or not hasattr(fmod, "export_forensic_snapshot"):
             return
 
-        raw_mode = cam_snap.get("mode", snap_cfg.get("mode", "crop"))
-        mode = str(raw_mode or "crop").strip().lower()
-        if mode in {"full_frame", "full"}:
-            mode = "full"
+        mode = str(fcfg.get("best_track_snapshot_mode", "crop")).strip().lower()
+        padding = max(0.0, float(fcfg.get("best_track_crop_padding", 0.15) or 0.0))
+        f_cfg_obj = _build_forensic_config(self.cfg, fmod)
+        det_cfg = self.cfg.get("detection", {}) if isinstance(self.cfg.get("detection"), dict) else {}
+        model_path_str = str(det_cfg.get("model", "unknown"))
+        backend_str = str(det_cfg.get("backend", "unknown"))
+        tile_sz = int(det_cfg.get("tile_size", 640) or 640)
+        max_edge = int(det_cfg.get("auto_max", 1920) or 1920)
 
-        padding = float(cam_snap.get("crop_padding", snap_cfg.get("crop_padding", 0.15)))
-        min_conf = float(cam_snap.get("min_confidence", snap_cfg.get("min_confidence", 0.0)))
-        quality = int(cam_snap.get("jpeg_quality", snap_cfg.get("jpeg_quality", 85)))
+        proc_ctx = (
+            fmod.collect_processor_context(
+                backend_name=backend_str,
+                model_path=model_path_str,
+                device=str(det_cfg.get("device") or "AUTO"),
+                tile_size=tile_sz,
+                max_edge=max_edge,
+                mode=str(det_cfg.get("frame_mode") or "auto"),
+            )
+            if hasattr(fmod, "collect_processor_context")
+            else {}
+        )
+        video_prov = (
+            fmod.VideoProvenance(
+                source_filename=target_final.name,
+                source_relpath=str(target_final),
+                container_format=target_final.suffix.lstrip(".").lower() or "mp4",
+                duration_sec=duration_sec,
+            )
+            if hasattr(fmod, "VideoProvenance")
+            else None
+        )
 
-        snap_dir = final_path.parent
-        exported_count = 0
+        snap_dir = target_final.parent / "snapshots"
+        snap_dir.mkdir(parents=True, exist_ok=True)
 
         for tid, cand in sorted(self._best_track_candidates.items()):
-            conf_f = float(cand.get("confidence", 0.0) or 0.0)
-            if conf_f < min_conf:
+            full_frame = cand["frame"]
+            if full_frame is None or full_frame.size == 0:
                 continue
-            full_frame = cand.get("frame")
-            if full_frame is None or not isinstance(full_frame, np.ndarray) or full_frame.size == 0:
-                continue
-
-            cls_name = str(cand.get("class_name") or "unknown")
-            xyxy = cand.get("xyxy") or []
-
-            if mode == "crop":
-                out_img = _crop_frame_with_padding(
-                    full_frame, xyxy, padding=padding, fallback_full_frame=True
+            xyxy = cand["xyxy"]
+            if mode == "full_frame" or not hasattr(fmod, "crop_from_full_frame"):
+                img_to_save = full_frame
+                subj_box = (
+                    int(round(xyxy[0])),
+                    int(round(xyxy[1])),
+                    int(round(xyxy[2])),
+                    int(round(xyxy[3])),
                 )
             else:
-                out_img = full_frame
+                img_to_save, subj_box = fmod.crop_from_full_frame(
+                    full_frame,
+                    xyxy,
+                    padding=padding,
+                    min_size=16,
+                    fallback_full_frame=True,
+                )
 
-            snap_name = f"{final_path.stem}_track_{tid:04d}_{_sanitise_label(cls_name)}_{conf_f:.2f}.jpg"
-            if _write_plain_jpeg_atomic(out_img, snap_dir / snap_name, quality=quality):
-                exported_count += 1
+            conf_tag = f"{cand['confidence']:.4f}".replace(".", "p")
+            safe_cls = _sanitise_label(cand["class_name"])
+            fname = f"{target_final.stem}_t{tid}_{safe_cls}_conf{conf_tag}.jpg"
 
-        if exported_count > 0:
-            LOG.info("Exported %d track JPEG snapshot(s) to %s", exported_count, snap_dir)
+            if hasattr(fmod, "build_snapshot_provenance") and video_prov is not None:
+                prov = fmod.build_snapshot_provenance(
+                    event_id=event_id,
+                    video_prov=video_prov,
+                    processor_ctx=proc_ctx,
+                    detection_class=cand["class_name"],
+                    track_id=tid,
+                    confidence=cand["confidence"],
+                    detection_timestamp_sec=cand["offset_sec"],
+                    snapshot_shape=img_to_save.shape,
+                )
+            else:
+                prov = {
+                    "event_id": event_id,
+                    "source_filename": target_final.name,
+                    "detection_class": cand["class_name"],
+                    "track_id": tid,
+                    "confidence": round(float(cand["confidence"]), 4),
+                    "detection_timestamp_sec": round(float(cand["offset_sec"]), 2),
+                }
 
-    def _finish(self, end_mono: float) -> None:
+            ok_s, sha_s, _ = fmod.export_forensic_snapshot(
+                snapshot_dir=str(snap_dir),
+                filename=fname,
+                crop_bgr=img_to_save,
+                provenance=prov,
+                config=f_cfg_obj,
+                subject_box_in_crop=subj_box,
+                logger=LOG.warning,
+            )
+            if ok_s:
+                LOG.info(
+                    "Saved best track snapshot event=%s track=%d class=%s conf=%.4f file=%s sha256=%s",
+                    event_id,
+                    tid,
+                    cand["class_name"],
+                    cand["confidence"],
+                    fname,
+                    (sha_s or "")[:12],
+                )
+
+    def _close(self, reason: str) -> None:
         if self.writer is None:
             return
-        writer = self.writer
-        tmp = self.tmp
-        final = self.final
-        event_id = self.event_id
-        event_stamp = self.event_stamp
-        event_day = self.event_day
-        start_mono = self.event_start
-        start_iso = self.event_start_iso
-
-        self.writer = None
-        self.writer_size = None
-        self.tmp = None
-        self.final = None
-        self.event_id = None
-        self.event_stamp = ""
-        self.event_day = ""
-        self.event_start = 0.0
-        self.event_start_iso = ""
-        self.last_written = -1.0
+        writer, self.writer = self.writer, None
+        tmp, final, event_id = self.tmp, self.final, self.event_id
+        event_start, event_start_iso = self.event_start, self.event_start_iso
+        peak_conf, primary_tid = self.peak_confidence, self.primary_track_id
+        last_written = self.last_written
+        session = self.session_provider()
+        final_classes = set(self.active_classes) | self.ledger.get_recording_classes(self.name, session)
+        final_label = build_event_label(final_classes)
+        objects_csv = ",".join(sorted(final_classes))
+        end_mono = last_written if last_written >= event_start else time.monotonic()
+        duration_sec = round(max(0.0, end_mono - event_start), 2)
+        ended_iso = now_iso()
 
         try:
             writer.release()
+            if tmp and tmp.exists():
+                size = tmp.stat().st_size
+                if size >= 4096:
+                    target_final = final
+                    if event_id and self.event_stamp and self.event_day:
+                        try:
+                            _desired_tmp, desired_final = _build_event_paths(
+                                self.output,
+                                self.name,
+                                event_id,
+                                final_label,
+                                self.event_stamp,
+                                self.event_day,
+                                folder_order=self.folder_order,
+                            )
+                            if desired_final != final:
+                                target_final = desired_final
+                        except OSError:
+                            LOG.exception("Could not compute final event path for %s", self.name)
+
+                    if target_final is not None:
+                        os.replace(tmp, target_final)
+                        try:
+                            self._export_best_track_snapshots(
+                                event_id=event_id or target_final.stem,
+                                target_final=target_final,
+                                started_iso=event_start_iso,
+                                ended_iso=ended_iso,
+                                duration_sec=duration_sec,
+                            )
+                        except Exception:
+                            LOG.exception("Best-track snapshot export failed for %s", target_final.name)
+                        forensic_sha = None
+                        fcfg = self.cfg.get("forensics", {}) if isinstance(self.cfg.get("forensics"), dict) else {}
+                        if bool(fcfg.get("enabled", True)) and bool(fcfg.get("videos_enabled", True)):
+                            fmod = _load_forensics_module(self.cfg)
+                            if fmod is not None and hasattr(fmod, "process_video_with_forensics"):
+                                try:
+                                    f_cfg_obj = _build_forensic_config(self.cfg, fmod)
+                                    secret_env = str(
+                                        getattr(f_cfg_obj, "hmac_key_env", None)
+                                        or fcfg.get("hmac_key_env", "BIPOD_FORENSIC_HMAC_KEY")
+                                    )
+                                    explicit_key = getattr(f_cfg_obj, "hmac_key", None) or fcfg.get("hmac_key")
+                                    signing_secret = (
+                                        fmod.resolve_signing_secret(explicit_key, env_var=secret_env)
+                                        if hasattr(fmod, "resolve_signing_secret")
+                                        else explicit_key
+                                    )
+                                    v_res = fmod.process_video_with_forensics(
+                                        video_path=str(target_final),
+                                        output_video_path=str(target_final),
+                                        watermark_enabled=bool(fcfg.get("watermark_enabled", True)),
+                                        watermark_position=str(fcfg.get("watermark_position", "bottom_left")),
+                                        watermark_compact=str(fcfg.get("watermark_compact", "auto")),
+                                        watermark_transparency=float(fcfg.get("watermark_transparency", 0.85)),
+                                        primary_class=final_label,
+                                        track_id=int(primary_tid),
+                                        confidence=float(peak_conf),
+                                        event_id=event_id,
+                                        origin=_build_origin_for_camera(self.cfg, fmod, self.name),
+                                        embed_container_tags=bool(fcfg.get("embed_container_metadata", True)),
+                                        write_sidecar=bool(fcfg.get("write_sidecar", True)),
+                                        signing_secret=signing_secret,
+                                        sample_frame_hashes=bool(fcfg.get("sample_frame_hashes", True)),
+                                        started_iso=event_start_iso,
+                                        ended_iso=ended_iso,
+                                        duration_sec=duration_sec,
+                                        config=f_cfg_obj,
+                                    )
+                                    if v_res and v_res.get("ok"):
+                                        forensic_sha = v_res.get("artifact_sha256")
+                                    else:
+                                        LOG.warning("Video forensic skipped/failed for %s: %s", target_final.name, v_res)
+                                except Exception:
+                                    LOG.exception("Video forensic hook failed for %s", target_final)
+                        elif bool(fcfg.get("enabled", True)) and bool(fcfg.get("hash_videos_only", False)):
+                            fmod = _load_forensics_module(self.cfg)
+                            if fmod is not None and hasattr(fmod, "compute_sha256_file"):
+                                forensic_sha = fmod.compute_sha256_file(str(target_final))
+
+                        reg_objects = objects_csv
+                        if forensic_sha:
+                            reg_objects = (
+                                f"{objects_csv} | sha256={forensic_sha}" if objects_csv else f"sha256={forensic_sha}"
+                            )
+
+                        self.storage.register(
+                            {
+                                "id": event_id,
+                                "camera": self.name,
+                                "path": str(target_final),
+                                "started": event_start_iso,
+                                "ended": ended_iso,
+                                "duration": duration_sec,
+                                "objects": reg_objects,
+                                "label": final_label,
+                            }
+                        )
+                        LOG.info(
+                            "Finalized event camera=%s id=%s label=%s path=%s reason=%s size=%d",
+                            self.name,
+                            event_id,
+                            final_label,
+                            target_final.name,
+                            reason,
+                            size,
+                        )
+                elif size > 0:
+                    LOG.warning("Preserving tiny partial recording (%d bytes) for %s: %s", size, self.name, tmp.name)
+                else:
+                    tmp.unlink(missing_ok=True)
         except Exception as exc:
             self.error_count += 1
             self.last_error = str(exc)
-            LOG.exception("Video writer release failed for %s", self.name)
+            LOG.exception("Could not finalize event for %s (partial preserved if present)", self.name)
+        finally:
+            self.tmp = self.final = self.event_id = None
+            self.event_stamp = self.event_day = ""
+            self.last_written = -1.0
+            self.peak_confidence = 0.0
+            self.primary_track_id = 0
+            self._best_track_candidates.clear()
+            self.active_classes.clear()
+            self.ledger.clear_recording_classes(self.name, session)
 
-        session = self.session_provider()
-        recorded_classes = set(self.active_classes) | self.ledger.get_recording_classes(self.name, session)
-        self.ledger.clear_recording_classes(self.name, session)
+    def consume(self, packet: FramePacket) -> None:
+        """Process a frame safely; recording errors are isolated to this camera."""
+        try:
+            self.last_frame_at = packet.timestamp
+            self.buffer.append(packet)
+            self.buffer_bytes += int(packet.frame.nbytes)
+            cutoff = packet.timestamp - self.pre_seconds
+            while self.buffer and (
+                self.buffer[0].timestamp < cutoff
+                or (self.prebuffer_max_bytes > 0 and self.buffer_bytes > self.prebuffer_max_bytes)
+            ):
+                removed = self.buffer.popleft()
+                self.buffer_bytes = max(0, self.buffer_bytes - int(removed.frame.nbytes))
 
-        if tmp is not None and final is not None and tmp.exists():
-            try:
-                final_label = build_event_label(recorded_classes)
-                _, relabeled_final = _build_event_paths(
-                    self.output,
-                    self.name,
-                    event_id or uuid.uuid4().hex[:12],
-                    final_label,
-                    event_stamp or datetime.now().strftime("%Y%m%d_%H%M%S"),
-                    event_day or datetime.now().strftime("%Y-%m-%d"),
-                    folder_order=self.folder_order,
-                )
-                if relabeled_final != final:
-                    if final.exists():
-                        relabeled_final = final
-                    else:
-                        final = relabeled_final
+            now = time.monotonic()
+            if self.writer is not None and now - self.last_disk_check >= 5.0:
+                self.last_disk_check = now
+                try:
+                    free_bytes = shutil.disk_usage(self.output).free
+                    if free_bytes < self.storage.min_free:
+                        LOG.critical(
+                            "Stopping active event for %s: free space %.2f GiB (%d B) fell below reserve %.2f GiB (%d B)",
+                            self.name,
+                            free_bytes / (1024**3),
+                            free_bytes,
+                            self.storage.min_free / (1024**3),
+                            self.storage.min_free,
+                        )
+                        self._close("disk_reserve_reached")
+                except OSError:
+                    LOG.exception("Could not check disk space for %s", self.name)
 
-                os.replace(tmp, final)
-                duration = round(max(0.0, end_mono - start_mono), 2)
-                ended_iso = now_iso()
-                objects_str = ",".join(sorted(recorded_classes))
+            active = bool(self.last_activity and now <= self.last_activity + self.grace)
+            if active and self.writer is None:
+                self._start(packet)
 
-                self.storage.register(
-                    {
-                        "id": event_id,
-                        "camera": self.name,
-                        "path": str(final),
-                        "started": start_iso,
-                        "ended": ended_iso,
-                        "duration": duration,
-                        "objects": objects_str,
-                        "label": final_label,
-                        "protected": False,
-                    }
-                )
-                self._export_best_track_snapshots(final_path=final)
-                LOG.info(
-                    "Finished event %s on %s (%.1fs, label=%s, objects=%s)",
-                    event_id,
-                    self.name,
-                    duration,
-                    final_label,
-                    objects_str or "none",
-                )
-            except Exception as exc:
-                self.error_count += 1
-                self.last_error = str(exc)
-                LOG.exception("Could not finalize recording %s -> %s", tmp, final)
-                tmp.unlink(missing_ok=True)
-        elif tmp is not None:
-            tmp.unlink(missing_ok=True)
+            if self.writer is not None:
+                if self.max_event and packet.timestamp - self.event_start >= self.max_event:
+                    self._close("maximum_duration")
+                    if active:
+                        self._start(packet)
+                if self.writer is not None and packet.timestamp > self.last_written:
+                    try:
+                        self.writer.write(packet.frame)
+                        self.last_written = packet.timestamp
+                    except Exception as exc:
+                        self.error_count += 1
+                        self.last_error = str(exc)
+                        LOG.exception("Video write failed for %s", self.name)
+                        self._close("write_error")
+                if self.writer is not None and not self.writer.isOpened():
+                    self.error_count += 1
+                    self.last_error = "VideoWriter became unavailable"
+                    LOG.error("Video writer became unavailable for %s", self.name)
+                    self._close("writer_unavailable")
+                if not active:
+                    self._close("event_timeout")
+        except Exception as exc:
+            self.error_count += 1
+            self.last_error = str(exc)
+            LOG.exception("Isolated recorder error on camera %s", self.name)
+            self._close("recorder_exception")
 
+    def disconnect(self, reason: str) -> None:
+        self._close(reason)
+        self.buffer.clear()
+        self.buffer_bytes = 0
+        self.last_activity = 0.0
         self.active_classes.clear()
         self.peak_confidence = 0.0
         self.primary_track_id = 0
         self._best_track_candidates.clear()
 
-    def _trim_buffer(self, cutoff: float) -> None:
-        while self.buffer and self.buffer[0].timestamp < cutoff:
-            dropped = self.buffer.popleft()
-            self.buffer_bytes = max(0, self.buffer_bytes - int(dropped.frame.nbytes))
-
-        if self.prebuffer_max_bytes > 0:
-            while len(self.buffer) > 1 and self.buffer_bytes > self.prebuffer_max_bytes:
-                dropped = self.buffer.popleft()
-                self.buffer_bytes = max(0, self.buffer_bytes - int(dropped.frame.nbytes))
-
-    def step(self, packet: FramePacket) -> None:
-        self.last_frame_at = packet.timestamp
-        pkt_bytes = int(packet.frame.nbytes)
-        self.buffer.append(packet)
-        self.buffer_bytes += pkt_bytes
-        self._trim_buffer(packet.timestamp - self.pre_seconds)
-
-        active = (packet.timestamp - self.last_activity) <= self.grace
-        if self.writer is not None and self.writer_size is not None:
-            w, h = packet.frame.shape[1], packet.frame.shape[0]
-            if (w, h) != self.writer_size:
-                LOG.info(
-                    "Resolution changed on %s (%dx%d -> %dx%d); rotating event recording",
-                    self.name,
-                    self.writer_size[0],
-                    self.writer_size[1],
-                    w,
-                    h,
-                )
-                self._finish(packet.timestamp)
-
-        if self.writer is None and active:
-            self._start(packet)
-
-        if self.writer is not None:
-            self._write_frame(packet)
-            reached_grace = not active
-            reached_max = self.max_event > 0 and (packet.timestamp - self.event_start) >= self.max_event
-            if reached_grace or reached_max:
-                self._finish(packet.timestamp)
-            elif packet.timestamp - self.last_disk_check >= 5.0:
-                self.last_disk_check = packet.timestamp
-                try:
-                    if self.storage.get_free_disk_bytes(max_age_sec=2.0) < self.storage.min_free:
-                        LOG.critical("Stopping event %s on %s: disk below reserve", self.event_id, self.name)
-                        self._finish(packet.timestamp)
-                except OSError:
-                    pass
-
-    def close(self, reason: str = "") -> None:
-        if self.writer is not None:
-            end_ts = self.last_written if self.last_written >= 0 else time.monotonic()
-            self._finish(end_ts)
+    def close(self) -> None:
+        self._close("shutdown")
         self.buffer.clear()
         self.buffer_bytes = 0
-        self.ledger.finalize_camera(self.name, reason=reason)
+        self._best_track_candidates.clear()
 
 
 class TimelapseScheduler:
-    """Periodic plain-JPEG snapshot saver per camera with disk safety checks."""
+    """Per-camera full-resolution JPEG timelapse writer on a single thread."""
 
     def __init__(
         self,
         cfg: dict[str, Any],
-        output_root: Path,
-        cam_timelapse_overrides: dict[str, dict[str, Any] | None] | None = None,
+        output: Path,
+        frame_provider: Callable[[str], FramePacket | None],
+        stop_event: threading.Event,
     ) -> None:
-        self.cfg = cfg
-        self.output_root = output_root
-        self.tl_cfg = cfg.get("timelapse", {}) if isinstance(cfg.get("timelapse"), dict) else {}
-        self.cam_overrides = cam_timelapse_overrides or {}
-        self.global_enabled = bool(self.tl_cfg.get("enabled", False))
-        self.default_interval = max(2.0, float(self.tl_cfg.get("interval_seconds", 300.0)))
-        self.default_quality = max(1, min(100, int(self.tl_cfg.get("jpeg_quality", 85))))
-        self.min_free_gb = max(0.0, float(self.tl_cfg.get("min_free_disk_gb", 5.0)))
-        self._last_saved_mono: dict[str, float] = {}
-        self._last_disk_warn_mono: float = 0.0
-        self._last_err_log_mono: dict[str, float] = {}
-        self._logged_disabled: bool = False
-        self._logged_first_save: set[str] = set()
+        self.cfg = cfg if isinstance(cfg, dict) else {}
+        tl_cfg = self.cfg.get("timelapse", {})
+        self.enabled = bool(tl_cfg.get("enabled", False))
+        self.global_interval = max(2.0, float(tl_cfg.get("interval_seconds", 60.0)))
+        self.output_dir = output / TIMELAPSE_ROOT_NAME
+        self.jpeg_quality = tl_cfg.get("jpeg_quality")
+        if self.jpeg_quality is not None:
+            self.jpeg_quality = max(1, min(100, int(self.jpeg_quality)))
+        self.min_free_disk_gb = max(0.0, float(tl_cfg.get("min_free_disk_gb", 5.0)))
 
-    def _effective_settings(self, cam_name: str) -> tuple[bool, float, int]:
-        override = self.cam_overrides.get(cam_name)
-        if not isinstance(override, dict):
-            return self.global_enabled, self.default_interval, self.default_quality
-        enabled = bool(override.get("enabled", self.global_enabled))
-        interval = max(2.0, float(override.get("interval_seconds", self.default_interval)))
-        quality = max(1, min(100, int(override.get("jpeg_quality", self.default_quality))))
-        return enabled, interval, quality
+        self.frame_provider = frame_provider
+        self.stop_event = stop_event
+        self.intervals: dict[str, float] = {}
+        self.next_due: dict[str, float] = {}
+        self.last_sequence: dict[str, int] = {}
+        self.last_skip_log: dict[str, float] = {}
+        self._thread: threading.Thread | None = None
 
-    def _disk_ok(self) -> bool:
-        if self.min_free_gb <= 0.0:
-            return True
-        try:
-            free_gb = shutil.disk_usage(self.output_root).free / (1024**3)
-        except OSError:
-            return False
-        if free_gb < self.min_free_gb:
+    def configure_camera(self, name: str, override: dict[str, Any] | None) -> None:
+        if not self.enabled:
+            return
+        override = override if isinstance(override, dict) else {}
+        interval = max(2.0, float(override.get("interval_seconds", self.global_interval)))
+        self.intervals[name] = interval
+        self.next_due[name] = time.monotonic() + interval
+        self.last_sequence[name] = -1
+        LOG.info("Timelapse enabled for %s every %.1fs", name, interval)
+
+    def start(self) -> None:
+        if not self.enabled or self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, name="timelapse-scheduler", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+    def _run(self) -> None:
+        while not self.stop_event.is_set():
             now = time.monotonic()
-            if now - self._last_disk_warn_mono >= 60.0:
-                LOG.warning(
-                    "Timelapse skipped: free disk %.2f GiB below min_free_disk_gb %.2f GiB",
-                    free_gb,
-                    self.min_free_gb,
-                )
-                self._last_disk_warn_mono = now
-            return False
-        return True
+            for cam_name in list(self.next_due.keys()):
+                if now >= self.next_due[cam_name]:
+                    self._save_frame(cam_name, now)
+                    self.next_due[cam_name] = now + self.intervals[cam_name]
 
-    def maybe_capture(self, cam_name: str, packet: FramePacket) -> None:
-        enabled, interval, quality = self._effective_settings(cam_name)
-        if not enabled:
-            if not self._logged_disabled:
-                LOG.info("Timelapse disabled for camera %s (global_enabled=%s)", cam_name, self.global_enabled)
-                self._logged_disabled = True
-            return
-        last = self._last_saved_mono.get(cam_name)
-        if last is not None and (packet.timestamp - last) < interval:
-            return
-        if not self._disk_ok():
-            return
-        if self._save_frame(cam_name, packet, quality):
-            self._last_saved_mono[cam_name] = packet.timestamp
-            if cam_name not in self._logged_first_save:
-                self._logged_first_save.add(cam_name)
-                LOG.info("Timelapse capture active on %s (interval=%.1fs, quality=%d)", cam_name, interval, quality)
+            next_wake = min(
+                (max(0.05, d - now) for d in self.next_due.values()),
+                default=1.0,
+            )
+            self.stop_event.wait(min(1.0, next_wake))
 
-    def _save_frame(self, cam_name: str, packet: FramePacket, quality: int) -> bool:
-        if packet.frame is None or packet.frame.size == 0:
-            self._log_throttled_error(cam_name, "empty packet frame")
-            return False
-        now_local = (
-            datetime.fromtimestamp(float(packet.captured_at_wall)).astimezone()
-            if packet.captured_at_wall is not None
-            else datetime.now().astimezone()
-        )
+    def _save_frame(self, cam_name: str, now: float) -> None:
+        packet = self.frame_provider(cam_name)
+        if packet is None or packet.frame is None:
+            self._rate_limited_log(cam_name, "no frame available", now)
+            return
+
+        if packet.sequence == self.last_sequence.get(cam_name, -1):
+            self._rate_limited_log(cam_name, "no new frame since last save", now)
+            return
+
+        if self.min_free_disk_gb > 0:
+            try:
+                free_gb = shutil.disk_usage(self.output_dir.parent).free / (1024**3)
+                if free_gb < self.min_free_disk_gb:
+                    self._rate_limited_log(
+                        cam_name,
+                        f"disk below {self.min_free_disk_gb}GB free ({free_gb:.1f}GB available)",
+                        now,
+                    )
+                    return
+            except OSError:
+                self._rate_limited_log(cam_name, "disk usage check failed", now)
+                return
+
+        now_local = datetime.now()
         day_folder = now_local.strftime("%Y-%m-%d")
-        stamp = now_local.strftime("%Y%m%d_%H%M%S_%f")[:-3]
-        safe_cam = safe_name(cam_name)
-        target_dir = self.output_root / TIMELAPSE_ROOT_NAME / safe_cam / day_folder
-        filename = f"{safe_cam}_{stamp}.jpg"
-        final_path = target_dir / filename
-        if _write_plain_jpeg_atomic(packet.frame, final_path, quality=quality):
-            return True
-        self._log_throttled_error(cam_name, f"failed writing JPEG {final_path}")
-        return False
+        target_dir = self.output_dir / safe_name(cam_name) / day_folder
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            LOG.exception("Could not create timelapse directory %s", target_dir)
+            return
 
-    def _log_throttled_error(self, cam_name: str, msg: str) -> None:
-        now = time.monotonic()
-        if now - self._last_err_log_mono.get(cam_name, 0.0) >= 60.0:
-            LOG.warning("Timelapse error on %s: %s", cam_name, msg)
-            self._last_err_log_mono[cam_name] = now
+        stamp = now_local.strftime("%Y%m%d_%H%M%S")
+        base_stem = f"{safe_name(cam_name)}_{stamp}"
+        target = target_dir / f"{base_stem}.jpg"
+        counter = 1
+        while target.exists():
+            target = target_dir / f"{base_stem}_{counter:03d}.jpg"
+            counter += 1
+
+        import hashlib
+
+        fcfg = self.cfg.get("forensics", {}) if isinstance(self.cfg, dict) else {}
+        fmod = (
+            _load_forensics_module(self.cfg)
+            if bool(fcfg.get("enabled", True)) and bool(fcfg.get("snapshots_enabled", True))
+            else None
+        )
+        if fmod is not None and hasattr(fmod, "process_snapshot_with_forensics"):
+            try:
+                det_cfg = self.cfg.get("detection", {}) if isinstance(self.cfg.get("detection"), dict) else {}
+                f_cfg_obj = _build_forensic_config(self.cfg, fmod)
+                origin_info = _build_origin_for_camera(self.cfg, fmod, cam_name)
+                snap_event_id = f"tl_{safe_name(cam_name)}_{stamp}_{packet.sequence}"
+                ok_snap, msg_or_hash, snap_hash = fmod.process_snapshot_with_forensics(
+                    image=packet.frame,
+                    snapshot_dir=str(target_dir),
+                    video_rel=f"{safe_name(cam_name)}/{day_folder}",
+                    video_path=str(packet.sequence),
+                    primary_class="timelapse",
+                    track_id=int(packet.sequence),
+                    confidence=1.0,
+                    timestamp=float(packet.timestamp),
+                    event_id=snap_event_id,
+                    config=f_cfg_obj,
+                    backend=str(det_cfg.get("backend", "")),
+                    model=str(det_cfg.get("model", "")),
+                    precision=str(origin_info.get("timezone", "")),
+                    model_input_size=(int(det_cfg.get("imgsz", 640)), int(det_cfg.get("imgsz", 640))),
+                )
+                if ok_snap:
+                    final_sha = snap_hash or msg_or_hash
+                    saved_candidates = sorted(
+                        target_dir.glob(f"*{snap_event_id}*.jpg"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    if saved_candidates:
+                        disk_sha = hashlib.sha256(saved_candidates[0].read_bytes()).hexdigest()
+                        if final_sha and len(str(final_sha)) == 64 and str(final_sha).lower() != disk_sha:
+                            LOG.warning(
+                                "Forensic timelapse SHA256 mismatch for %s: reported=%s disk=%s",
+                                saved_candidates[0].name,
+                                final_sha,
+                                disk_sha,
+                            )
+                        final_sha = disk_sha
+                    self.last_sequence[cam_name] = packet.sequence
+                    LOG.debug("Forensic timelapse saved (%s) sha256=%s", snap_event_id, final_sha)
+                    return
+                LOG.warning("Forensic timelapse fell back to raw JPEG for %s: %s", cam_name, msg_or_hash)
+            except Exception:
+                LOG.exception("Forensic timelapse hook failed for %s; falling back to direct JPEG", cam_name)
+
+        encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality] if self.jpeg_quality is not None else []
+        try:
+            ok, buf = cv2.imencode(".jpg", packet.frame, encode_params)
+        except Exception:
+            LOG.exception("JPEG encode failed for %s", cam_name)
+            return
+        if not ok:
+            LOG.warning("JPEG encode returned False for %s", cam_name)
+            return
+
+        jpg_bytes = buf.tobytes()
+        expected_sha = hashlib.sha256(jpg_bytes).hexdigest()
+        tmp = target.with_suffix(".jpg.tmp")
+        try:
+            with tmp.open("wb") as fh:
+                fh.write(jpg_bytes)
+            os.replace(tmp, target)
+            disk_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+            if disk_sha != expected_sha:
+                LOG.error("Timelapse SHA256 verification failed for %s: expected=%s disk=%s", target, expected_sha, disk_sha)
+                return
+        except OSError:
+            LOG.exception("Could not write timelapse file %s", target)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+
+        self.last_sequence[cam_name] = packet.sequence
+        LOG.debug("Timelapse saved: %s (sha256=%s)", target, disk_sha)
+
+    def _rate_limited_log(self, cam_name: str, reason: str, now: float) -> None:
+        last = self.last_skip_log.get(cam_name, 0.0)
+        if now - last >= 60.0:
+            LOG.warning("Timelapse skipped for %s: %s", cam_name, reason)
+            self.last_skip_log[cam_name] = now
 
 
 class Supervisor:
-    """Owns camera capture processes, shared inference process, and recording state."""
-
-    def __init__(self, cfg: dict[str, Any], ctx: Any):
+    def __init__(self, cfg: dict[str, Any], model_path: Path, output: Path):
         self.cfg = cfg
-        self.ctx = ctx
-        self.stop_event = threading.Event()
-        self.shutdown_started_at: float | None = None
-        self.session_no = 1
-        self._session_lock = threading.Lock()
-        self.output = resolve_path(cfg.get("recording", {}).get("output_dir", "Bipod_Events"))
-        self.output.mkdir(parents=True, exist_ok=True)
-        folder_order = _resolve_folder_order(cfg.get("recording", {}).get("folder_order"))
-        self.storage = StorageManager(cfg.get("storage", {}), self.output, folder_order=folder_order)
+        self.output = output
+        self.ctx = mp.get_context("spawn")
+        self.stop = self.ctx.Event()
+        self.thread_stop = threading.Event()
+        self.status_queues: dict[str, Any] = {}
+        self.inference_inputs: dict[str, Any] = {}
+        self.inference_output: Any = None
+        self.model_path = str(model_path)
+        self.model_cfg = cfg.get("detection", {})
+        self.track_cfg = {
+            "activation_threshold": 0.5,
+            "minimum_consecutive_frames": 2,
+            "minimum_iou_threshold": 0.1,
+            "lost_track_buffer": 30,
+            "reference_fps": 15,
+            "high_conf_det_threshold": 0.5,
+            **cfg.get("tracking", {}),
+        }
+        self.cam_overrides = {
+            name: {
+                k: v
+                for k, v in item.items()
+                if k in ("confidence", "interval", "frame_mode", "auto_max", "tile_size", "tile_overlap", "imgsz", "classes", "exclude", "exclude_classes")
+            }
+            for name, item in cfg["cameras"].items()
+        }
+        self.storage = StorageManager(
+            cfg.get("storage", {}),
+            output,
+            folder_order=cfg.get("recording", {}).get("folder_order"),
+        )
 
-        tracks_cfg = cfg.get("tracks", {}) if isinstance(cfg.get("tracks"), dict) else {}
-        tracks_enabled = bool(tracks_cfg.get("enabled", True))
-        tracks_csv_raw = tracks_cfg.get("csv", "tracks.csv")
-        tracks_csv_path = resolve_path(tracks_csv_raw) if tracks_enabled else None
-        self.track_writer = TrackCsvWriter(tracks_csv_path) if tracks_csv_path is not None else None
-        self.notifier = MeshtasticNotifier(cfg)
-        self.meshcore_notifier = MeshCoreNotifier(cfg)
-        self.ledger = TrackLedger(
-            writer=self.track_writer,
-            expiry_seconds=float(tracks_cfg.get("expiry_seconds", 15.0)),
+        tracks_cfg = cfg.get("tracks", {})
+        csv_path = output / str(tracks_cfg.get("csv", "tracks.csv"))
+        self.track_writer = TrackCsvWriter(csv_path) if bool(tracks_cfg.get("enabled", True)) else None
+        self.meshtastic = MeshtasticNotifier(cfg)
+        self.meshcore = MeshCoreNotifier(cfg)
+        expiry_default = max(10.0, float(self.model_cfg.get("interval", 1.0)) * 10.0)
+        self.track_ledger = TrackLedger(
+            self.track_writer,
+            expiry_seconds=float(tracks_cfg.get("expiry_seconds", expiry_default)),
             min_duration_seconds=float(tracks_cfg.get("min_duration_seconds", 0.0)),
-            notifier=self.notifier,
+            notifier=self.meshtastic,
         )
-
-        self.frame_queues: dict[str, mp.Queue] = {}
-        self.infer_input_queues: dict[str, mp.Queue] = {}
-        self.status_queue: mp.Queue = ctx.Queue(maxsize=64)
-        self.result_queue: mp.Queue = ctx.Queue(maxsize=256)
-        self.cam_procs: dict[str, mp.Process] = {}
-        self.cam_stops: dict[str, Any] = {}
-        self.cam_generations: dict[str, int] = {}
-        self.cam_restarts: dict[str, int] = {}
-        self.cam_next_start: dict[str, float] = {}
-        self.cam_state: dict[str, str] = {}
-        self.cam_detail: dict[str, str] = {}
-        self.cam_last_packet_at: dict[str, float] = {}
-        self.cam_last_infer_sent: dict[str, float] = {}
-        self.recorders: dict[str, CameraRecorder] = {}
-
-        self.cam_overrides: dict[str, dict[str, Any]] = {}
-        self.cam_timelapse_overrides: dict[str, dict[str, Any] | None] = {}
-        for name, item in cfg["cameras"].items():
-            ov: dict[str, Any] = {}
-            for k in (
-                "confidence",
-                "interval",
-                "classes",
-                "exclude",
-                "frame_mode",
-                "auto_max",
-                "imgsz",
-                "tile_size",
-                "tile_overlap",
-                "meshtastic",
-                "meshtastic_classes",
-                "meshtastic_blocked_classes",
-                "meshtastic_cooldown_seconds",
-            ):
-                if k in item:
-                    ov[k] = item[k]
-            self.cam_overrides[name] = ov
-            tl_ov = item.get("timelapse")
-            self.cam_timelapse_overrides[name] = tl_ov if isinstance(tl_ov, dict) else None
-
-        self.timelapse = TimelapseScheduler(
-            cfg=cfg,
-            output_root=self.output,
-            cam_timelapse_overrides=self.cam_timelapse_overrides,
-        )
-
-        self.infer_proc: mp.Process | None = None
-        self.infer_stop: Any = None
-        self.infer_ready = False
-        self.infer_last_activity = 0.0
-        self.infer_restarts = 0
-        self.infer_next_start = 0.0
-        self.infer_instance_id = 0
-        self.infer_pending_since: dict[tuple[str, int], float] = {}
-
-        for name in cfg["cameras"]:
-            self.frame_queues[name] = ctx.Queue(maxsize=4)
-            self.infer_input_queues[name] = ctx.Queue(maxsize=2)
-            self.cam_generations[name] = 0
-            self.cam_restarts[name] = 0
-            self.cam_next_start[name] = 0.0
-            self.cam_state[name] = "init"
-            self.cam_detail[name] = ""
-            self.recorders[name] = CameraRecorder(
-                name, cfg, self.output, self.storage, self.ledger, self.current_session
+        self.inference_session = 0
+        if self.track_writer is not None:
+            LOG.info(
+                "Track CSV: %s (expiry=%.1fs, min_duration=%.2fs)",
+                csv_path,
+                self.track_ledger.expiry_seconds,
+                self.track_ledger.min_duration_seconds,
             )
 
-    def current_session(self) -> int:
-        with self._session_lock:
-            return self.session_no
-
-    def bump_session(self) -> int:
-        with self._session_lock:
-            self.session_no += 1
-            return self.session_no
-
-    def _start_camera(self, name: str) -> None:
-        source = self.cfg["cameras"][name]["source"]
-        stop_ev = self.ctx.Event()
-        proc = self.ctx.Process(
-            target=camera_process,
-            args=(name, source, self.cfg, self.cam_generations[name], stop_ev, self.frame_queues[name], self.status_queue),
-            name=f"cam-{safe_name(name)}",
+        self.recorders = {
+            name: CameraRecorder(
+                name,
+                cfg,
+                output,
+                self.storage,
+                self.track_ledger,
+                lambda: self.inference_session,
+            )
+            for name in cfg["cameras"]
+        }
+        self.timelapse = TimelapseScheduler(
+            cfg,
+            output,
+            lambda cam: self.latest.get(cam),
+            self.thread_stop,
         )
-        proc.start()
-        self.cam_procs[name] = proc
-        self.cam_stops[name] = stop_ev
-        self.cam_state[name] = "starting"
-        self.cam_last_packet_at[name] = time.monotonic()
-        LOG.info("Started camera worker %s (pid=%s)", name, proc.pid)
 
-    def _stop_camera(self, name: str, reason: str, force: bool = False) -> None:
-        proc = self.cam_procs.pop(name, None)
-        stop_ev = self.cam_stops.pop(name, None)
-        if proc is not None:
-            terminate_process(proc, stop_ev, grace_sec=2.0, force_immediately=force)
-        self.recorders[name].close(reason=reason)
-        self.cam_state[name] = "stopped"
-        self.cam_last_packet_at.pop(name, None)
+        self.camera_processes: dict[str, mp.Process] = {}
+        self.frame_queues: dict[str, Any] = {}
+        self.camera_stop: dict[str, Any] = {}
+        self.camera_generation: dict[str, int] = {name: 0 for name in cfg["cameras"]}
+        self.camera_active_gen: dict[str, int] = {name: 0 for name in cfg["cameras"]}
+        self.camera_status: dict[str, str] = {name: "starting" for name in cfg["cameras"]}
+        self.last_camera_restart: dict[str, float] = {name: 0.0 for name in cfg["cameras"]}
+        self.camera_started_at: dict[str, float] = {name: 0.0 for name in cfg["cameras"]}
+        self.camera_restart_initial = max(1.0, float(cfg.get("health", {}).get("camera_restart_delay_seconds", 5.0)))
+        self.camera_restart_backoff: dict[str, float] = {name: self.camera_restart_initial for name in cfg["cameras"]}
 
-    def _start_inference(self) -> None:
-        det = self.cfg.get("detection", {})
-        track = self.cfg.get("tracking", {})
-        model_path = str(resolve_path(det["model"]))
-        device = det.get("device")
-        stop_ev = self.ctx.Event()
-        self.infer_instance_id += 1
-        while True:
-            try:
-                self.result_queue.get_nowait()
-            except (queue.Empty, ValueError, OSError):
-                break
-        for q_in in self.infer_input_queues.values():
-            while True:
-                try:
-                    q_in.get_nowait()
-                except (queue.Empty, ValueError, OSError):
-                    break
-        proc = self.ctx.Process(
+        self.infer_process: mp.Process | None = None
+        self.inference_ready = False
+        self.service_ready = False
+        self.infer_started = 0.0
+        self.last_infer_heartbeat = 0.0
+        self.last_infer_result = 0.0
+        self.infer_restart_initial = max(1.0, float(cfg.get("health", {}).get("inference_restart_delay_seconds", 5.0)))
+        self.infer_restart_backoff = self.infer_restart_initial
+        self.next_inference_restart = 0.0
+
+        self.pending_inference: dict[str, tuple[int, int, float]] = {}
+        self.next_infer: dict[str, float] = {name: 0.0 for name in cfg["cameras"]}
+        self.last_infer_sequence: dict[str, int] = {name: 0 for name in cfg["cameras"]}
+        self.latest: dict[str, FramePacket] = {}
+        self.last_frame_seen_at: dict[str, float] = {name: 0.0 for name in cfg["cameras"]}
+        self.last_heartbeat = time.monotonic()
+
+    def start_camera(self, name: str) -> None:
+        old = self.camera_processes.get(name)
+        old_ev = self.camera_stop.get(name)
+        if old and old.is_alive():
+            return
+        if old:
+            terminate_process(old, old_ev, grace_sec=2.0)
+        close_mp_queue(self.frame_queues.get(name))
+        close_mp_queue(self.status_queues.get(name))
+
+        q = self.ctx.Queue(maxsize=2)
+        sq = self.ctx.Queue(maxsize=16)
+        ev = self.ctx.Event()
+        self.camera_generation[name] += 1
+        base_gen = self.camera_generation[name] * 1_000_000
+        self.camera_active_gen[name] = base_gen
+
+        p = self.ctx.Process(
+            target=camera_process,
+            args=(name, self.cfg["cameras"][name]["source"], self.cfg, base_gen, ev, q, sq),
+            name=f"bipod-camera-{name}",
+            daemon=True,
+        )
+        p.start()
+        now = time.monotonic()
+        self.frame_queues[name] = q
+        self.status_queues[name] = sq
+        self.camera_stop[name] = ev
+        self.camera_processes[name] = p
+        self.camera_status[name] = "connecting"
+        self.last_camera_restart[name] = now
+        self.camera_started_at[name] = now
+        self.last_infer_sequence[name] = 0
+        self.next_infer[name] = 0.0
+        self.pending_inference.pop(name, None)
+        LOG.info("Started camera worker %s pid=%s base_gen=%s", name, p.pid, base_gen)
+
+    def start_inference(self) -> None:
+        if self.infer_process and self.infer_process.is_alive():
+            return
+        if self.infer_process:
+            terminate_process(self.infer_process, grace_sec=2.0)
+        for q in self.inference_inputs.values():
+            close_mp_queue(q)
+        close_mp_queue(self.inference_output)
+
+        self.track_ledger.flush(reason="inference_restart")
+        self.inference_session += 1
+
+        self.inference_inputs = {name: self.ctx.Queue(maxsize=1) for name in self.recorders}
+        self.inference_output = self.ctx.Queue(maxsize=max(4, len(self.recorders) * 4))
+        self.inference_ready = False
+        self.pending_inference.clear()
+        for name in self.recorders:
+            self.last_infer_sequence[name] = 0
+            self.next_infer[name] = 0.0
+
+        p = self.ctx.Process(
             target=inference_process,
             args=(
-                model_path,
-                device,
-                det,
-                track,
+                self.model_path,
+                self.model_cfg.get("device"),
+                self.model_cfg,
+                self.track_cfg,
                 self.cam_overrides,
-                self.infer_input_queues,
-                self.result_queue,
-                stop_ev,
+                self.inference_inputs,
+                self.inference_output,
+                self.stop,
             ),
-            name="inference",
+            name="bipod-inference",
+            daemon=True,
         )
-        proc.start()
-        self.infer_proc = proc
-        self.infer_stop = stop_ev
-        self.infer_ready = False
-        self.infer_last_activity = time.monotonic()
-        self.infer_pending_since.clear()
-        LOG.info("Started inference process (pid=%s, model=%s)", proc.pid, model_path)
+        p.start()
+        now = time.monotonic()
+        self.infer_process = p
+        self.infer_started = now
+        self.last_infer_heartbeat = now
+        self.last_infer_result = now
+        LOG.info("Started inference worker pid=%s", p.pid)
 
     def _restart_inference(self, reason: str) -> None:
-        health = self.cfg.get("health", {})
-        max_restarts = int(health.get("max_inference_restarts", 0))
-        if max_restarts and self.infer_restarts >= max_restarts:
-            LOG.critical("Inference restart limit (%d) reached (%s); shutting down", max_restarts, reason)
-            self.stop_event.set()
-            return
-        self.infer_restarts += 1
-        backoff = min(30.0, float(self.infer_restarts))
-        self.infer_next_start = time.monotonic() + backoff
-        LOG.warning("Restarting inference process (%s); attempt #%d in %.1fs", reason, self.infer_restarts, backoff)
-        old_proc = self.infer_proc
-        old_stop = self.infer_stop
-        self.infer_proc = None
-        self.infer_stop = None
-        self.infer_ready = False
-        self.infer_pending_since.clear()
-        terminate_process(old_proc, old_stop, grace_sec=1.0, force_immediately=True)
+        now = time.monotonic()
+        LOG.error("Restarting inference worker (%s)", reason)
+        terminate_process(self.infer_process, grace_sec=3.0)
+        self.infer_process = None
+        self.inference_ready = False
+        self.pending_inference.clear()
+        self.track_ledger.flush(reason="inference_restart")
+        self.next_inference_restart = now + self.infer_restart_backoff
+        self.infer_restart_backoff = min(60.0, self.infer_restart_backoff * 2.0)
 
-    def _drain_queues(self) -> None:
-        while True:
-            try:
-                name, gen, state, detail = self.status_queue.get_nowait()
-            except (queue.Empty, ValueError, OSError):
-                break
-            prev_gen = self.cam_generations.get(name, 0)
-            if gen > prev_gen:
-                self.cam_generations[name] = gen
-                self.recorders[name].close(reason=f"stream generation {gen}")
-                self.infer_pending_since = {k: v for k, v in self.infer_pending_since.items() if k[0] != name}
-                q_in = self.infer_input_queues.get(name)
-                if q_in is not None:
-                    while True:
-                        try:
-                            q_in.get_nowait()
-                        except (queue.Empty, ValueError, OSError):
-                            break
-            self.cam_state[name] = state
-            self.cam_detail[name] = detail
-            if state == "connected":
-                self.cam_restarts[name] = 0
-                self.cam_last_packet_at[name] = time.monotonic()
-            LOG.info("Camera %s -> %s %s", name, state, f"({detail})" if detail else "")
-
-        while True:
-            try:
-                item = self.result_queue.get_nowait()
-            except (queue.Empty, ValueError, OSError):
-                break
-            if not item or len(item) < 2:
-                continue
-            if item[0] == READY_SENTINEL:
-                if not self.infer_ready:
-                    LOG.info("Inference backend ready")
-                self.infer_ready = True
-                self.infer_last_activity = time.monotonic()
-                sd_notify("READY=1")
-                continue
-            if item[0] == HEARTBEAT_SENTINEL:
-                self.infer_last_activity = time.monotonic()
-                continue
-            if len(item) < 8:
-                continue
-
-            name, gen, seq, result_time, trigger_classes, trigger_count, tracks, max_conf = item[:8]
-            self.infer_last_activity = time.monotonic()
-            self.infer_pending_since.pop((name, gen), None)
-            current_gen = self.cam_generations.get(name, 0)
-            if gen == current_gen:
-                self.ledger.update(
-                    camera=name,
-                    session=self.current_session(),
-                    tracks=tracks,
-                    now_mono=result_time,
-                    trigger_classes=trigger_classes,
-                )
-            self.recorders[name].note_inference(gen, current_gen, item)
-
-        det_cfg = self.cfg.get("detection", {})
-        default_interval = float(det_cfg.get("interval", 1.0))
-
-        for name, fq in self.frame_queues.items():
-            latest: tuple | None = None
+    def _drain_status(self) -> None:
+        for cam_name, sq in list(self.status_queues.items()):
             while True:
                 try:
-                    latest = fq.get_nowait()
-                except (queue.Empty, ValueError, OSError):
+                    item = sq.get_nowait()
+                except (queue.Empty, EOFError, OSError, ValueError):
                     break
-            if latest is None:
-                continue
-
-            if len(latest) >= 6:
-                cam_name, gen, seq, ts, frame, wall_ts = latest[:6]
-            else:
-                cam_name, gen, seq, ts, frame = latest[:5]
-                wall_ts = None
-
-            if gen < self.cam_generations.get(name, 0):
-                continue
-
-            pkt = FramePacket(
-                frame=frame,
-                timestamp=ts,
-                sequence=seq,
-                generation=gen,
-                captured_at_wall=(float(wall_ts) if wall_ts is not None else None),
-            )
-            self.cam_last_packet_at[name] = time.monotonic()
-            self.recorders[name].step(pkt)
-            self.timelapse.maybe_capture(name, pkt)
-
-            cam_interval = float(self.cam_overrides.get(name, {}).get("interval", default_interval))
-            last_sent = self.cam_last_infer_sent.get(name, -1e9)
-            if self.infer_ready and (ts - last_sent) >= cam_interval:
-                self.cam_last_infer_sent[name] = ts
-                q_in = self.infer_input_queues.get(name)
-                if q_in is not None:
-                    put_latest(q_in, (name, gen, seq, ts, frame))
-                    self.infer_pending_since[(name, gen)] = time.monotonic()
-
-    def _monitor_health(self) -> None:
-        now = time.monotonic()
-        health = self.cfg.get("health", {})
-        cam_timeout = float(health.get("camera_frame_timeout_seconds", 45))
-        infer_timeout = float(health.get("inference_timeout_seconds", 90))
-        model_load_timeout = float(health.get("model_load_timeout_seconds", 180))
-        max_cam_restarts = int(health.get("max_camera_restarts", 0))
-
-        for name, proc in list(self.cam_procs.items()):
-            if self.cam_state.get(name) == "disabled":
-                continue
-            if not proc.is_alive():
-                LOG.warning("Camera worker %s exited (code=%s)", name, proc.exitcode)
-                self._stop_camera(name, reason="worker exited", force=True)
-                self.cam_restarts[name] = self.cam_restarts.get(name, 0) + 1
-                if max_cam_restarts and self.cam_restarts[name] > max_cam_restarts:
-                    LOG.error("Camera %s exceeded restart limit (%d); marking failed", name, max_cam_restarts)
-                    self.cam_state[name] = "failed"
+                if len(item) == 4:
+                    name, msg_gen, status, detail = item
                 else:
-                    self.cam_next_start[name] = now + min(30.0, float(self.cam_restarts[name]))
+                    name, status, detail = item
+                    msg_gen = self.camera_active_gen.get(cam_name, 0)
+                if name not in self.recorders:
+                    continue
+                if msg_gen < self.camera_active_gen.get(name, 0):
+                    LOG.debug(
+                        "Ignoring stale status from %s gen=%s (active=%s): %s",
+                        name,
+                        msg_gen,
+                        self.camera_active_gen[name],
+                        status,
+                    )
+                    continue
+                previous_gen = self.camera_active_gen.get(name, 0)
+                self.camera_active_gen[name] = max(previous_gen, msg_gen)
+                if previous_gen and msg_gen > previous_gen:
+                    self.track_ledger.finalize_camera(name, f"generation_change {previous_gen}->{msg_gen}")
+                self.camera_status[name] = status
+                if status in ("disconnected", "worker_error", "disabled"):
+                    self.latest.pop(name, None)
+                    self.last_frame_seen_at[name] = 0.0
+                    self.last_infer_sequence[name] = 0
+                    self.next_infer[name] = 0.0
+                    self.pending_inference.pop(name, None)
+                    self.recorders[name].disconnect(status)
+                    self.track_ledger.finalize_camera(name, status)
+                    LOG.warning("Camera %s status=%s detail=%s", name, status, detail)
+                else:
+                    if status in ("connecting", "connected"):
+                        self.camera_started_at[name] = time.monotonic()
+                    LOG.info("Camera %s status=%s %s", name, status, detail)
+
+    def _drain_inference(self) -> None:
+        if self.inference_output is None:
+            return
+        while True:
+            try:
+                result = self.inference_output.get_nowait()
+            except queue.Empty:
+                break
+            if not result:
+                continue
+            tag = result[0]
+            if tag == READY_SENTINEL:
+                self.inference_ready = True
+                self.last_infer_heartbeat = float(result[1])
+                LOG.info("Inference worker loaded model and is ready")
+                continue
+            if tag == HEARTBEAT_SENTINEL:
+                self.last_infer_heartbeat = float(result[1])
                 continue
 
-            if self.cam_state.get(name) == "connected":
-                last_pkt = self.cam_last_packet_at.get(name, self.cam_next_start.get(name, now))
-                if now - last_pkt > cam_timeout:
-                    LOG.warning("Camera %s stalled for >%.0fs; restarting worker", name, cam_timeout)
-                    self._stop_camera(name, reason="frame timeout", force=True)
-                    self.cam_restarts[name] = self.cam_restarts.get(name, 0) + 1
-                    self.cam_next_start[name] = now + 2.0
+            if len(result) >= 8:
+                name, generation, sequence, result_time, trigger_classes, trigger_count, tracks, max_conf = result[:8]
+            else:
+                name, generation, sequence, result_time, trigger_classes, trigger_count, tracks = result[:7]
+                max_conf = 0.0
 
-        for name in self.cfg["cameras"]:
-            if name not in self.cam_procs and self.cam_state.get(name) not in {"failed", "disabled"}:
-                if now >= self.cam_next_start.get(name, 0.0):
-                    self._start_camera(name)
+            self.last_infer_heartbeat = result_time
+            self.last_infer_result = result_time
 
-        if self.infer_proc is None:
-            if now >= self.infer_next_start:
-                self._start_inference()
+            self.pending_inference.pop(name, None)
+
+            packet = self.latest.get(name)
+            if packet is None or packet.generation != generation:
+                continue
+
+            if trigger_count > 0:
+                class_counts: dict[str, int] = {}
+                for _, cls in tracks:
+                    class_counts[cls] = class_counts.get(cls, 0) + 1
+                counts_str = " ".join(
+                    f"{cls}={n}" for cls, n in sorted(class_counts.items(), key=lambda x: (-x[1], x[0]))
+                )
+                LOG.info(
+                    "cam=%s seq=%s triggers=%d best=%s@%.2f | %s",
+                    name,
+                    sequence,
+                    trigger_count,
+                    trigger_classes[0] if trigger_classes else "?",
+                    max_conf,
+                    counts_str,
+                )
+
+            self.recorders[name].note_inference(
+                generation,
+                packet.generation,
+                (name, generation, sequence, result_time, trigger_classes, trigger_count, tracks, max_conf),
+            )
+            self.track_ledger.update(
+                name,
+                self.inference_session,
+                tracks,
+                result_time,
+                trigger_classes=trigger_classes if trigger_count > 0 else None,
+            )
+
+    def _dispatch_inference(self, name: str, packet: FramePacket, pending_timeout: float) -> None:
+        if not self.inference_ready:
+            return
+        iq = self.inference_inputs.get(name)
+        if iq is None:
+            return
+        now = time.monotonic()
+        pending = self.pending_inference.get(name)
+        if pending is not None:
+            if now - pending[2] > pending_timeout:
+                LOG.warning("Clearing stale pending inference request for %s (seq=%s)", name, pending[1])
+                self.pending_inference.pop(name, None)
+            else:
+                return
+
+        cam_interval = self.cam_overrides.get(name, {}).get("interval", self.model_cfg.get("interval", 1.0))
+        interval = max(0.1, float(cam_interval))
+        if packet.sequence <= self.last_infer_sequence[name] or packet.timestamp < self.next_infer[name]:
             return
 
-        if not self.infer_proc.is_alive():
-            self._restart_inference(f"process exited with code {self.infer_proc.exitcode}")
+        if iq.full():
+            return
+        try:
+            iq.put_nowait((name, packet.generation, packet.sequence, packet.timestamp, packet.frame))
+        except (queue.Full, ValueError, OSError):
             return
 
-        if not self.infer_ready:
-            if now - self.infer_last_activity > model_load_timeout:
-                self._restart_inference(f"model load exceeded {model_load_timeout:.0f}s")
-            return
+        self.pending_inference[name] = (packet.generation, packet.sequence, now)
+        self.last_infer_sequence[name] = packet.sequence
+        self.next_infer[name] = packet.timestamp + interval
 
-        active_pending = {
-            k: since for k, since in self.infer_pending_since.items()
-            if self.cam_state.get(k[0]) == "connected"
-        }
-        self.infer_pending_since = active_pending
+    def run(self) -> None:
+        if hasattr(faulthandler, "register") and hasattr(signal, "SIGUSR1"):
+            faulthandler.register(signal.SIGUSR1, all_threads=True)
 
-        stale_pending = [k for k, since in self.infer_pending_since.items() if now - since > infer_timeout]
-        if stale_pending:
-            self._restart_inference(f"no inference output for >{infer_timeout:.0f}s (stalled on {stale_pending[0][0]})")
+        for name in self.recorders:
+            self.start_camera(name)
+        self.start_inference()
 
-    def _log_health_summary(self) -> None:
-        cams = ", ".join(f"{n}:{self.cam_state.get(n, '?')}" for n in self.cfg["cameras"])
-        acct = self.storage.disk_accounting()
-        free_gib = acct["disk_free_bytes"] / (1024**3)
-        idx_gib = acct["indexed_bytes"] / (1024**3)
-        part_gib = acct["partial_bytes"] / (1024**3)
-        active_events = sum(1 for r in self.recorders.values() if r.writer is not None)
-        LOG.info(
-            "Health: infer=%s cameras=[%s] active_events=%d archive=%.2fGiB (partial=%.2fGiB) free=%.2fGiB",
-            "ready" if self.infer_ready else "starting",
-            cams,
-            active_events,
-            idx_gib,
-            part_gib,
-            free_gib,
+        if self.timelapse.enabled:
+            for name in self.cfg["cameras"]:
+                self.timelapse.configure_camera(name, self.cfg["cameras"][name].get("timelapse"))
+            self.timelapse.start()
+
+        health_cfg = self.cfg.get("health", {})
+        health_interval = max(5, int(health_cfg.get("interval_seconds", 30)))
+        model_load_timeout = max(15.0, float(health_cfg.get("model_load_timeout_seconds", 180.0)))
+        inference_timeout = max(15.0, float(health_cfg.get("inference_timeout_seconds", 90.0)))
+        camera_frame_timeout = max(10.0, float(health_cfg.get("camera_frame_timeout_seconds", 45.0)))
+        stable_reset = max(5.0, float(self.cfg.get("reconnection", {}).get("stable_connection_reset", 60.0)))
+        pending_expire = max(5.0, min(inference_timeout * 0.5, 10.0))
+        last_health = 0.0
+
+        storage_thread = threading.Thread(
+            target=self.storage.run,
+            args=(self.thread_stop,),
+            name="storage-manager",
+            daemon=True,
         )
-
-    def run(self) -> int:
-        interval = float(self.cfg.get("health", {}).get("interval_seconds", 30))
-        cleanup_thread = threading.Thread(target=self.storage.run, args=(self.stop_event,), daemon=True)
-        cleanup_thread.start()
-        self.notifier.start()
-        self.meshcore_notifier.start()
-        last_summary = 0.0
-
-        for name in self.cfg["cameras"]:
-            self._start_camera(name)
-        self._start_inference()
+        storage_thread.start()
+        self.meshtastic.start()
+        self.meshcore.start()
 
         try:
-            while not self.stop_event.is_set():
-                self._drain_queues()
-                self._monitor_health()
-                self.ledger.expire()
+            while not self.stop.is_set():
+                self._drain_status()
                 now = time.monotonic()
-                if now - last_summary >= interval:
-                    self._log_health_summary()
-                    last_summary = now
-                self.stop_event.wait(0.05)
+
+                for name, proc in list(self.camera_processes.items()):
+                    try:
+                        seen_at = self.last_frame_seen_at.get(name, 0.0)
+                        stale_since = seen_at if seen_at > 0 else self.camera_started_at[name]
+                        age = now - stale_since if stale_since > 0 else 0.0
+                        camera_stale = (
+                            proc.is_alive()
+                            and age > camera_frame_timeout
+                            and self.camera_status[name] in ("connected", "connecting", "starting")
+                        )
+                        restart_due = now - self.last_camera_restart[name] >= self.camera_restart_backoff[name]
+                        if (not proc.is_alive() or camera_stale) and restart_due:
+                            LOG.error(
+                                "Camera process %s unhealthy (alive=%s stale=%s exit=%s); restarting",
+                                name,
+                                proc.is_alive(),
+                                camera_stale,
+                                proc.exitcode,
+                            )
+                            self.recorders[name].disconnect("camera_process_restart")
+                            self.track_ledger.finalize_camera(name, "camera_process_restart")
+                            self.latest.pop(name, None)
+                            self.last_frame_seen_at[name] = 0.0
+                            self.pending_inference.pop(name, None)
+                            if proc.is_alive():
+                                terminate_process(
+                                    proc,
+                                    self.camera_stop.get(name),
+                                    grace_sec=1.0,
+                                    force_immediately=False,
+                                )
+                            self.camera_restart_backoff[name] = min(60.0, self.camera_restart_backoff[name] * 2.0)
+                            self.start_camera(name)
+
+                        q = self.frame_queues.get(name)
+                        if q is not None:
+                            newest = None
+                            while True:
+                                try:
+                                    newest = q.get_nowait()
+                                except queue.Empty:
+                                    break
+                            if newest is not None:
+                                _n, generation, sequence, timestamp, frame = newest
+                                if generation >= self.camera_active_gen[name]:
+                                    self.camera_active_gen[name] = generation
+                                    packet = FramePacket(frame, timestamp, sequence, generation)
+                                    previous = self.latest.get(name)
+                                    if previous is None or generation != previous.generation or sequence > previous.sequence:
+                                        if (
+                                            self.camera_status[name] == "connected"
+                                            and now - self.camera_started_at[name] >= stable_reset
+                                        ):
+                                            self.camera_restart_backoff[name] = self.camera_restart_initial
+                                        self.latest[name] = packet
+                                        self.last_frame_seen_at[name] = now
+                                        self.recorders[name].consume(packet)
+                                        self._dispatch_inference(name, packet, pending_expire)
+                    except Exception:
+                        LOG.exception("Error handling camera health/restart for %s", name)
+
+                self._drain_inference()
+
+                if self.inference_ready and not self.service_ready:
+                    sd_notify(f"READY=1\nSTATUS=Bipod Live v{VERSION} running")
+                    self.service_ready = True
+
+                now = time.monotonic()
+                if self.infer_process is None:
+                    if now >= self.next_inference_restart:
+                        self.start_inference()
+                elif not self.infer_process.is_alive():
+                    exitcode = self.infer_process.exitcode
+                    self.infer_process = None
+                    self.inference_ready = False
+                    self.pending_inference.clear()
+                    self.next_inference_restart = now + self.infer_restart_backoff
+                    self.infer_restart_backoff = min(60.0, self.infer_restart_backoff * 2.0)
+                    LOG.error(
+                        "Inference process exited (code=%s); scheduling restart in %.1fs",
+                        exitcode,
+                        self.next_inference_restart - now,
+                    )
+                else:
+                    if not self.inference_ready and (now - self.infer_started) > model_load_timeout:
+                        self._restart_inference(f"model load timeout after {now - self.infer_started:.1f}s")
+                    elif self.inference_ready:
+                        pending_ages = [now - p[2] for p in self.pending_inference.values()]
+                        max_pending_age = max(pending_ages) if pending_ages else 0.0
+                        hb_age = now - self.last_infer_heartbeat
+                        if max_pending_age > inference_timeout:
+                            self._restart_inference(f"inference request stalled for {max_pending_age:.1f}s")
+                        elif hb_age > inference_timeout:
+                            self._restart_inference(f"inference heartbeat stalled for {hb_age:.1f}s")
+                        elif (now - self.infer_started) > 60.0:
+                            self.infer_restart_backoff = self.infer_restart_initial
+
+                if now - last_health >= health_interval:
+                    last_health = now
+                    self.track_ledger.expire(now)
+                    statuses = {
+                        n: {
+                            "status": self.camera_status[n],
+                            "pid": self.camera_processes[n].pid if n in self.camera_processes else None,
+                            "alive": self.camera_processes[n].is_alive() if n in self.camera_processes else False,
+                            "recording": self.recorders[n].writer is not None,
+                            "rec_errors": self.recorders[n].error_count,
+                            "last_frame_age": round(now - self.last_frame_seen_at[n], 1)
+                            if self.last_frame_seen_at.get(n, 0.0) > 0
+                            else None,
+                            "last_inference_age": round(now - self.recorders[n].inference_at, 1)
+                            if self.recorders[n].inference_at
+                            else None,
+                        }
+                        for n in self.recorders
+                    }
+                    memory: Any = "unavailable"
+                    try:
+                        import psutil
+
+                        parent = psutil.Process(os.getpid())
+                        rss = parent.memory_info().rss
+                        child_rss = sum(
+                            child.memory_info().rss
+                            for child in parent.children(recursive=True)
+                            if child.is_running()
+                        )
+                        memory = {
+                            "supervisor_mb": round(rss / 1048576, 1),
+                            "children_mb": round(child_rss / 1048576, 1),
+                            "total_mb": round((rss + child_rss) / 1048576, 1),
+                        }
+                    except ImportError:
+                        pass
+                    except Exception:
+                        LOG.debug("Resource snapshot failed", exc_info=True)
+
+                    acct = self.storage.disk_accounting()
+                    LOG.info(
+                        "Health snapshot: cameras=%s infer_ready=%s infer_pid=%s pending=%d "
+                        "archive_bytes=%d partial_bytes=%d disk_free=%d memory=%s",
+                        statuses,
+                        self.inference_ready,
+                        self.infer_process.pid if self.infer_process else None,
+                        len(self.pending_inference),
+                        acct["indexed_bytes"],
+                        acct["partial_bytes"],
+                        acct["disk_free_bytes"],
+                        memory,
+                    )
+
+                if now - self.last_heartbeat >= 10.0:
+                    sd_notify(f"WATCHDOG=1\nSTATUS=Bipod Live v{VERSION} operational")
+                    self.last_heartbeat = now
+
+                self.stop.wait(0.02)
         finally:
-            self.shutdown()
-        return 0
-
-    def shutdown(self) -> None:
-        if self.shutdown_started_at is not None:
-            return
-        self.shutdown_started_at = time.monotonic()
-        self.stop_event.set()
-        LOG.info("Shutting down Bipod Live...")
-
-        infer_proc = self.infer_proc
-        infer_stop = self.infer_stop
-        self.infer_proc = None
-        self.infer_stop = None
-        self.infer_ready = False
-        terminate_process(infer_proc, infer_stop, grace_sec=1.0, force_immediately=True)
-
-        for name in list(self.cam_procs.keys()):
-            self._stop_camera(name, reason="shutdown", force=True)
-
-        for rec in self.recorders.values():
-            rec.close(reason="shutdown")
-
-        self.ledger.flush(reason="shutdown")
-        self.notifier.stop()
-        self.meshcore_notifier.stop()
-        self.storage.cleanup_once()
-        self.storage.close()
-
-        for q in (*self.frame_queues.values(), *self.infer_input_queues.values(), self.status_queue, self.result_queue):
-            close_mp_queue(q, timeout_sec=0.5)
-        LOG.info("Bipod Live stopped cleanly")
+            self.thread_stop.set()
+            self.stop.set()
+            self.timelapse.stop()
+            for name, proc in list(self.camera_processes.items()):
+                terminate_process(proc, self.camera_stop.get(name), grace_sec=5.0)
+            terminate_process(self.infer_process, grace_sec=5.0)
+            for recorder in self.recorders.values():
+                recorder.close()
+            self.meshtastic.stop()
+            self.meshcore.stop()
+            storage_thread.join(timeout=5.0)
+            self.track_ledger.flush(reason="shutdown")
+            if not storage_thread.is_alive():
+                self.storage.cleanup_once()
+                self.storage.close()
+            else:
+                LOG.warning("Storage manager thread did not exit within timeout; skipping final cleanup")
+            for q in (
+                list(self.frame_queues.values())
+                + list(self.status_queues.values())
+                + list(self.inference_inputs.values())
+                + [self.inference_output]
+            ):
+                close_mp_queue(q)
+            sd_notify(f"STOPPING=1\nSTATUS=Bipod Live v{VERSION} stopped")
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=f"Bipod Live v{VERSION}")
-    parser.add_argument("-c", "--config", default="config.yaml", help="Path to YAML configuration file")
-    parser.add_argument("--log-level", default=None, help="Override logging level")
-    return parser.parse_args(argv)
+def _test_embed_container_metadata(out_dir: Path) -> None:
+    """Regression: embed_mp4_tags writes \xa9cmt, is unsupported on .mkv, and
+    reports a pre-embed SHA that differs from the post-embed SHA.
+
+    Skips gracefully if av / mutagen / the ffmpeg encoder are unavailable —
+    this is a best-effort self-test, not a hard gate on environment features.
+    """
+    fmod = _load_forensics_module({"forensics": {"enabled": True}})
+    if fmod is None or not hasattr(fmod, "embed_mp4_tags"):
+        print("  [selftest] embed_mp4_tags unavailable; skipping")
+        return
+    try:
+        import av  # type: ignore
+    except ImportError:
+        print("  [selftest] av unavailable; skipping embed test")
+        return
+    try:
+        import mutagen  # noqa: F401
+    except ImportError:
+        print("  [selftest] mutagen unavailable; skipping embed test")
+        return
+
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mp4_path = out_dir / "selftest_embed.mp4"
+    if mp4_path.exists():
+        try:
+            mp4_path.unlink()
+        except OSError:
+            pass
+
+    try:
+        with av.open(str(mp4_path), "w") as container:
+            stream = container.add_stream("mpeg4", rate=1)
+            stream.width = 32
+            stream.height = 32
+            stream.pix_fmt = "yuv420p"
+            frame = av.VideoFrame.from_ndarray(
+                np.zeros((32, 32, 3), dtype=np.uint8), format="bgr24"
+            )
+            for packet in stream.encode(frame):
+                container.mux(packet)
+            for packet in stream.encode():
+                container.mux(packet)
+    except Exception as exc:
+        print(
+            f"  [selftest] could not create test MP4 "
+            f"({type(exc).__name__}: {exc}); skipping"
+        )
+        try:
+            mp4_path.unlink()
+        except OSError:
+            pass
+        return
+
+    result = fmod.embed_mp4_tags(str(mp4_path), {
+        "event_id": "selftest-event",
+        "software_version": "selftest",
+        "origin": {"site": "s", "operator": "o", "location": "l"},
+    })
+    assert result["ok"], result
+    from mutagen.mp4 import MP4
+    tags = MP4(str(mp4_path))
+    assert (tags.get("\xa9cmt") or [""])[0] == "selftest-event", tags.get("\xa9cmt")
+    assert result["pre_embed_sha256"] != fmod.compute_file_sha256(str(mp4_path))
+    mkv_result = fmod.embed_mp4_tags(str(out_dir / "x.mkv"), {"event_id": "x"})
+    assert not mkv_result["ok"] and mkv_result["reason"].startswith("unsupported_container"), mkv_result
+    try:
+        mp4_path.unlink()
+    except OSError:
+        pass
+def run_self_test() -> int:
+    """Run built-in self-tests for core reliability primitives."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="bipod-selftest-") as tmpdir:
+        out = Path(tmpdir)
+        valid_cfg = {
+            "timezone": DEFAULT_TZ_POSIX,
+            "cameras": {"cam1": {"source": 0, "exclude": ["cat"]}},
+            "detection": {
+                "confidence": 0.4,
+                "confidence_floor": 0.25,
+                "tile_size": 640,
+                "tile_overlap": 128,
+                "classes": ["person", "car", "bird"],
+                "exclude": ["dog"],
+            },
+            "recording": {"folder_order": ["label", "date", "camera"]},
+            "storage": {"cleanup_trigger_percent": 95, "cleanup_target_percent": 85},
+        }
+        validate_config(valid_cfg)
+
+        # Junk filter sanity
+        assert is_junk_frame(np.zeros((480, 640, 3), dtype=np.uint8)) is not None
+        assert is_junk_frame(np.full((480, 640, 3), 128, dtype=np.uint8)) is not None
+        # Deterministic non-junk frame: half bright, half dark, with a diagonal edge.
+        # Random noise is flaky here — after the 64x64 INTER_AREA downsample in
+        # is_junk_frame, per-block std can dip below the 5.0 threshold by chance.
+        _selftest_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        _selftest_frame[:, :320] = 220
+        _selftest_frame[:, 320:] = 40
+        cv2.line(_selftest_frame, (0, 0), (640, 480), (128, 128, 128), 5)
+        assert is_junk_frame(_selftest_frame) is None, (
+            "half-bright/half-dark frame should not be classified as junk"
+        )
+
+        # Priority label + default folder_order (label/date/camera) + anti-collision
+        assert build_event_label({"car", "person"}) == "person+car"
+        assert build_event_label({"truck", "person"}) == "person+truck"
+        assert build_event_label(set()) == "unclassified"
+        tmp_p, final_p = _build_event_paths(out, "cam1", "abcd1234", "person+car", "20261208_080000", "2026-12-08")
+        assert final_p.relative_to(out).parts[:3] == ("person+car", "2026-12-08", "cam1"), final_p
+        final_p.write_bytes(b"existing")
+        _tmp_p2, final_p2 = _build_event_paths(out, "cam1", "abcd1234", "person+car", "20261208_080000", "2026-12-08")
+        assert final_p2.name.endswith("_001.mp4"), final_p2.name
+
+        # Custom folder_order (date/camera/label)
+        _t_dcl, f_dcl = _build_event_paths(
+            out, "cam1", "id2", "bird", "20261208_090000", "2026-12-08", ["date", "camera", "label"]
+        )
+        assert f_dcl.relative_to(out).parts[:3] == ("2026-12-08", "cam1", "bird"), f_dcl
+
+        # Class allow/exclude precedence:
+        # 1. Individual exclude overrides global allow
+        # 2. Individual allow overrides global exclude
+        import supervision as sv
+
+        sample_det = sv.Detections(
+            xyxy=np.array([[0, 0, 10, 10], [10, 10, 20, 20], [20, 20, 30, 30]], dtype=np.float32),
+            confidence=np.array([0.9, 0.8, 0.7], dtype=np.float32),
+            class_id=np.array([0, 2, 14], dtype=int),
+        )
+        id_map = {0: "person", 2: "car", 14: "bird"}
+        f1 = _filter_detections_by_policy(
+            sample_det, id_map, global_allow=["person", "car"], cam_exclude=["person"]
+        )
+        assert list(f1.class_id) == [2], list(f1.class_id)
+        f2 = _filter_detections_by_policy(
+            sample_det, id_map, global_exclude=["bird", "car"], has_cam_allow=True, cam_allow=["bird"]
+        )
+        assert list(f2.class_id) == [14], list(f2.class_id)
+
+        # Stationary vehicle suppression
+        sf = StationaryFilter(iou_thresh=0.75, min_move_ratio=0.06, anchor_ttl_sec=120.0, hold_sec=8.0)
+        box = np.array([100.0, 100.0, 300.0, 250.0], dtype=np.float32)
+        assert sf.should_trigger("cam1", 1, "car", box, 1920, 100.0) is False
+        assert sf.should_trigger("cam1", 1, "car", box, 1920, 109.0) is False
+        assert sf.should_trigger("cam1", 2, "car", box, 1920, 110.0) is False
+        moved = np.array([500.0, 100.0, 700.0, 250.0], dtype=np.float32)
+        assert sf.should_trigger("cam1", 3, "car", moved, 1920, 111.0) is False
+        assert sf.should_trigger("cam1", 3, "car", moved + 200.0, 1920, 112.0) is True
+
+        # Tiling geometry
+        blank = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        tiles = list(make_tiles(blank, 640, 128))
+        assert len(tiles) >= 6, f"Expected >=6 tiles for 1080p, got {len(tiles)}"
+
+        # Partial recovery & preservation
+        good_partial = out / "cam1_20260101_000001_aaaaaaaaaaaa.partial.mp4"
+        vw = cv2.VideoWriter(str(good_partial), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (64, 64))
+        for _ in range(15):
+            vw.write(np.zeros((64, 64, 3), dtype=np.uint8))
+        vw.release()
+        if not good_partial.exists() or good_partial.stat().st_size < 4096:
+            good_partial.write_bytes(b"\x00" * 8192)
+
+        corrupt_partial = out / "cam1_20260101_000002_bbbbbbbbbbbb.partial.mp4"
+        corrupt_partial.write_bytes(b"corrupt-partial-evidence")
+
+        sm = StorageManager({"enabled": True, "max_size_gb": 1, "minimum_free_disk_gb": 0}, out)
+        assert corrupt_partial.exists(), "Corrupt/small partial should be preserved"
+        acct = sm.disk_accounting()
+        assert acct["partial_bytes"] >= len(b"corrupt-partial-evidence")
+        sm.close()
+
+        # Recorder isolation + structured folder output
+        sm2 = StorageManager({"enabled": True, "max_size_gb": 1, "minimum_free_disk_gb": 0}, out)
+        ledger2 = TrackLedger(TrackCsvWriter(out / "tracks2.csv"), expiry_seconds=5.0)
+        rec = CameraRecorder("cam1", valid_cfg, out, sm2, ledger2, lambda: 1)
+        rec.note_inference(1, 1, ("cam1", 1, 1, time.monotonic(), ["person"], 1, [(7, "person")], 0.9))
+        pkt = FramePacket(np.zeros((64, 64, 3), dtype=np.uint8), time.monotonic(), 1, 1)
+        rec.consume(pkt)
+        rec.close()
+        ledger2.flush(reason="selftest")
+        sm2.close()
+
+        # Track ledger -> CSV export
+        csv_path = out / "tracks.csv"
+        ledger = TrackLedger(TrackCsvWriter(csv_path), expiry_seconds=5.0)
+        t0 = time.monotonic()
+        ledger.update("cam1", 1, [(7, "person"), (8, "car")], t0)
+        ledger.update("cam1", 1, [(7, "person")], t0 + 1.0)
+        ledger.update("cam1", 1, [], t0 + 10.0)
+        ledger.flush(reason="selftest")
+        rows = csv_path.read_text(encoding="utf-8").splitlines()
+        assert rows[0].split(",")[:4] == ["camera", "session", "track_id", "object_class"], rows[0]
+        assert len(rows) == 3, rows
+        person_row = next(r for r in rows[1:] if r.startswith("cam1,1,7,person"))
+        assert person_row.split(",")[6] == "1.0", person_row
+        assert any(r.startswith("cam1,1,8,car") for r in rows[1:]), rows
+
+        # StorageManager cleanup & .protect preservation
+        sm3 = StorageManager(
+            {
+                "enabled": True,
+                "max_size_gb": 0.00001,
+                "minimum_free_disk_gb": 0,
+                "cleanup_trigger_percent": 90,
+                "cleanup_target_percent": 50,
+                "retention_days": 30,
+            },
+            out,
+        )
+        old_ev = out / "cam1_20260101_000010_cccccccccccc.mp4"
+        prot_ev = out / "cam1_20260101_000011_dddddddddddd.mp4"
+        old_ev.write_bytes(b"\x00" * 16384)
+        prot_ev.write_bytes(b"\x00" * 16384)
+        prot_ev.with_suffix(".mp4.protect").write_text("keep", encoding="utf-8")
+        sm3.register({"id": "cccccccccccc", "camera": "cam1", "path": str(old_ev), "started": "2026-01-01T00:00:10+00:00", "ended": "2026-01-01T00:00:20+00:00", "duration": 10.0, "label": "person"})
+        sm3.register({"id": "dddddddddddd", "camera": "cam1", "path": str(prot_ev), "started": "2026-01-01T00:00:11+00:00", "ended": "2026-01-01T00:00:21+00:00", "duration": 10.0, "label": "person"})
+        sm3.cleanup_once()
+        assert not old_ev.exists(), "Old unprotected event above quota should be deleted"
+        assert prot_ev.exists(), "Protected event must not be deleted"
+        sm3.close()
+
+    try:
+        _test_embed_container_metadata(out)
+    except Exception as _emb_exc:
+        print(f"  [selftest] embed test FAILED: {_emb_exc}", file=sys.stderr)
+        raise
+
+    print(f"Bipod Live v{VERSION} built-in self-test PASSED")
+    return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    faulthandler.enable(all_threads=True)
-    args = parse_args(argv)
-    cfg_path = resolve_path(args.config)
-    cfg = load_config(cfg_path)
-    tz_applied = apply_timezone(cfg.get("timezone"))
+def main() -> int:
+    parser = argparse.ArgumentParser(description=f"Bipod Live v{VERSION} supervised event recorder")
+    parser.add_argument("-c", "--config", default="config.yaml")
+    parser.add_argument("--backend", choices=["auto", "ov", "rtx", "rknn", "vulkan"], default=None, help="override detection.backend")
+    parser.add_argument("--check-config", action="store_true", help="validate config and model path then exit")
+    parser.add_argument("--self-test", action="store_true", help="run built-in reliability self-tests then exit")
+    parser.add_argument("--version", action="version", version=f"Bipod Live {VERSION}")
+    args = parser.parse_args()
+
+    if args.self_test:
+        logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
+        return run_self_test()
+
+    config_path = resolve_path(args.config)
+    cfg = load_config(config_path)
     validate_config(cfg)
+    active_tz = apply_timezone(cfg.get("timezone"))
+
+    if args.backend:
+        cfg.setdefault("detection", {})["backend"] = args.backend
+
+    model_path = resolve_path(cfg.get("detection", {}).get("model", "models/yolo26s_openvino_model"))
+    output = resolve_path(cfg.get("recording", {}).get("output_dir", "Bipod_Events"))
+    output.mkdir(parents=True, exist_ok=True)
 
     log_cfg = cfg.get("logging", {})
-    level_name = str(args.log_level or log_cfg.get("level", "INFO")).upper()
-    level = getattr(logging, level_name, logging.INFO)
-    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stdout)]
-    if "file" in log_cfg and log_cfg["file"]:
+    level = getattr(logging, str(log_cfg.get("level", "INFO")).upper(), logging.INFO)
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    try:
         from logging.handlers import RotatingFileHandler
 
-        log_path = resolve_path(log_cfg["file"])
-        log_path.parent.mkdir(parents=True, exist_ok=True)
         handlers.append(
             RotatingFileHandler(
-                log_path,
+                output / "bipod.log",
                 maxBytes=int(log_cfg.get("max_bytes", 10_000_000)),
                 backupCount=int(log_cfg.get("backup_count", 5)),
                 encoding="utf-8",
             )
         )
-    logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s %(message)s", handlers=handlers, force=True)
-    LOG.info("Bipod Live v%s starting (config=%s, tz=%s)", VERSION, cfg_path, tz_applied)
+    except OSError:
+        print("Warning: file logging unavailable; using console only", file=sys.stderr)
 
-    ctx = mp.get_context("spawn")
-    supervisor = Supervisor(cfg, ctx)
-    force_exit_timer: threading.Timer | None = None
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s %(processName)s %(threadName)s %(message)s",
+        handlers=handlers,
+    )
 
-    def _handle_signal(signum, _frame) -> None:
-        nonlocal force_exit_timer
-        LOG.info("Received signal %s; requesting shutdown", signum)
-        supervisor.stop_event.set()
-        if force_exit_timer is None:
-            force_exit_timer = threading.Timer(4.0, lambda: os._exit(1))
-            force_exit_timer.daemon = True
-            force_exit_timer.start()
+    if args.check_config:
+        model_note = "present" if model_path.exists() else "NOT FOUND (install the configured model before starting)"
+        print(
+            f"Configuration OK (Bipod Live v{VERSION})\n"
+            f"Config: {config_path}\n"
+            f"Backend: {cfg.get('detection', {}).get('backend', 'auto')}\n"
+            f"Model: {model_path} [{model_note}]\n"
+            f"Output: {output}\n"
+            f"Folder order: {cfg.get('recording', {}).get('folder_order', DEFAULT_FOLDER_ORDER)}\n"
+            f"Timezone: {active_tz}\n"
+            f"Cameras: {len(cfg['cameras'])}\n"
+            f"Timelapse: {'enabled' if cfg.get('timelapse', {}).get('enabled') else 'disabled'}\n"
+            f"Forensics: {'enabled' if cfg.get('forensics', {}).get('enabled', True) else 'disabled'}"
+        )
+        return 0
 
-    signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
+    if not model_path.exists():
+        raise FileNotFoundError(f"Model path not found: {model_path}")
+
+    mp.freeze_support()
+    supervisor = Supervisor(cfg, model_path, output)
+
+    shutdown_state = {"requested": False}
+
+    def request_stop(signum, _frame):
+        if not shutdown_state["requested"]:
+            shutdown_state["requested"] = True
+            LOG.info("Shutdown requested (signal %s) — press Ctrl+C again to force exit", signum)
+            supervisor.stop.set()
+            supervisor.thread_stop.set()
+        else:
+            LOG.warning("Forced exit requested on repeated signal %s", signum)
+            for proc in list(supervisor.camera_processes.values()):
+                force_kill_tree(proc)
+            force_kill_tree(supervisor.infer_process)
+            os._exit(1)
+
+    signal.signal(signal.SIGINT, request_stop)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, request_stop)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, request_stop)
+
     try:
-        return supervisor.run()
-    finally:
-        if force_exit_timer is not None:
-            force_exit_timer.cancel()
+        supervisor.run()
+    except KeyboardInterrupt:
+        LOG.info("Interrupted by keyboard; shutting down")
+        supervisor.stop.set()
+        supervisor.thread_stop.set()
+    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
