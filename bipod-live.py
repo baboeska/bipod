@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Bipod Live v4.25 - supervised multi-camera event recorder (unified backends).
-222216122026
+224916122026
 
 Architecture:
   * One restartable capture process per camera (RTSP/HTTP/OpenCV reconnection,
@@ -2636,6 +2636,8 @@ class CameraRecorder:
         self.event_start_iso = ""
         self.last_written = -1.0
         self.last_frame_at = 0.0
+        self.stream_size: tuple[int, int] | None = None
+        self.resolution_changed: bool = False
         self.last_disk_check = 0.0
         self.last_disk_refusal_log = 0.0
         self.suppressed_disk_refusals = 0
@@ -2644,6 +2646,7 @@ class CameraRecorder:
         self.inference_count = 0
         self.error_count = 0
         self.last_error = ""
+
 
     def note_inference(self, generation: int, current_generation: int, result: tuple) -> None:
         if generation != current_generation:
@@ -3146,6 +3149,10 @@ class TimelapseScheduler:
             self._last_err_log_mono[cam_name] = now
 
 
+
+
+
+
 class Supervisor:
     """Owns camera capture processes, shared inference process, and recording state."""
 
@@ -3153,6 +3160,7 @@ class Supervisor:
         self.cfg = cfg
         self.ctx = ctx
         self.stop_event = threading.Event()
+        self.restart_requested = False
         self.shutdown_started_at: float | None = None
         self.session_no = 1
         self._session_lock = threading.Lock()
@@ -3227,8 +3235,8 @@ class Supervisor:
         self.infer_ready = False
         self.infer_last_activity = 0.0
         self.infer_restarts = 0
-        self.infer_next_start = 0.0
         self.infer_instance_id = 0
+        self.infer_next_start = 0.0
         self.infer_pending_since: dict[tuple[str, int], float] = {}
 
         for name in cfg["cameras"]:
@@ -3242,6 +3250,13 @@ class Supervisor:
             self.recorders[name] = CameraRecorder(
                 name, cfg, self.output, self.storage, self.ledger, self.current_session
             )
+
+
+
+
+
+
+
 
     def current_session(self) -> int:
         with self._session_lock:
