@@ -3,6 +3,7 @@ from flask import (
     send_file, abort, redirect, url_for,
 )
 from pathlib import Path
+from typing import Optional
 import yaml
 import time
 import os
@@ -11,36 +12,27 @@ import cv2
 
 BASE = Path(__file__).resolve().parent
 CONFIG_PATH = BASE / "config.yaml"
-DEFAULT_OUTPUT_DIR = "./events"
-
-
-def _load_config() -> dict:
-    try:
-        return yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
-    except Exception:
-        return {}
-
-
-def _events_root() -> Path:
-    cfg = _load_config()
-    out_dir = cfg.get("recording", {}).get("output_dir", DEFAULT_OUTPUT_DIR)
-    return (BASE / out_dir).resolve()
-
 
 def _log_path() -> Path:
-    return (_events_root() / "bipod.log").resolve()
-
+    """Resolve log path from config, falling back to default."""
+    try:
+        cfg = yaml.safe_load(CONFIG_PATH.read_text()) or {}
+        out = cfg.get("recording", {}).get("output_dir", "Bipod_Events")
+        return (BASE / out / "bipod.log").resolve()
+    except Exception:
+        return (BASE / "Bipod_Events" / "bipod.log").resolve()
 
 LOG_PATH = _log_path()
 
-app = Flask(
-    __name__,
-    template_folder=str(BASE / "templates"),
-    static_folder=str(BASE / "static"),
-)
+app = Flask(__name__,
+            template_folder=str(BASE / "templates"),
+            static_folder=str(BASE / "static"))
 
-
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 def read_last_lines(path: Path, n: int, block_size: int = 8192) -> list[str]:
+    """Return the last `n` lines without loading the whole file."""
     if n <= 0 or not path.exists():
         return []
     with path.open("rb") as f:
@@ -58,16 +50,19 @@ def read_last_lines(path: Path, n: int, block_size: int = 8192) -> list[str]:
     data = b"".join(reversed(blocks))
     return data.decode("utf-8", errors="replace").splitlines()[-n:]
 
-
-def _load_cameras() -> dict:
-    return _load_config().get("cameras", {}) or {}
-
+def _load_cameras():
+    try:
+        cfg = yaml.safe_load(CONFIG_PATH.read_text()) or {}
+        return cfg.get("cameras", {})
+    except Exception:
+        return {}
 
 def _redact_config_text(text: str) -> str:
+    """Blank out sensitive keys in the raw YAML text before display."""
     sensitive_keys = ("hmac_key", "hmac_key_env", "site", "operator", "location")
     out = []
     for line in text.splitlines():
-        m = re.match(r"^(\s*)([A-Za-z0-9_]+)(\s*:\s*)(.*)$", line)
+        m = re.match(r'^(\s*)([A-Za-z0-9_]+)(\s*:\s*)(.*)$', line)
         if m:
             indent, key, colon, value = m.groups()
             if key in sensitive_keys and value.strip():
@@ -76,84 +71,60 @@ def _redact_config_text(text: str) -> str:
         out.append(line)
     return "\n".join(out)
 
-
-def _safe_join(root: Path, rel: str) -> Path | None:
+def _safe_join(root: Path, rel: str) -> Optional[Path]:
+    """Join `rel` under `root`, returning None if it escapes the root."""
     try:
         candidate = (root / rel).resolve()
-        candidate.relative_to(root.resolve())
     except (OSError, ValueError):
+        return None
+    try:
+        candidate.relative_to(root.resolve())
+    except ValueError:
         return None
     return candidate
 
-
 def _media_roots() -> dict[str, Path]:
-    events = _events_root()
-    roots = {"events": events}
+    """Return named roots the browser is allowed to walk."""
+    cfg = {}
+    try:
+        cfg = yaml.safe_load(CONFIG_PATH.read_text()) or {}
+    except Exception:
+        pass
+    events = (BASE / cfg.get("recording", {}).get("output_dir", "Bipod_Events")).resolve()
     timelapse = (events / "Bipod_Timelapse").resolve()
-    if timelapse.is_dir():
-        roots["timelapse"] = timelapse
-    return roots
-
+    return {"events": events, "timelapse": timelapse}
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 VIDEO_EXT = {".mp4", ".mkv", ".avi", ".mov", ".webm"}
+
+# Cache of open VideoCapture objects, keyed by camera name.
 _snapshot_caps: dict[str, cv2.VideoCapture] = {}
-_CONF_RE = re.compile(r"_conf(\d+)p(\d+)\.jpg$", re.IGNORECASE)
 
-
-def _best_thumbnail_for(video_path: Path) -> Path | None:
-    snap_dir = video_path.parent / "snapshots"
-    if not snap_dir.is_dir():
-        return None
-    stem = video_path.stem
-    candidates = []
-    try:
-        for p in snap_dir.iterdir():
-            if not p.is_file() or p.suffix.lower() not in IMAGE_EXT:
-                continue
-            if not p.name.startswith(stem + "_"):
-                continue
-            m = _CONF_RE.search(p.name)
-            conf = float(f"{m.group(1)}.{m.group(2)}") if m else 0.0
-            candidates.append((conf, p))
-    except OSError:
-        return None
-    if not candidates:
-        return None
-    candidates.sort(key=lambda t: t[0], reverse=True)
-    return candidates[0][1]
-
-
+# ---------------------------------------------------------------------------
+# Core pages
+# ---------------------------------------------------------------------------
 @app.route("/")
 def index():
     return render_template("index.html", cameras=_load_cameras())
-
 
 @app.route("/cams")
 def cams():
     return render_template("cams.html", cameras=_load_cameras())
 
-
 @app.route("/config")
 def view_config():
     try:
-        text = _redact_config_text(CONFIG_PATH.read_text(encoding="utf-8"))
+        text = CONFIG_PATH.read_text()
+        text = _redact_config_text(text)
     except OSError as exc:
         text = f"# Could not read config: {exc}"
     return render_template("config.html", config_text=text)
-
 
 @app.route("/log")
 def view_log():
     n = request.args.get("lines", default=200, type=int)
     n = max(10, min(n, 10000))
-    return render_template(
-        "log.html",
-        lines=read_last_lines(LOG_PATH, n),
-        lines_count=n,
-        log_path=str(LOG_PATH),
-    )
-
+    return render_template("log.html", lines=read_last_lines(LOG_PATH, n), lines_count=n)
 
 @app.route("/stream-logs")
 def stream_logs():
@@ -171,10 +142,11 @@ def stream_logs():
             return
         except Exception as exc:
             yield f"data: [stream error: {exc}]\n\n"
-
     return Response(generate(), mimetype="text/event-stream")
 
-
+# ---------------------------------------------------------------------------
+# Snapshot proxy
+# ---------------------------------------------------------------------------
 @app.route("/snapshot/<camera_name>")
 def camera_snapshot(camera_name):
     cameras = _load_cameras()
@@ -207,7 +179,38 @@ def camera_snapshot(camera_name):
 
     return Response(jpeg.tobytes(), mimetype="image/jpeg")
 
+_CONF_RE = re.compile(r"_conf(\d+)p(\d+)\.jpg$", re.IGNORECASE)
 
+def _best_thumbnail_for(video_path: Path) -> Optional[Path]:
+    """Return the path of the highest-confidence snapshot belonging to this
+    video, or None."""
+    snap_dir = video_path.parent / "snapshots"
+    if not snap_dir.is_dir():
+        return None
+    stem = video_path.stem
+    candidates = []
+    try:
+        for p in snap_dir.iterdir():
+            if not p.is_file() or p.suffix.lower() not in IMAGE_EXT:
+                continue
+            if not p.name.startswith(stem + "_"):
+                continue
+            m = _CONF_RE.search(p.name)
+            if m:
+                conf = float(f"{m.group(1)}.{m.group(2)}")
+            else:
+                conf = 0.0
+            candidates.append((conf, p))
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    candidates.sort(key=lambda t: t[0], reverse=True)
+    return candidates[0][1]
+
+# ---------------------------------------------------------------------------
+# Media browser
+# ---------------------------------------------------------------------------
 @app.route("/browse")
 @app.route("/browse/<root_name>")
 @app.route("/browse/<root_name>/<path:subpath>")
@@ -225,14 +228,13 @@ def browse(root_name: str = "events", subpath: str = ""):
 
     dirs, images, videos, others = [], [], [], []
     try:
-        for entry in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+        for entry in sorted(target.iterdir(), key=lambda p: p.name.lower()):
             rel = entry.relative_to(root).as_posix()
             if entry.is_dir():
                 dirs.append({"name": entry.name, "rel": rel})
             elif entry.suffix.lower() in IMAGE_EXT:
                 images.append({
-                    "name": entry.name,
-                    "rel": rel,
+                    "name": entry.name, "rel": rel,
                     "size": entry.stat().st_size,
                 })
             elif entry.suffix.lower() in VIDEO_EXT:
@@ -241,36 +243,28 @@ def browse(root_name: str = "events", subpath: str = ""):
                     "name": entry.name,
                     "rel": rel,
                     "size": entry.stat().st_size,
-                    "thumb_rel": thumb.relative_to(root).as_posix() if thumb else None,
+                    "thumb_rel": (thumb.relative_to(root).as_posix() if thumb else None),
                 })
             else:
-                others.append({
-                    "name": entry.name,
-                    "rel": rel,
-                    "size": entry.stat().st_size,
-                })
+                others.append({"name": entry.name, "rel": rel})
     except OSError as exc:
         abort(500, description=str(exc))
 
+    parts = [p for p in subpath.split("/") if p]
     crumbs = []
     acc = ""
-    for part in [p for p in subpath.split("/") if p]:
-        acc = f"{acc}/{part}" if acc else part
-        crumbs.append({"name": part, "rel": acc})
+    for p in parts:
+        acc = f"{acc}/{p}" if acc else p
+        crumbs.append({"name": p, "rel": acc})
 
     return render_template(
         "browse.html",
         root_name=root_name,
-        root_path=str(root),
         roots=list(roots.keys()),
         subpath=subpath,
         crumbs=crumbs,
-        dirs=dirs,
-        images=images,
-        videos=videos,
-        others=others,
+        dirs=dirs, images=images, videos=videos, others=others,
     )
-
 
 @app.route("/media/<root_name>/<path:subpath>")
 def serve_media(root_name: str, subpath: str):
@@ -283,15 +277,15 @@ def serve_media(root_name: str, subpath: str):
         abort(404)
     return send_file(
         str(target),
-        mimetype=None,
-        conditional=True,
-        etag=True,
-        last_modified=target.stat().st_mtime,
+        mimetype=None,           # Flask guesses from extension → video/mp4 / image/jpeg
+        conditional=True,        # enables Range / If-Modified-Since
     )
 
-
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     import webbrowser
     import threading
-    threading.Timer(1.5, lambda: webbrowser.open("http://127.0.0.1:6195/")).start()
-    app.run(host="127.0.0.1", port=6195, debug=False)
+    threading.Timer(1.5, lambda: webbrowser.open("[http://0.0.0.0:6195/](http://0.0.0.0:6195/)")).start()
+    app.run(host="0.0.0.0", port=6195, debug=False)
