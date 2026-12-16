@@ -112,14 +112,11 @@ def _resolve_folder_order(raw_order: Any) -> list[str]:
 
 
 def _get_snapshot_cfg(cfg: dict[str, Any] | None) -> dict[str, Any]:
-    """Read snapshot config supporting both 'snapshots' and 'snapshot' keys."""
+    """Read canonical 'snapshots' config mapping."""
     if not isinstance(cfg, dict):
         return {}
-    for key in ("snapshots", "snapshot"):
-        val = cfg.get(key)
-        if isinstance(val, dict):
-            return val
-    return {}
+    val = cfg.get("snapshots")
+    return val if isinstance(val, dict) else {}
 
 
 def _crop_frame_with_padding(
@@ -174,6 +171,127 @@ def _write_plain_jpeg_atomic(image: np.ndarray, final_path: Path, quality: int =
     except OSError:
         tmp_path.unlink(missing_ok=True)
         return False
+
+
+class FfmpegPipeWriter:
+    """VideoWriter-compatible adapter piping raw BGR frames to ffmpeg.
+
+    `codec` is passed straight to ffmpeg's -c:v, so hardware encoders are
+    selectable per platform without touching OpenCV's build. Examples:
+      - h264_rkmpp    (Rockchip MPP, RK3568)
+      - h264_v4l2m2m  (generic ARM Linux)
+      - h264_vaapi    (Intel/AMD Linux)
+      - h264_nvenc    (NVIDIA)
+      - h264_qsv      (Intel)
+      - h264_mf       (Windows Media Foundation)
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        fps: float,
+        width: int,
+        height: int,
+        codec: str = "libx264",
+        ffmpeg_bin: str = "ffmpeg",
+        extra_args: list[str] | None = None,
+    ) -> None:
+        self.path = Path(path)
+        self.width = int(width)
+        self.height = int(height)
+        self._proc: subprocess.Popen | None = None
+        self._broken = False
+        args = [
+            ffmpeg_bin, "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{self.width}x{self.height}",
+            "-r", str(float(fps)),
+            "-i", "-",
+            "-an", "-c:v", codec,
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-pix_fmt", "yuv420p",
+            *(extra_args or []),
+            str(self.path),
+        ]
+        try:
+            self._proc = subprocess.Popen(
+                args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+        except OSError:
+            self._broken = True
+
+    def isOpened(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None and not self._broken
+
+    def write(self, frame: np.ndarray) -> None:
+        if not self.isOpened() or frame is None:
+            self._broken = True
+            return
+        buf = frame if frame.flags["C_CONTIGUOUS"] else np.ascontiguousarray(frame)
+        try:
+            self._proc.stdin.write(buf.data)
+        except (BrokenPipeError, OSError):
+            self._broken = True
+
+    def release(self) -> None:
+        if self._proc is None:
+            return
+        try:
+            if self._proc.stdin is not None:
+                self._proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            self._proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+        self._proc = None
+
+
+def _make_video_writer(path: Path, fps: float, w: int, h: int, rec_cfg: dict[str, Any]):
+    """Resolve encoder config to a writer, falling back safely.
+
+    recording.encoder accepts:
+      - "mp4v"             : current safe default (software MPEG-4)
+      - "auto"             : try OpenCV software H.264 (avc1), then mp4v
+      - "ffmpeg:<codec>"   : pipe to ffmpeg -c:v <codec> (hardware or software)
+    """
+    encoder = str(rec_cfg.get("encoder", rec_cfg.get("fourcc", "mp4v"))).strip().lower()
+
+    if encoder in {"mp4v", "mp4"}:
+        wr = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+        return wr if wr.isOpened() else None
+
+    if encoder.startswith("ffmpeg:"):
+        codec = encoder.split(":", 1)[1].strip()
+        if not codec:
+            LOG.error("recording.encoder='ffmpeg:' with empty codec; falling back to mp4v")
+        else:
+            wr = FfmpegPipeWriter(path, fps, w, h, codec=codec)
+            if wr.isOpened():
+                return wr
+            wr.release()
+            LOG.warning("ffmpeg encoder %r failed to open; falling back to OpenCV", codec)
+
+    # Backward-compat: if user set a non-mp4v fourcc explicitly, honor it.
+    if "encoder" not in rec_cfg and "fourcc" in rec_cfg:
+        explicit = str(rec_cfg["fourcc"]).strip()
+        if explicit and explicit.lower() not in {"mp4v", "mp4"}:
+            wr = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*explicit), fps, (w, h))
+            if wr.isOpened():
+                return wr
+            wr.release()
+
+    for cc in ("avc1", "mp4v"):
+        wr = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*cc), fps, (w, h))
+        if wr.isOpened():
+            return wr
+        wr.release()
+    return None
 
 
 CLASS_PRIORITY: list[str] = [
@@ -266,7 +384,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
                 raise ValueError(f"Camera {name!r} frame_mode must be one of: auto, resize, tile")
         if "auto_max" in item and item["auto_max"] is not None and int(item["auto_max"]) < 0:
             raise ValueError(f"Camera {name!r} auto_max must be >=0")
-        for list_key in ("classes", "exclude", "exclude_classes"):
+        for list_key in ("classes", "exclude"):
             if list_key in item and item[list_key] is not None and not isinstance(item[list_key], list):
                 raise ValueError(f"Camera {name!r} {list_key} must be a YAML list")
 
@@ -299,7 +417,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ValueError("junk_filter.log_interval_seconds must be >= 1")
 
     detection = cfg.get("detection", {})
-    for list_key in ("classes", "exclude", "exclude_classes"):
+    for list_key in ("classes", "exclude"):
         if list_key in detection and detection[list_key] is not None and not isinstance(detection[list_key], list):
             raise ValueError(f"detection.{list_key} must be a YAML list")
     if not 0 < float(detection.get("confidence", 0.4)) <= 1:
@@ -381,19 +499,18 @@ def validate_config(cfg: dict[str, Any]) -> None:
     if "min_free_disk_gb" in timelapse and float(timelapse["min_free_disk_gb"]) < 0:
         raise ValueError("timelapse.min_free_disk_gb must be >=0")
 
-    for snap_key in ("snapshots", "snapshot"):
-        if snap_key in cfg and cfg[snap_key] is not None:
-            scfg = cfg[snap_key]
-            if not isinstance(scfg, dict):
-                raise ValueError(f"'{snap_key}' must be a YAML mapping")
-            if "mode" in scfg and str(scfg["mode"]).strip().lower() not in {"crop", "full"}:
-                raise ValueError(f"{snap_key}.mode must be 'crop' or 'full'")
-            if "crop_padding" in scfg and float(scfg["crop_padding"]) < 0.0:
-                raise ValueError(f"{snap_key}.crop_padding must be >= 0.0")
-            if "min_confidence" in scfg and not 0.0 <= float(scfg["min_confidence"]) <= 1.0:
-                raise ValueError(f"{snap_key}.min_confidence must be between 0.0 and 1.0")
-            if "jpeg_quality" in scfg and not 1 <= int(scfg["jpeg_quality"]) <= 100:
-                raise ValueError(f"{snap_key}.jpeg_quality must be 1..100")
+    if "snapshots" in cfg and cfg["snapshots"] is not None:
+        scfg = cfg["snapshots"]
+        if not isinstance(scfg, dict):
+            raise ValueError("'snapshots' must be a YAML mapping")
+        if "mode" in scfg and str(scfg["mode"]).strip().lower() not in {"crop", "full"}:
+            raise ValueError("snapshots.mode must be 'crop' or 'full'")
+        if "crop_padding" in scfg and float(scfg["crop_padding"]) < 0.0:
+            raise ValueError("snapshots.crop_padding must be >= 0.0")
+        if "min_confidence" in scfg and not 0.0 <= float(scfg["min_confidence"]) <= 1.0:
+            raise ValueError("snapshots.min_confidence must be between 0.0 and 1.0")
+        if "jpeg_quality" in scfg and not 1 <= int(scfg["jpeg_quality"]) <= 100:
+            raise ValueError("snapshots.jpeg_quality must be 1..100")
 
     storage = cfg.get("storage", {})
     trigger = float(storage.get("cleanup_trigger_percent", 95))
@@ -685,7 +802,9 @@ def camera_process(
         level=getattr(logging, str(cfg.get("logging", {}).get("level", "INFO")).upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(processName)s %(message)s",
     )
-    cv2.setNumThreads(1)
+    # Camera worker does resize/cvtColor/decode; give it 2 threads on a
+    # quad-A55. Inference stays at 1 (NPU-bound). Tunable via capture.cv_threads.
+    cv2.setNumThreads(max(1, int(cfg.get("capture", {}).get("cv_threads", 2))))
     capture_cfg = cfg.get("capture", {})
     reconnect = cfg.get("reconnection", {})
     initial = max(0.2, float(reconnect.get("initial_delay", 1.0)))
@@ -810,7 +929,10 @@ def camera_process(
                 small_64: np.ndarray | None = None
                 small_gray_64: np.ndarray | None = None
                 if frozen_timeout > 0 or junk_enabled:
-                    small_64 = cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA)
+                    # INTER_NEAREST is ~5-10x faster than INTER_AREA for the
+                    # 64x64 downsample and is statistically adequate for
+                    # mean/std junk detection and the frozen-frame signature.
+                    small_64 = cv2.resize(frame, (64, 64), interpolation=cv2.INTER_NEAREST)
                     small_gray_64 = cv2.cvtColor(small_64, cv2.COLOR_BGR2GRAY)
 
                 if frozen_timeout > 0 and small_gray_64 is not None:
@@ -1283,6 +1405,54 @@ def _build_live_backend(
     raise ValueError(f"Unsupported backend: {choice}")
 
 
+def _build_camera_runtime_configs(
+    det_cfg: dict[str, Any],
+    cam_overrides: dict[str, dict[str, Any]],
+    cam_names: list[str],
+    default_tile_size: int,
+) -> dict[str, dict[str, Any]]:
+    """Precompute per-camera detection parameters once per inference process."""
+    default_frame_mode = _normalize_frame_mode(det_cfg.get("frame_mode"), "auto")
+    default_auto_max = max(0, int(det_cfg.get("auto_max", 0) or 0))
+    default_imgsz = int(det_cfg.get("imgsz", 0) or 0)
+    global_allow_raw = det_cfg.get("classes") or []
+    global_exclude_raw = (
+        det_cfg.get("exclude")
+        if det_cfg.get("exclude") is not None
+        else (det_cfg.get("exclude_classes") or [])
+    )
+    conf_floor = float(det_cfg.get("confidence_floor", 0.25))
+    out: dict[str, dict[str, Any]] = {}
+    for cname in cam_names:
+        cd = cam_overrides.get(cname, {}) or {}
+        has_cam_allow = "classes" in cd and cd.get("classes") is not None
+        tile_raw = cd.get("tile_size", default_tile_size)
+        tile_size = int(tile_raw) if tile_raw is not None else 0
+        imgsz = int(cd.get("imgsz", default_imgsz) or 0)
+        out[cname] = {
+            "conf_thresh": max(
+                conf_floor,
+                float(cd.get("confidence", det_cfg.get("confidence", 0.4))),
+            ),
+            "frame_mode": _normalize_frame_mode(cd.get("frame_mode"), default_frame_mode),
+            "auto_max": max(0, int(cd.get("auto_max", default_auto_max) or 0)),
+            "imgsz": imgsz,
+            "tile_size": tile_size,
+            "tile_overlap": int(cd.get("tile_overlap", det_cfg.get("tile_overlap", 128))),
+            "effective_target_sz": _resolve_target_infer_size(imgsz, tile_size),
+            "has_cam_allow": has_cam_allow,
+            "cam_allow_raw": (cd.get("classes") or []) if has_cam_allow else [],
+            "global_allow_raw": global_allow_raw,
+            "global_exclude_raw": global_exclude_raw,
+            "cam_exclude_raw": (
+                cd.get("exclude")
+                if cd.get("exclude") is not None
+                else (cd.get("exclude_classes") or [])
+            ),
+        }
+    return out
+
+
 def inference_process(
     model_path: str,
     device: str | None,
@@ -1403,6 +1573,12 @@ def inference_process(
         last_heartbeat = time.monotonic()
         rr_names = list(input_queues.keys())
         rr_idx = 0
+        cam_runtime = _build_camera_runtime_configs(
+            det_cfg=det_cfg,
+            cam_overrides=cam_overrides,
+            cam_names=rr_names,
+            default_tile_size=int(det_cfg.get("tile_size", 640)),
+        )
 
         perf_interval_sec = max(
             0.0, float(det_cfg.get("performance_log_interval_sec", 60.0) or 0.0)
@@ -1421,9 +1597,17 @@ def inference_process(
                         continue
                     try:
                         packet = iq.get_nowait()
-                        break
                     except (queue.Empty, ValueError, OSError):
                         continue
+                    # Drain to latest: if the queue backed up, drop superseded
+                    # frames so inference always works on the freshest one.
+                    while True:
+                        try:
+                            newer = iq.get_nowait()
+                        except (queue.Empty, ValueError, OSError):
+                            break
+                        packet = newer
+                    break
 
             if packet is None:
                 now = time.monotonic()
@@ -1435,41 +1619,29 @@ def inference_process(
 
             name, generation, sequence, timestamp, frame = packet[:5]
             frame_started = time.perf_counter()
-            cam_det = cam_overrides.get(name, {})
-            conf_floor = float(det_cfg.get("confidence_floor", 0.25))
-            conf_thresh = max(
-                conf_floor,
-                float(cam_det.get("confidence", det_cfg.get("confidence", 0.4))),
-            )
-            default_frame_mode = _normalize_frame_mode(det_cfg.get("frame_mode"), "auto")
-            frame_mode = _normalize_frame_mode(cam_det.get("frame_mode"), default_frame_mode)
-            default_auto_max = max(0, int(det_cfg.get("auto_max", 0) or 0))
-            auto_max = max(0, int(cam_det.get("auto_max", default_auto_max) or 0))
-            default_imgsz = int(det_cfg.get("imgsz", 0) or 0)
-            imgsz = int(cam_det.get("imgsz", default_imgsz) or 0)
-            raw_tile = cam_det.get("tile_size", default_tile_size)
-            tile_size = int(raw_tile) if raw_tile is not None else 0
-            tile_overlap = int(cam_det.get("tile_overlap", det_cfg.get("tile_overlap", 128)))
-            effective_target_sz = _resolve_target_infer_size(imgsz, tile_size)
+            cr = cam_runtime.get(name)
+            if cr is None:
+                cr = _build_camera_runtime_configs(
+                    det_cfg, cam_overrides, [name], int(det_cfg.get("tile_size", 640))
+                )[name]
+                cam_runtime[name] = cr
+            conf_thresh = cr["conf_thresh"]
+            frame_mode = cr["frame_mode"]
+            auto_max = cr["auto_max"]
+            imgsz = cr["imgsz"]
+            tile_size = cr["tile_size"]
+            tile_overlap = cr["tile_overlap"]
+            effective_target_sz = cr["effective_target_sz"]
+            has_cam_allow = cr["has_cam_allow"]
+            cam_allow_raw = cr["cam_allow_raw"]
+            global_allow_raw = cr["global_allow_raw"]
+            global_exclude_raw = cr["global_exclude_raw"]
+            cam_exclude_raw = cr["cam_exclude_raw"]
             if hasattr(detector, "input_size") and int(getattr(detector, "input_size", 0) or 0) != effective_target_sz:
                 try:
                     detector.input_size = effective_target_sz
                 except Exception:
                     pass
-
-            has_cam_allow = "classes" in cam_det and cam_det.get("classes") is not None
-            cam_allow_raw = cam_det.get("classes") or [] if has_cam_allow else []
-            global_allow_raw = det_cfg.get("classes") or []
-            global_exclude_raw = (
-                det_cfg.get("exclude")
-                if det_cfg.get("exclude") is not None
-                else (det_cfg.get("exclude_classes") or [])
-            )
-            cam_exclude_raw = (
-                cam_det.get("exclude")
-                if cam_det.get("exclude") is not None
-                else (cam_det.get("exclude_classes") or [])
-            )
 
             if generations.get(name) != generation:
                 generations[name] = generation
@@ -2688,10 +2860,27 @@ class CameraRecorder:
             return
 
         h, w = packet.frame.shape[:2]
+        # Warn once per event if the byte cap truncates the configured pre-roll.
+        if self.prebuffer_max_bytes > 0 and self.pre_seconds > 0:
+            fps_est = float(self.rec.get("fps", 15))
+            est_frame_bytes = int(w) * int(h) * 3
+            needed_bytes = int(est_frame_bytes * fps_est * self.pre_seconds)
+            if needed_bytes > self.prebuffer_max_bytes:
+                effective_s = self.prebuffer_max_bytes / max(1.0, est_frame_bytes * fps_est)
+                LOG.warning(
+                    "Camera %s prebuffer capped: prebuffer_seconds=%.1f but "
+                    "prebuffer_max_mb=%.0f only allows ~%.1fs at %dx%d@%.0ffps; "
+                    "raise recording.prebuffer_max_mb to >=%.0f MB for full pre-roll",
+                    self.name,
+                    self.pre_seconds,
+                    self.prebuffer_max_bytes / (1024 ** 2),
+                    effective_s,
+                    w, h, fps_est,
+                    (needed_bytes / (1024 ** 2)) * 1.2,
+                )
         try:
-            fourcc = cv2.VideoWriter_fourcc(*str(self.rec.get("fourcc", "mp4v")))
             fps = float(self.rec.get("fps", 15))
-            writer = cv2.VideoWriter(str(self.tmp), fourcc, fps, (w, h))
+            writer = _make_video_writer(self.tmp, fps, w, h, self.rec)
         except Exception as exc:
             self.error_count += 1
             self.last_error = str(exc)
@@ -2699,11 +2888,12 @@ class CameraRecorder:
             LOG.exception("Could not initialize video writer for %s", self.name)
             return
 
-        if not writer.isOpened():
+        if writer is None or not writer.isOpened():
             self.error_count += 1
             self.last_error = "VideoWriter did not open"
             try:
-                writer.release()
+                if writer is not None:
+                    writer.release()
             except Exception:
                 pass
             if self.tmp is not None:
@@ -2796,49 +2986,24 @@ class CameraRecorder:
         if not self._best_track_candidates:
             return
         snap_cfg = _get_snapshot_cfg(self.cfg)
-        forensics_cfg = self.cfg.get("forensics") if isinstance(self.cfg.get("forensics"), dict) else {}
         cam_cfg = self.cfg.get("cameras", {}).get(self.name)
         cam_cfg = cam_cfg if isinstance(cam_cfg, dict) else {}
 
         cam_snap = cam_cfg.get("snapshots")
-        if not isinstance(cam_snap, dict):
-            cam_snap = cam_cfg.get("snapshot")
         cam_snap = cam_snap if isinstance(cam_snap, dict) else {}
 
-        default_enabled = snap_cfg.get(
-            "enabled",
-            forensics_cfg.get("best_track_snapshots_enabled", True),
-        )
-        enabled = bool(cam_snap.get("enabled", default_enabled))
+        enabled = bool(cam_snap.get("enabled", snap_cfg.get("enabled", True)))
         if not enabled:
             return
 
-        raw_mode = cam_snap.get(
-            "mode",
-            snap_cfg.get("mode", forensics_cfg.get("best_track_snapshot_mode", "crop")),
-        )
+        raw_mode = cam_snap.get("mode", snap_cfg.get("mode", "crop"))
         mode = str(raw_mode or "crop").strip().lower()
         if mode in {"full_frame", "full"}:
             mode = "full"
 
-        padding = float(
-            cam_snap.get(
-                "crop_padding",
-                snap_cfg.get("crop_padding", forensics_cfg.get("best_track_crop_padding", 0.15)),
-            )
-        )
-        min_conf = float(
-            cam_snap.get(
-                "min_confidence",
-                snap_cfg.get("min_confidence", forensics_cfg.get("best_track_min_confidence", 0.0)),
-            )
-        )
-        quality = int(
-            cam_snap.get(
-                "jpeg_quality",
-                snap_cfg.get("jpeg_quality", forensics_cfg.get("jpeg_quality", 85)),
-            )
-        )
+        padding = float(cam_snap.get("crop_padding", snap_cfg.get("crop_padding", 0.15)))
+        min_conf = float(cam_snap.get("min_confidence", snap_cfg.get("min_confidence", 0.0)))
+        quality = int(cam_snap.get("jpeg_quality", snap_cfg.get("jpeg_quality", 85)))
 
         snap_dir = final_path.parent
         exported_count = 0
@@ -3167,7 +3332,6 @@ class Supervisor:
                 "interval",
                 "classes",
                 "exclude",
-                "exclude_classes",
                 "frame_mode",
                 "auto_max",
                 "imgsz",
