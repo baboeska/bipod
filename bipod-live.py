@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Bipod Live v4.25 - supervised multi-camera event recorder (unified backends).
-16122026
+222216122026
 
 Architecture:
   * One restartable capture process per camera (RTSP/HTTP/OpenCV reconnection,
@@ -243,98 +243,159 @@ def load_config(path: Path) -> dict[str, Any]:
 
 
 def validate_config(cfg: dict[str, Any]) -> None:
+    def _ensure_dict(val: Any, msg: str) -> dict[str, Any]:
+        if not isinstance(val, dict):
+            raise ValueError(msg)
+        return val
+
+    def _check_range(
+        val: float | int,
+        msg: str,
+        *,
+        gt: float | None = None,
+        ge: float | None = None,
+        lo: float | None = None,
+        hi: float | None = None,
+        lo_inclusive: bool = True,
+        hi_inclusive: bool = True,
+    ) -> None:
+        v = float(val)
+        if gt is not None and not (v > gt):
+            raise ValueError(msg)
+        if ge is not None and not (v >= ge):
+            raise ValueError(msg)
+        if lo is not None:
+            if not (v >= lo if lo_inclusive else v > lo):
+                raise ValueError(msg)
+        if hi is not None:
+            if not (v <= hi if hi_inclusive else v < hi):
+                raise ValueError(msg)
+
     if "timezone" in cfg and cfg["timezone"] is not None and not str(cfg["timezone"]).strip():
         raise ValueError("timezone must be a non-empty POSIX TZ string")
 
     cameras = cfg.get("cameras")
     if not isinstance(cameras, dict) or not cameras:
         raise ValueError("Configure at least one camera under 'cameras'")
+
     for name, item in cameras.items():
-        if not isinstance(item, dict) or "source" not in item or item["source"] in (None, ""):
+        cam = _ensure_dict(item, f"Camera {name!r} must be a mapping")
+        if "source" not in cam or cam["source"] in (None, ""):
             raise ValueError(f"Camera {name!r} must have a non-empty 'source'")
-        if "confidence" in item and not 0 < float(item["confidence"]) <= 1:
-            raise ValueError(f"Camera {name!r} confidence must be >0 and <=1")
-        if "interval" in item and float(item["interval"]) <= 0:
-            raise ValueError(f"Camera {name!r} interval must be >0")
-        if "frame_mode" in item and item["frame_mode"] is not None:
-            fm = str(item["frame_mode"]).strip().lower()
+        if "confidence" in cam:
+            _check_range(
+                cam["confidence"],
+                f"Camera {name!r} confidence must be >0 and <=1",
+                lo=0.0,
+                hi=1.0,
+                lo_inclusive=False,
+            )
+        if "interval" in cam:
+            _check_range(cam["interval"], f"Camera {name!r} interval must be >0", gt=0.0)
+        if "frame_mode" in cam and cam["frame_mode"] is not None:
+            fm = str(cam["frame_mode"]).strip().lower()
             if fm not in {"auto", "resize", "tile"}:
                 raise ValueError(f"Camera {name!r} frame_mode must be one of: auto, resize, tile")
-        if "auto_max" in item and item["auto_max"] is not None and int(item["auto_max"]) < 0:
-            raise ValueError(f"Camera {name!r} auto_max must be >=0")
+        if "auto_max" in cam and cam["auto_max"] is not None:
+            _check_range(int(cam["auto_max"]), f"Camera {name!r} auto_max must be >=0", ge=0.0)
         for list_key in ("classes", "exclude", "exclude_classes"):
-            if list_key in item and item[list_key] is not None and not isinstance(item[list_key], list):
+            if list_key in cam and cam[list_key] is not None and not isinstance(cam[list_key], list):
                 raise ValueError(f"Camera {name!r} {list_key} must be a YAML list")
 
         tl = item.get("timelapse")
         if tl is not None:
-            if not isinstance(tl, dict):
-                raise ValueError(f"Camera {name!r} timelapse must be a mapping")
-            if "interval_seconds" in tl:
-                interval = float(tl["interval_seconds"])
-                if not 2.0 <= interval <= 86400.0:
-                    raise ValueError(f"Camera {name!r} timelapse.interval_seconds must be between 2 and 86400")
-            if "jpeg_quality" in tl and not 1 <= int(tl["jpeg_quality"]) <= 100:
-                raise ValueError(f"Camera {name!r} timelapse.jpeg_quality must be 1..100")
+            tl_map = _ensure_dict(tl, f"Camera {name!r} timelapse must be a mapping")
+            if "interval_seconds" in tl_map:
+                _check_range(
+                    tl_map["interval_seconds"],
+                    f"Camera {name!r} timelapse.interval_seconds must be between 2 and 86400",
+                    lo=2.0,
+                    hi=86400.0,
+                )
+            if "jpeg_quality" in tl_map:
+                _check_range(
+                    int(tl_map["jpeg_quality"]),
+                    f"Camera {name!r} timelapse.jpeg_quality must be 1..100",
+                    lo=1.0,
+                    hi=100.0,
+                )
 
         jf = item.get("junk_filter")
         if jf is not None:
-            if not isinstance(jf, dict):
-                raise ValueError(f"Camera {name!r} junk_filter must be a mapping")
-            if "min_resolution" in jf and int(jf["min_resolution"]) < 16:
-                raise ValueError(f"Camera {name!r} junk_filter.min_resolution must be >= 16")
-            if "log_interval_seconds" in jf and float(jf["log_interval_seconds"]) < 1:
-                raise ValueError(f"Camera {name!r} junk_filter.log_interval_seconds must be >= 1")
+            jf_map = _ensure_dict(jf, f"Camera {name!r} junk_filter must be a mapping")
+            if "min_resolution" in jf_map:
+                _check_range(
+                    int(jf_map["min_resolution"]),
+                    f"Camera {name!r} junk_filter.min_resolution must be >= 16",
+                    ge=16.0,
+                )
+            if "log_interval_seconds" in jf_map:
+                _check_range(
+                    jf_map["log_interval_seconds"],
+                    f"Camera {name!r} junk_filter.log_interval_seconds must be >= 1",
+                    ge=1.0,
+                )
 
-    global_jf = cfg.get("junk_filter", {})
-    if not isinstance(global_jf, dict):
-        raise ValueError("'junk_filter' must be a YAML mapping")
-    if "min_resolution" in global_jf and int(global_jf["min_resolution"]) < 16:
-        raise ValueError("junk_filter.min_resolution must be >= 16")
-    if "log_interval_seconds" in global_jf and float(global_jf["log_interval_seconds"]) < 1:
-        raise ValueError("junk_filter.log_interval_seconds must be >= 1")
+    global_jf = _ensure_dict(cfg.get("junk_filter", {}), "'junk_filter' must be a YAML mapping")
+    if "min_resolution" in global_jf:
+        _check_range(int(global_jf["min_resolution"]), "junk_filter.min_resolution must be >= 16", ge=16.0)
+    if "log_interval_seconds" in global_jf:
+        _check_range(global_jf["log_interval_seconds"], "junk_filter.log_interval_seconds must be >= 1", ge=1.0)
 
     detection = cfg.get("detection", {})
     for list_key in ("classes", "exclude", "exclude_classes"):
         if list_key in detection and detection[list_key] is not None and not isinstance(detection[list_key], list):
             raise ValueError(f"detection.{list_key} must be a YAML list")
-    if not 0 < float(detection.get("confidence", 0.4)) <= 1:
-        raise ValueError("detection.confidence must be >0 and <=1")
-    if not 0 < float(detection.get("confidence_floor", 0.25)) <= 1:
-        raise ValueError("detection.confidence_floor must be >0 and <=1")
-    if float(detection.get("interval", 1.0)) <= 0:
-        raise ValueError("detection.interval must be >0")
-    if int(detection.get("imgsz", 640)) <= 0:
-        raise ValueError("detection.imgsz must be >0")
+    _check_range(
+        detection.get("confidence", 0.4),
+        "detection.confidence must be >0 and <=1",
+        lo=0.0,
+        hi=1.0,
+        lo_inclusive=False,
+    )
+    _check_range(
+        detection.get("confidence_floor", 0.25),
+        "detection.confidence_floor must be >0 and <=1",
+        lo=0.0,
+        hi=1.0,
+        lo_inclusive=False,
+    )
+    _check_range(detection.get("interval", 1.0), "detection.interval must be >0", gt=0.0)
+    _check_range(int(detection.get("imgsz", 640)), "detection.imgsz must be >0", gt=0.0)
     if "frame_mode" in detection and detection["frame_mode"] is not None:
         dfm = str(detection["frame_mode"]).strip().lower()
         if dfm not in {"auto", "resize", "tile"}:
             raise ValueError("detection.frame_mode must be one of: auto, resize, tile")
-    if "auto_max" in detection and detection["auto_max"] is not None and int(detection["auto_max"]) < 0:
-        raise ValueError("detection.auto_max must be >=0")
+    if "auto_max" in detection and detection["auto_max"] is not None:
+        _check_range(int(detection["auto_max"]), "detection.auto_max must be >=0", ge=0.0)
     overlap = int(detection.get("tile_overlap", 128))
     tile = int(detection.get("tile_size", 640))
     if tile > 0 and not 0 <= overlap < tile:
         raise ValueError("detection.tile_overlap must be >=0 and smaller than tile_size")
 
-    tracking = cfg.get("tracking", {})
-    if not isinstance(tracking, dict):
-        raise ValueError("'tracking' must be a YAML mapping")
-    for key, lo, hi in (
+    tracking = _ensure_dict(cfg.get("tracking", {}), "'tracking' must be a YAML mapping")
+    for key, bound_lo, bound_hi in (
         ("activation_threshold", 0.0, 1.0),
         ("minimum_iou_threshold", 0.0, 1.0),
         ("high_conf_det_threshold", 0.0, 1.0),
     ):
-        if key in tracking and not (lo <= float(tracking[key]) <= hi):
-            raise ValueError(f"tracking.{key} must be between {lo} and {hi}")
-    if "minimum_consecutive_frames" in tracking and int(tracking["minimum_consecutive_frames"]) < 1:
-        raise ValueError("tracking.minimum_consecutive_frames must be >= 1")
-    if "lost_track_buffer" in tracking and int(tracking["lost_track_buffer"]) < 1:
-        raise ValueError("tracking.lost_track_buffer must be >= 1")
+        if key in tracking:
+            _check_range(tracking[key], f"tracking.{key} must be between {bound_lo} and {bound_hi}", lo=bound_lo, hi=bound_hi)
+    if "minimum_consecutive_frames" in tracking:
+        _check_range(
+            int(tracking["minimum_consecutive_frames"]),
+            "tracking.minimum_consecutive_frames must be >= 1",
+            ge=1.0,
+        )
+    if "lost_track_buffer" in tracking:
+        _check_range(
+            int(tracking["lost_track_buffer"]),
+            "tracking.lost_track_buffer must be >= 1",
+            ge=1.0,
+        )
 
     recording = cfg.get("recording", {})
-    if float(recording.get("fps", 15)) <= 0:
-        raise ValueError("recording.fps must be >0")
+    _check_range(recording.get("fps", 15), "recording.fps must be >0", gt=0.0)
     if "folder_order" in recording and recording["folder_order"] is not None:
         fo = recording["folder_order"]
         if not isinstance(fo, list):
@@ -350,64 +411,70 @@ def validate_config(cfg: dict[str, Any]) -> None:
             if t_str in seen_tokens:
                 raise ValueError(f"Duplicate token {tok!r} in recording.folder_order")
             seen_tokens.add(t_str)
-    if float(recording.get("prebuffer_seconds", 8)) < 0:
-        raise ValueError("recording.prebuffer_seconds must be >=0")
-    if float(recording.get("prebuffer_max_mb", 128)) < 0:
-        raise ValueError("recording.prebuffer_max_mb must be >=0")
-    if float(recording.get("post_event_seconds", 15)) < 0:
-        raise ValueError("recording.post_event_seconds must be >=0")
-    if float(recording.get("max_event_seconds", 3600)) < 0:
-        raise ValueError("recording.max_event_seconds must be >=0")
+    for key, default_val in (
+        ("prebuffer_seconds", 8),
+        ("prebuffer_max_mb", 128),
+        ("post_event_seconds", 15),
+        ("max_event_seconds", 3600),
+    ):
+        _check_range(recording.get(key, default_val), f"recording.{key} must be >=0", ge=0.0)
 
-    tracks = cfg.get("tracks", {})
-    if not isinstance(tracks, dict):
-        raise ValueError("'tracks' must be a YAML mapping")
-    if float(tracks.get("expiry_seconds", 15)) <= 0:
-        raise ValueError("tracks.expiry_seconds must be >0")
-    if float(tracks.get("min_duration_seconds", 0)) < 0:
-        raise ValueError("tracks.min_duration_seconds must be >=0")
+    tracks = _ensure_dict(cfg.get("tracks", {}), "'tracks' must be a YAML mapping")
+    _check_range(tracks.get("expiry_seconds", 15), "tracks.expiry_seconds must be >0", gt=0.0)
+    _check_range(tracks.get("min_duration_seconds", 0), "tracks.min_duration_seconds must be >=0", ge=0.0)
 
-    timelapse = cfg.get("timelapse", {})
-    if not isinstance(timelapse, dict):
-        raise ValueError("'timelapse' must be a YAML mapping")
-    if "interval_seconds" in timelapse and not 2.0 <= float(timelapse["interval_seconds"]) <= 86400.0:
-        raise ValueError("timelapse.interval_seconds must be between 2 and 86400")
-    if "jpeg_quality" in timelapse and not 1 <= int(timelapse["jpeg_quality"]) <= 100:
-        raise ValueError("timelapse.jpeg_quality must be 1..100")
-    if "min_free_disk_gb" in timelapse and float(timelapse["min_free_disk_gb"]) < 0:
-        raise ValueError("timelapse.min_free_disk_gb must be >=0")
+    timelapse = _ensure_dict(cfg.get("timelapse", {}), "'timelapse' must be a YAML mapping")
+    if "interval_seconds" in timelapse:
+        _check_range(
+            timelapse["interval_seconds"],
+            "timelapse.interval_seconds must be between 2 and 86400",
+            lo=2.0,
+            hi=86400.0,
+        )
+    if "jpeg_quality" in timelapse:
+        _check_range(
+            int(timelapse["jpeg_quality"]),
+            "timelapse.jpeg_quality must be 1..100",
+            lo=1.0,
+            hi=100.0,
+        )
+    if "min_free_disk_gb" in timelapse:
+        _check_range(timelapse["min_free_disk_gb"], "timelapse.min_free_disk_gb must be >=0", ge=0.0)
 
     for snap_key in ("snapshots", "snapshot"):
         if snap_key in cfg and cfg[snap_key] is not None:
-            scfg = cfg[snap_key]
-            if not isinstance(scfg, dict):
-                raise ValueError(f"'{snap_key}' must be a YAML mapping")
+            scfg = _ensure_dict(cfg[snap_key], f"'{snap_key}' must be a YAML mapping")
             if "mode" in scfg and str(scfg["mode"]).strip().lower() not in {"crop", "full"}:
                 raise ValueError(f"{snap_key}.mode must be 'crop' or 'full'")
-            if "crop_padding" in scfg and float(scfg["crop_padding"]) < 0.0:
-                raise ValueError(f"{snap_key}.crop_padding must be >= 0.0")
-            if "min_confidence" in scfg and not 0.0 <= float(scfg["min_confidence"]) <= 1.0:
-                raise ValueError(f"{snap_key}.min_confidence must be between 0.0 and 1.0")
-            if "jpeg_quality" in scfg and not 1 <= int(scfg["jpeg_quality"]) <= 100:
-                raise ValueError(f"{snap_key}.jpeg_quality must be 1..100")
+            if "crop_padding" in scfg:
+                _check_range(scfg["crop_padding"], f"{snap_key}.crop_padding must be >= 0.0", ge=0.0)
+            if "min_confidence" in scfg:
+                _check_range(
+                    scfg["min_confidence"],
+                    f"{snap_key}.min_confidence must be between 0.0 and 1.0",
+                    lo=0.0,
+                    hi=1.0,
+                )
+            if "jpeg_quality" in scfg:
+                _check_range(
+                    int(scfg["jpeg_quality"]),
+                    f"{snap_key}.jpeg_quality must be 1..100",
+                    lo=1.0,
+                    hi=100.0,
+                )
 
     storage = cfg.get("storage", {})
     trigger = float(storage.get("cleanup_trigger_percent", 95))
     target = float(storage.get("cleanup_target_percent", 85))
     if not 0 < target < trigger <= 100:
         raise ValueError("Storage cleanup_target_percent must be below trigger and trigger <=100")
-    if float(storage.get("max_size_gb", 100)) < 0:
-        raise ValueError("storage.max_size_gb must be >=0")
-    if float(storage.get("minimum_free_disk_gb", 10)) < 0:
-        raise ValueError("storage.minimum_free_disk_gb must be >=0")
+    _check_range(storage.get("max_size_gb", 100), "storage.max_size_gb must be >=0", ge=0.0)
+    _check_range(storage.get("minimum_free_disk_gb", 10), "storage.minimum_free_disk_gb must be >=0", ge=0.0)
 
     health = cfg.get("health", {})
-    if float(health.get("model_load_timeout_seconds", 180)) <= 0:
-        raise ValueError("health.model_load_timeout_seconds must be >0")
-    if float(health.get("inference_timeout_seconds", 90)) <= 0:
-        raise ValueError("health.inference_timeout_seconds must be >0")
-    if float(health.get("camera_frame_timeout_seconds", 45)) <= 0:
-        raise ValueError("health.camera_frame_timeout_seconds must be >0")
+    _check_range(health.get("model_load_timeout_seconds", 180), "health.model_load_timeout_seconds must be >0", gt=0.0)
+    _check_range(health.get("inference_timeout_seconds", 90), "health.inference_timeout_seconds must be >0", gt=0.0)
+    _check_range(health.get("camera_frame_timeout_seconds", 45), "health.camera_frame_timeout_seconds must be >0", gt=0.0)
 
 
 def sd_notify(message: str) -> None:
