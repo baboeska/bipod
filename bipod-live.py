@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Bipod Live v4.25 - supervised multi-camera event recorder (unified backends).
-011517122026
+011517122026G
 
 Architecture:
   * One restartable capture process per camera (RTSP/HTTP/OpenCV reconnection,
@@ -175,6 +175,78 @@ def _write_plain_jpeg_atomic(image: np.ndarray, final_path: Path, quality: int =
     except OSError:
         tmp_path.unlink(missing_ok=True)
         return False
+
+
+_DISK_USAGE_CACHE: dict[str, tuple[float, object]] = {}
+_DISK_USAGE_LOCK = threading.Lock()
+
+
+def _cached_disk_usage(path: Path, ttl_sec: float = 4.0):
+    """Cache shutil.disk_usage() briefly to avoid repeated stat syscalls across cameras."""
+    key = str(path.resolve())
+    now = time.monotonic()
+    with _DISK_USAGE_LOCK:
+        entry = _DISK_USAGE_CACHE.get(key)
+        if entry is not None and (now - entry[0]) < ttl_sec:
+            return entry[1]
+    usage = shutil.disk_usage(path)
+    with _DISK_USAGE_LOCK:
+        _DISK_USAGE_CACHE[key] = (now, usage)
+    return usage
+
+
+class AsyncJpegWriter:
+    """Background worker for plain-JPEG snapshot and timelapse encoding/writes."""
+
+    def __init__(self, maxsize: int = 128) -> None:
+        self._q: queue.Queue[tuple[np.ndarray, Path, int]] = queue.Queue(maxsize=maxsize)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="jpeg-io", daemon=True)
+        self._thread.start()
+
+    def submit(self, image: np.ndarray, final_path: Path, quality: int = 85) -> bool:
+        if image is None or not isinstance(image, np.ndarray) or image.size == 0:
+            return False
+        if self._thread is None:
+            return _write_plain_jpeg_atomic(image, final_path, quality=quality)
+        # Copy only when submitting an image that will be written asynchronously.
+        item = (image.copy(), final_path, int(quality))
+        try:
+            self._q.put_nowait(item)
+            return True
+        except queue.Full:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._q.put_nowait(item)
+                return True
+            except queue.Full:
+                return _write_plain_jpeg_atomic(image, final_path, quality=quality)
+
+    def _run(self) -> None:
+        while not self._stop.is_set() or not self._q.empty():
+            try:
+                img, path, q = self._q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                _write_plain_jpeg_atomic(img, path, quality=q)
+            except Exception:
+                LOG.debug("Async JPEG write failed for %s", path, exc_info=True)
+
+    def stop(self, timeout: float = 3.0) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+            self._thread = None
 
 
 CLASS_PRIORITY: list[str] = [
@@ -1619,43 +1691,7 @@ def inference_process(
                 # BIPOD_RKNN_FIXED_SHAPE_PATCH_V1: rknnlite / RKNN often require C-contiguous uint8; tile views are not.
                 if not batch_img.flags["C_CONTIGUOUS"]:
                     batch_img = np.ascontiguousarray(batch_img)
-                # Temporary one-shot cam_10 input capture.
-                if name == 'cam_10' and not getattr(inference_process, '_cam10_input_saved', False):
-                    inference_process._cam10_input_saved = True
-                    try:
-                        _debug_path = '/tmp/bipod_rknn_cam10_input.jpg'
-                        _debug_ok = cv2.imwrite(_debug_path, batch_img)
-                        LOG.info(
-                            '[RKNN INPUT CAPTURE] saved=%s path=%s shape=%s dtype=%s '
-                            'strides=%s contiguous=%s min=%s max=%s mean=%.2f',
-                            _debug_ok, _debug_path, batch_img.shape, batch_img.dtype,
-                            batch_img.strides, batch_img.flags['C_CONTIGUOUS'],
-                            int(batch_img.min()) if batch_img.size else None,
-                            int(batch_img.max()) if batch_img.size else None,
-                            float(batch_img.mean()) if batch_img.size else 0.0,
-                        )
-                    except Exception:
-                        LOG.exception('[RKNN INPUT CAPTURE] Failed')
                 tile_det = detector.predict_bgr(batch_img, conf_thresh)
-
-                # Temporary RKNN pipeline diagnostic: backend output.
-                if name == "cam_10":
-                    print(
-                        f"[RKNN PIPELINE] {name} seq={sequence} "
-                        f"input={batch_img.shape} "
-                        f"conf={conf_thresh:.2f} "
-                        f"detections={len(tile_det) if tile_det is not None else 'None'}",
-                        flush=True,
-                    )
-
-                    if tile_det is not None and len(tile_det):
-                        print(
-                            "[RKNN PIPELINE] classes=",
-                            getattr(tile_det, "class_id", None),
-                            "confidence=",
-                            getattr(tile_det, "confidence", None),
-                            flush=True,
-                        )
                 backend_ms += (time.perf_counter() - backend_started) * 1000.0
                 if tile_det is None or len(tile_det) == 0:
                     continue
@@ -1761,22 +1797,9 @@ def inference_process(
                 )
             policy_ms = (time.perf_counter() - stage_started) * 1000.0
 
-            # Temporary RKNN pipeline diagnostic: after class policy.
-            if name == "cam_10":
-                print(
-                    f"[RKNN PIPELINE] post-policy={len(det)}",
-                    flush=True,
-                )
-
             stage_started = time.perf_counter()
             tracked = trackers[name].update(det)
 
-            # Temporary RKNN pipeline diagnostic: tracker output.
-            if name == "cam_10":
-                print(
-                    f"[RKNN PIPELINE] tracked={len(tracked)}",
-                    flush=True,
-                )
             tracks_out: list[tuple[int, str]] = []
             trigger_classes_set: set[str] = set()
             trigger_count = 0
@@ -1832,13 +1855,6 @@ def inference_process(
 
             trigger_classes = sorted(trigger_classes_set)
 
-            # Temporary RKNN pipeline diagnostic: event triggers.
-            if name == "cam_10":
-                print(
-                    f"[RKNN PIPELINE] triggers={trigger_classes} "
-                    f"count={trigger_count}",
-                    flush=True,
-                )
             tracking_ms = (time.perf_counter() - stage_started) * 1000.0
             total_ms = (time.perf_counter() - frame_started) * 1000.0
             done_at = time.monotonic()
@@ -2709,6 +2725,7 @@ class CameraRecorder:
         storage: StorageManager,
         ledger: TrackLedger,
         session_provider: Callable[[], int],
+        jpeg_writer: AsyncJpegWriter | None = None,
     ):
         self.name = name
         self.cfg = cfg
@@ -2716,6 +2733,7 @@ class CameraRecorder:
         self.storage = storage
         self.ledger = ledger
         self.session_provider = session_provider
+        self.jpeg_writer = jpeg_writer
         self.rec = cfg.get("recording", {})
         self.folder_order = _resolve_folder_order(self.rec.get("folder_order"))
         self.pre_seconds = max(0.0, float(self.rec.get("prebuffer_seconds", 8.0)))
@@ -2778,7 +2796,7 @@ class CameraRecorder:
 
     def _start(self, packet: FramePacket) -> None:
         try:
-            free_bytes = shutil.disk_usage(self.output).free
+            free_bytes = _cached_disk_usage(self.output).free
             if free_bytes < self.storage.min_free:
                 now_mono = time.monotonic()
                 self.suppressed_disk_refusals += 1
@@ -2934,7 +2952,7 @@ class CameraRecorder:
                     "class_name": str(cls_name or "unknown"),
                     "confidence": conf_f,
                     "xyxy": list(box_xyxy) if box_xyxy else [],
-                    "frame": matched_pkt.frame.copy(),
+                    "packet": matched_pkt,
                     "frame_ts": float(matched_pkt.timestamp),
                     "frame_wall_ts": (
                         float(matched_pkt.captured_at_wall)
@@ -2999,7 +3017,8 @@ class CameraRecorder:
             conf_f = float(cand.get("confidence", 0.0) or 0.0)
             if conf_f < min_conf:
                 continue
-            full_frame = cand.get("frame")
+            pkt = cand.get("packet")
+            full_frame = pkt.frame if pkt is not None else cand.get("frame")
             if full_frame is None or not isinstance(full_frame, np.ndarray) or full_frame.size == 0:
                 continue
 
@@ -3014,7 +3033,12 @@ class CameraRecorder:
                 out_img = full_frame
 
             snap_name = f"{final_path.stem}_track_{tid:04d}_{_sanitise_label(cls_name)}_{conf_f:.2f}.jpg"
-            if _write_plain_jpeg_atomic(out_img, snap_dir / snap_name, quality=quality):
+            written = (
+                self.jpeg_writer.submit(out_img, snap_dir / snap_name, quality=quality)
+                if self.jpeg_writer is not None
+                else _write_plain_jpeg_atomic(out_img, snap_dir / snap_name, quality=quality)
+            )
+            if written:
                 exported_count += 1
 
         if exported_count > 0:
@@ -3141,7 +3165,7 @@ class CameraRecorder:
             elif packet.timestamp - self.last_disk_check >= 5.0:
                 self.last_disk_check = packet.timestamp
                 try:
-                    if shutil.disk_usage(self.output).free < self.storage.min_free:
+                    if _cached_disk_usage(self.output).free < self.storage.min_free:
                         LOG.critical("Stopping event %s on %s: disk below reserve", self.event_id, self.name)
                         self._finish(packet.timestamp)
                 except OSError:
@@ -3164,6 +3188,7 @@ class TimelapseScheduler:
         cfg: dict[str, Any],
         output_root: Path,
         cam_timelapse_overrides: dict[str, dict[str, Any] | None] | None = None,
+        jpeg_writer: AsyncJpegWriter | None = None,
     ) -> None:
         self.cfg = cfg
         self.output_root = output_root
@@ -3173,6 +3198,7 @@ class TimelapseScheduler:
         self.default_interval = max(2.0, float(self.tl_cfg.get("interval_seconds", 300.0)))
         self.default_quality = max(1, min(100, int(self.tl_cfg.get("jpeg_quality", 85))))
         self.min_free_gb = max(0.0, float(self.tl_cfg.get("min_free_disk_gb", 5.0)))
+        self.jpeg_writer = jpeg_writer
         self._last_saved_mono: dict[str, float] = {}
         self._last_disk_warn_mono: float = 0.0
         self._last_err_log_mono: dict[str, float] = {}
@@ -3192,7 +3218,7 @@ class TimelapseScheduler:
         if self.min_free_gb <= 0.0:
             return True
         try:
-            free_gb = shutil.disk_usage(self.output_root).free / (1024**3)
+            free_gb = _cached_disk_usage(self.output_root).free / (1024**3)
         except OSError:
             return False
         if free_gb < self.min_free_gb:
@@ -3240,7 +3266,12 @@ class TimelapseScheduler:
         target_dir = self.output_root / TIMELAPSE_ROOT_NAME / safe_cam / day_folder
         filename = f"{safe_cam}_{stamp}.jpg"
         final_path = target_dir / filename
-        if _write_plain_jpeg_atomic(packet.frame, final_path, quality=quality):
+        written = (
+            self.jpeg_writer.submit(packet.frame, final_path, quality=quality)
+            if self.jpeg_writer is not None
+            else _write_plain_jpeg_atomic(packet.frame, final_path, quality=quality)
+        )
+        if written:
             return True
         self._log_throttled_error(cam_name, f"failed writing JPEG {final_path}")
         return False
@@ -3327,10 +3358,12 @@ class Supervisor:
             tl_ov = item.get("timelapse")
             self.cam_timelapse_overrides[name] = tl_ov if isinstance(tl_ov, dict) else None
 
+        self.jpeg_writer = AsyncJpegWriter(maxsize=128)
         self.timelapse = TimelapseScheduler(
             cfg=cfg,
             output_root=self.output,
             cam_timelapse_overrides=self.cam_timelapse_overrides,
+            jpeg_writer=self.jpeg_writer,
         )
 
         self.infer_proc: mp.Process | None = None
@@ -3338,7 +3371,6 @@ class Supervisor:
         self.infer_ready = False
         self.infer_last_activity = 0.0
         self.infer_restarts = 0
-        self.infer_instance_id = 0
         self.infer_next_start = 0.0
         self.infer_pending_since: dict[tuple[str, int], float] = {}
 
@@ -3351,7 +3383,13 @@ class Supervisor:
             self.cam_state[name] = "init"
             self.cam_detail[name] = ""
             self.recorders[name] = CameraRecorder(
-                name, cfg, self.output, self.storage, self.ledger, self.current_session
+                name,
+                cfg,
+                self.output,
+                self.storage,
+                self.ledger,
+                self.current_session,
+                jpeg_writer=self.jpeg_writer,
             )
 
 
@@ -3400,7 +3438,6 @@ class Supervisor:
         model_path = str(resolve_path(det["model"]))
         device = det.get("device")
         stop_ev = self.ctx.Event()
-        self.infer_instance_id += 1
         while True:
             try:
                 self.result_queue.get_nowait()
@@ -3463,8 +3500,9 @@ class Supervisor:
             if gen > prev_gen:
                 self.cam_generations[name] = gen
                 self.recorders[name].close(reason=f"stream generation {gen}")
-                self.cam_pending = {k: v for k, v in self.infer_pending_since.items() if k[0] != name}
-                self.infer_pending_since = self.cam_pending
+                self.infer_pending_since = {
+                    k: v for k, v in self.infer_pending_since.items() if k[0] != name
+                }
                 q_in = self.infer_input_queues.get(name)
                 if q_in is not None:
                     while True:
@@ -3616,70 +3654,28 @@ class Supervisor:
             self._restart_inference(f"no inference output for >{infer_timeout:.0f}s (stalled on {stale_pending[0][0]})")
 
 
-    @staticmethod
-    def _proc_rss_mb(pid: int | None) -> float:
-        if not pid:
-            return 0.0
-        try:
-            with open(f"/proc/{pid}/statm", "r", encoding="utf-8") as f:
-                pages = int(f.read().split()[1])
-            return pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024)
-        except OSError:
-            return 0.0
-
     def _log_health_summary(self) -> None:
-        now = time.monotonic()
-        cam_parts = []
-        child_pids = []
-
-        for n in self.cfg["cameras"]:
-            state = self.cam_state.get(n, "?")
-            proc = self.cam_procs.get(n)
-            if proc is not None and proc.pid:
-                child_pids.append(proc.pid)
-            last_pkt = self.cam_last_packet_at.get(n)
-            age = f"{max(0.0, now - last_pkt):.1f}s" if last_pkt is not None else "-"
-            restarts = self.cam_restarts.get(n, 0)
-            rec = self.recorders.get(n)
-            rec_tag = ",rec" if (rec is not None and rec.writer is not None) else ""
-            cam_parts.append(f"{n}:{state}(age={age},rst={restarts}{rec_tag})")
-
-        if self.infer_proc is not None and self.infer_proc.pid:
-            child_pids.append(self.infer_proc.pid)
-
-        sup_mb = self._proc_rss_mb(os.getpid())
-        children_mb = sum(self._proc_rss_mb(pid) for pid in child_pids)
-        infer_age = max(0.0, now - self.infer_last_activity)
-        pending = len(self.infer_pending_since)
-
+        cams = ", ".join(f"{n}:{self.cam_state.get(n, '?')}" for n in self.cfg["cameras"])
         acct = self.storage.disk_accounting()
         free_gib = acct["disk_free_bytes"] / (1024**3)
         idx_gib = acct["indexed_bytes"] / (1024**3)
         part_gib = acct["partial_bytes"] / (1024**3)
         active_events = sum(1 for r in self.recorders.values() if r.writer is not None)
-
         LOG.info(
-            "Health: infer=%s(age=%.1fs,pending=%d) cameras=[%s] active_events=%d "
-            "archive=%.2fGiB (partial=%.2fGiB) free=%.2fGiB mem=%.0f+%.0f=%.0fMiB",
+            "Health: infer=%s cameras=[%s] active_events=%d archive=%.2fGiB (partial=%.2fGiB) free=%.2fGiB",
             "ready" if self.infer_ready else "starting",
-            infer_age,
-            pending,
-            ", ".join(cam_parts),
+            cams,
             active_events,
             idx_gib,
             part_gib,
             free_gib,
-            sup_mb,
-            children_mb,
-            sup_mb + children_mb,
         )
-
-
 
     def run(self) -> int:
         interval = float(self.cfg.get("health", {}).get("interval_seconds", 30))
         cleanup_thread = threading.Thread(target=self.storage.run, args=(self.stop_event,), daemon=True)
         cleanup_thread.start()
+        self.jpeg_writer.start()
         self.notifier.start()
         self.meshcore_notifier.start()
         last_summary = 0.0
@@ -3725,6 +3721,7 @@ class Supervisor:
         self.ledger.flush(reason="shutdown")
         self.notifier.stop()
         self.meshcore_notifier.stop()
+        self.jpeg_writer.stop()
         self.storage.cleanup_once()
         self.storage.close()
 
