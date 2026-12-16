@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Bipod Live v4.25 - supervised multi-camera event recorder (unified backends).
-224916122026
+011517122026
 
 Architecture:
   * One restartable capture process per camera (RTSP/HTTP/OpenCV reconnection,
@@ -1003,6 +1003,7 @@ def _prepare_inference_batches(
     tile_overlap: int,
     auto_max: int = 0,
     target_sz: int = 0,
+    preserve_aspect: bool = False,
 ) -> list[tuple[int, int, float, float, np.ndarray]]:
     """Return `(ox, oy, scale_x, scale_y, img_bgr)` batches for `detector.predict_bgr`."""
     orig_h, orig_w = frame.shape[:2]
@@ -1012,6 +1013,11 @@ def _prepare_inference_batches(
     t_size = int(tile_size) if int(tile_size) > 0 else target_sz
     t_overlap = max(0, int(tile_overlap))
     max_dim_cap = max(0, int(auto_max))
+
+    # RKNN owns resizing/letterboxing for fixed-shape models.
+    # Preserve source dimensions so the backend can maintain aspect ratio.
+    if preserve_aspect and mode == "resize":
+        return [(0, 0, 1.0, 1.0, frame)]
 
     work_frame = frame
     cap_scale_x = 1.0
@@ -1412,13 +1418,51 @@ def inference_process(
                         minimum_matching_threshold=minimum_iou_threshold,
                         minimum_consecutive_frames=minimum_consecutive_frames,
                     )
+                    self._debug_updates = 0
 
                 def update(self, detections: sv.Detections) -> sv.Detections:
+                    self._debug_updates += 1
+
+                    input_count = len(detections)
+                    input_conf = (
+                        np.asarray(detections.confidence).round(3).tolist()
+                        if detections.confidence is not None else []
+                    )
+                    input_boxes = (
+                        np.asarray(detections.xyxy).round(1).tolist()
+                        if input_count else []
+                    )
+
                     if hasattr(self._tracker, "update_with_detections"):
-                        return self._tracker.update_with_detections(detections)
-                    return self._tracker.update(detections)
+                        result = self._tracker.update_with_detections(detections)
+                    else:
+                        result = self._tracker.update(detections)
+
+                    output_count = len(result)
+                    output_ids = (
+                        np.asarray(result.tracker_id).tolist()
+                        if getattr(result, "tracker_id", None) is not None else []
+                    )
+
+                    # Log the first 30 updates, then only updates containing detections.
+                    if self._debug_updates <= 30 or input_count > 0 or output_count > 0:
+                        LOG.info(
+                            "[BYTETRACK DEBUG] update=%d input=%d conf=%s "
+                            "boxes=%s output=%d tracker_ids=%s",
+                            self._debug_updates,
+                            input_count,
+                            input_conf,
+                            input_boxes,
+                            output_count,
+                            output_ids,
+                        )
+
+                    return result
 
             _ByteTrackTracker = _SvByteTrackAdapter
+
+
+
 
         backend_choice = str(det_cfg.get("backend", "auto")).lower()
         default_tile_size = int(det_cfg.get("tile_size", 640))
@@ -1565,6 +1609,7 @@ def inference_process(
                 tile_overlap=tile_overlap,
                 auto_max=auto_max,
                 target_sz=effective_target_sz,
+                preserve_aspect=_is_fixed_shape_backend,
             )
             prepare_ms = (time.perf_counter() - stage_started) * 1000.0
 
@@ -1574,7 +1619,43 @@ def inference_process(
                 # BIPOD_RKNN_FIXED_SHAPE_PATCH_V1: rknnlite / RKNN often require C-contiguous uint8; tile views are not.
                 if not batch_img.flags["C_CONTIGUOUS"]:
                     batch_img = np.ascontiguousarray(batch_img)
+                # Temporary one-shot cam_10 input capture.
+                if name == 'cam_10' and not getattr(inference_process, '_cam10_input_saved', False):
+                    inference_process._cam10_input_saved = True
+                    try:
+                        _debug_path = '/tmp/bipod_rknn_cam10_input.jpg'
+                        _debug_ok = cv2.imwrite(_debug_path, batch_img)
+                        LOG.info(
+                            '[RKNN INPUT CAPTURE] saved=%s path=%s shape=%s dtype=%s '
+                            'strides=%s contiguous=%s min=%s max=%s mean=%.2f',
+                            _debug_ok, _debug_path, batch_img.shape, batch_img.dtype,
+                            batch_img.strides, batch_img.flags['C_CONTIGUOUS'],
+                            int(batch_img.min()) if batch_img.size else None,
+                            int(batch_img.max()) if batch_img.size else None,
+                            float(batch_img.mean()) if batch_img.size else 0.0,
+                        )
+                    except Exception:
+                        LOG.exception('[RKNN INPUT CAPTURE] Failed')
                 tile_det = detector.predict_bgr(batch_img, conf_thresh)
+
+                # Temporary RKNN pipeline diagnostic: backend output.
+                if name == "cam_10":
+                    print(
+                        f"[RKNN PIPELINE] {name} seq={sequence} "
+                        f"input={batch_img.shape} "
+                        f"conf={conf_thresh:.2f} "
+                        f"detections={len(tile_det) if tile_det is not None else 'None'}",
+                        flush=True,
+                    )
+
+                    if tile_det is not None and len(tile_det):
+                        print(
+                            "[RKNN PIPELINE] classes=",
+                            getattr(tile_det, "class_id", None),
+                            "confidence=",
+                            getattr(tile_det, "confidence", None),
+                            flush=True,
+                        )
                 backend_ms += (time.perf_counter() - backend_started) * 1000.0
                 if tile_det is None or len(tile_det) == 0:
                     continue
@@ -1680,8 +1761,22 @@ def inference_process(
                 )
             policy_ms = (time.perf_counter() - stage_started) * 1000.0
 
+            # Temporary RKNN pipeline diagnostic: after class policy.
+            if name == "cam_10":
+                print(
+                    f"[RKNN PIPELINE] post-policy={len(det)}",
+                    flush=True,
+                )
+
             stage_started = time.perf_counter()
             tracked = trackers[name].update(det)
+
+            # Temporary RKNN pipeline diagnostic: tracker output.
+            if name == "cam_10":
+                print(
+                    f"[RKNN PIPELINE] tracked={len(tracked)}",
+                    flush=True,
+                )
             tracks_out: list[tuple[int, str]] = []
             trigger_classes_set: set[str] = set()
             trigger_count = 0
@@ -1736,6 +1831,14 @@ def inference_process(
                     )
 
             trigger_classes = sorted(trigger_classes_set)
+
+            # Temporary RKNN pipeline diagnostic: event triggers.
+            if name == "cam_10":
+                print(
+                    f"[RKNN PIPELINE] triggers={trigger_classes} "
+                    f"count={trigger_count}",
+                    flush=True,
+                )
             tracking_ms = (time.perf_counter() - stage_started) * 1000.0
             total_ms = (time.perf_counter() - frame_started) * 1000.0
             done_at = time.monotonic()
