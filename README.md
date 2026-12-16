@@ -5,6 +5,8 @@
 **AI-Powered Computer Vision Tools for Images, Video, and Live Cameras**
 
 > **Help humans spend less time watching footage and more time reviewing events.**
+>
+> This is currently experimental software.
 
 
 # "This helps you find events in images, live video, camera recordings, as they happened without manually reviewing everything."
