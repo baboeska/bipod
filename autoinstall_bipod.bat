@@ -1,7 +1,8 @@
 @echo off
-setlocal
+setlocal EnableExtensions
 
 title Bipod Auto Installer
+cd /d "%~dp0"
 
 echo.
 echo =================================================
@@ -10,112 +11,107 @@ echo =================================================
 echo.
 
 REM -------------------------------------------------
-REM Verify installer files exist
+REM Verify installer and launcher files exist
 REM -------------------------------------------------
-
-if not exist "install-bipod-rtx.bat" (
-    echo ERROR: install-bipod-rtx.bat not found.
-    pause
-    exit /b 1
-)
-
-if not exist "install-bipod-ov.bat" (
-    echo ERROR: install-bipod-ov.bat not found.
-    pause
-    exit /b 1
+for %%F in ("install-bipod-rtx.bat" "install-bipod-ov.bat" "install-bipod-vulkan.bat" "bipod.bat") do (
+    if not exist "%%~F" (
+        echo ERROR: %%~F not found in "%~dp0".
+        pause
+        exit /b 1
+    )
 )
 
 REM -------------------------------------------------
-REM Detect NVIDIA GPU
+REM Parse optional CLI flags: rtx | ov | vulkan | --no-launch
 REM -------------------------------------------------
+set "CHOICE="
+set "NO_LAUNCH=0"
 
+:PARSE_ARGS
+if "%~1"=="" goto ARGS_DONE
+if /i "%~1"=="rtx"         set "CHOICE=rtx"
+if /i "%~1"=="ov"          set "CHOICE=ov"
+if /i "%~1"=="openvino"    set "CHOICE=ov"
+if /i "%~1"=="vulkan"      set "CHOICE=vulkan"
+if /i "%~1"=="ncnn"        set "CHOICE=vulkan"
+if /i "%~1"=="--no-launch" set "NO_LAUNCH=1"
+shift
+goto PARSE_ARGS
+
+:ARGS_DONE
+if defined CHOICE goto DISPATCH
+
+REM -------------------------------------------------
+REM Auto-detect GPU and offer Vulkan override
+REM -------------------------------------------------
 echo Checking for NVIDIA GPU...
-
 nvidia-smi -L >nul 2>&1
-
-if errorlevel 1 (
+if not errorlevel 1 (
     echo.
-    echo No NVIDIA GPU detected.
-    echo.
-    echo Selecting:
-    echo   OpenVINO + YOLO26s
-    echo.
-    set "BACKEND_VENV=bipod-ov-env"
-    goto INSTALL_OV
-)
-
-echo.
-echo NVIDIA GPU detected:
-for /f "delims=" %%G in ('nvidia-smi -L 2^>nul') do echo   %%G
-
-echo.
-echo Selecting:
-echo   RF-DETR Large + TensorRT
-echo.
-set "BACKEND_VENV=bipod-rtx-env"
-
-goto INSTALL_RTX
-
-:INSTALL_RTX
-
-echo Launching install-bipod-rtx.bat...
-echo.
-
-call install-bipod-rtx.bat
-
-if errorlevel 1 (
-    echo.
-    echo RTX installation failed.
-    pause
-    exit /b 1
-)
-
-goto SUCCESS
-
-:INSTALL_OV
-
-echo Launching install-bipod-ov.bat...
-echo.
-
-call install-bipod-ov.bat
-
-if errorlevel 1 (
-    echo.
-    echo OpenVINO installation failed.
-    pause
-    exit /b 1
-)
-
-goto SUCCESS
-
-:SUCCESS
-
-REM -------------------------------------------------
-REM Generate start-bipod.bat launcher
-REM -------------------------------------------------
-
-echo.
-echo Generating start-bipod.bat for %BACKEND_VENV%...
-
-REM Back up any existing launcher with a timestamp
-if exist start-bipod.bat (
-    for /f %%I in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd_HHmmss"') do set "STAMP=%%I"
-    echo Backing up existing start-bipod.bat to start-bipod.bat.!STAMP!.bak
-    move /y start-bipod.bat "start-bipod.bat.!STAMP!.bak" >nul
-)
-
-(
-echo @echo off
-echo cd /d "%%~dp0"
-echo start "Bipod Live" cmd /k "call %BACKEND_VENV%\Scripts\activate ^&^& python bipod-live.py"
-echo timeout /t 3 ^>nul
-echo start "Bipod Server" cmd /k "call %BACKEND_VENV%\Scripts\activate ^&^& python bipod-server.py"
-) > start-bipod.bat
-
-if exist start-bipod.bat (
-    echo start-bipod.bat created.
+    echo NVIDIA GPU detected:
+    for /f "delims=" %%G in ('nvidia-smi -L 2^>nul') do echo   %%G
+    set "DEFAULT_CHOICE=1"
 ) else (
-    echo WARNING: could not create start-bipod.bat. Check folder permissions.
+    echo.
+    echo No NVIDIA GPU detected. Defaulting to OpenVINO.
+    set "DEFAULT_CHOICE=2"
+)
+
+echo.
+echo Select backend to install:
+echo   [1] RTX    - RF-DETR Large + TensorRT  (install-bipod-rtx.bat    -^> bipod-rtx-env)
+echo   [2] OV     - YOLO26s + OpenVINO        (install-bipod-ov.bat     -^> bipod-ov-env)
+echo   [3] Vulkan - YOLO26s + NCNN            (install-bipod-vulkan.bat -^> bipod-vulkan-env)
+echo.
+
+choice /c 123 /n /t 10 /d %DEFAULT_CHOICE% /m "Choose [1-3] (auto-selecting %DEFAULT_CHOICE% in 10s): "
+if errorlevel 3 (
+    set "CHOICE=vulkan"
+) else if errorlevel 2 (
+    set "CHOICE=ov"
+) else (
+    set "CHOICE=rtx"
+)
+
+:DISPATCH
+if /i "%CHOICE%"=="rtx" (
+    set "INSTALLER=install-bipod-rtx.bat"
+    set "BACKEND_VENV=bipod-rtx-env"
+    set "LABEL=RF-DETR Large + TensorRT"
+) else if /i "%CHOICE%"=="ov" (
+    set "INSTALLER=install-bipod-ov.bat"
+    set "BACKEND_VENV=bipod-ov-env"
+    set "LABEL=YOLO26s + OpenVINO"
+) else if /i "%CHOICE%"=="vulkan" (
+    set "INSTALLER=install-bipod-vulkan.bat"
+    set "BACKEND_VENV=bipod-vulkan-env"
+    set "LABEL=YOLO26s + NCNN (Vulkan)"
+) else (
+    echo ERROR: Unknown backend "%CHOICE%".
+    pause
+    exit /b 1
+)
+
+echo.
+echo Selected: %LABEL%
+echo Launching %INSTALLER%...
+echo.
+
+call "%INSTALLER%"
+if errorlevel 1 (
+    echo.
+    echo ERROR: %LABEL% installation failed.
+    pause
+    exit /b 1
+)
+
+REM -------------------------------------------------
+REM Ensure tzdata is installed for Pacific/Auckland on Windows
+REM -------------------------------------------------
+if exist "%BACKEND_VENV%\Scripts\python.exe" (
+    echo.
+    echo Ensuring tzdata is installed in %BACKEND_VENV%...
+    "%BACKEND_VENV%\Scripts\python.exe" -m pip install --quiet tzdata
 )
 
 echo.
@@ -123,11 +119,16 @@ echo =================================================
 echo        BIPOD INSTALLATION COMPLETE
 echo =================================================
 echo.
-echo Double-click start-bipod.bat to launch the live recorder and web server.
-echo Or run it directly:  start-bipod.bat
-echo.
-echo You may now close this window.
+echo Installed venv : %BACKEND_VENV%
+echo Launcher       : bipod.bat
 echo.
 
-pause
-exit /b 0
+if "%NO_LAUNCH%"=="1" (
+    echo Skipping auto-launch (--no-launch set). Run bipod.bat when ready.
+    exit /b 0
+)
+
+echo Starting bipod.bat...
+echo.
+call "%~dp0bipod.bat"
+exit /b %errorlevel%
