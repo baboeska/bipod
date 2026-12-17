@@ -3319,7 +3319,7 @@ class Supervisor:
 
         self.frame_queues: dict[str, mp.Queue] = {}
         self.infer_input_queues: dict[str, mp.Queue] = {}
-        self.status_queue: mp.Queue = ctx.Queue(maxsize=64)
+        self.status_queues: dict[str, mp.Queue] = {}
         self.result_queue: mp.Queue = ctx.Queue(maxsize=256)
         self.cam_procs: dict[str, mp.Process] = {}
         self.cam_stops: dict[str, Any] = {}
@@ -3411,14 +3411,21 @@ class Supervisor:
     def _start_camera(self, name: str) -> None:
         source = self.cfg["cameras"][name]["source"]
         stop_ev = self.ctx.Event()
+        # Per-worker status queue: a force-killed worker can leave a partial
+        # message in its queue's pipe. get_nowait() then blocks in _recv
+        # waiting for the rest of the message. Never reuse a queue across
+        # a worker restart.
+        status_q = self.ctx.Queue(maxsize=64)
         proc = self.ctx.Process(
             target=camera_process,
-            args=(name, source, self.cfg, self.cam_generations[name], stop_ev, self.frame_queues[name], self.status_queue),
+            args=(name, source, self.cfg, self.cam_generations[name], stop_ev,
+                  self.frame_queues[name], status_q),
             name=f"cam-{safe_name(name)}",
         )
         proc.start()
         self.cam_procs[name] = proc
         self.cam_stops[name] = stop_ev
+        self.status_queues[name] = status_q
         self.cam_state[name] = "starting"
         self.cam_last_packet_at[name] = time.monotonic()
         LOG.info("Started camera worker %s (pid=%s)", name, proc.pid)
@@ -3426,8 +3433,11 @@ class Supervisor:
     def _stop_camera(self, name: str, reason: str, force: bool = False) -> None:
         proc = self.cam_procs.pop(name, None)
         stop_ev = self.cam_stops.pop(name, None)
+        status_q = self.status_queues.pop(name, None)
         if proc is not None:
             terminate_process(proc, stop_ev, grace_sec=2.0, force_immediately=force)
+        if status_q is not None:
+            close_mp_queue(status_q, timeout_sec=0.5)
         self.recorders[name].close(reason=reason)
         self.cam_state[name] = "stopped"
         self.cam_last_packet_at.pop(name, None)
@@ -3438,17 +3448,11 @@ class Supervisor:
         model_path = str(resolve_path(det["model"]))
         device = det.get("device")
         stop_ev = self.ctx.Event()
-        while True:
-            try:
-                self.result_queue.get_nowait()
-            except (queue.Empty, ValueError, OSError):
-                break
-        for q_in in self.infer_input_queues.values():
-            while True:
-                try:
-                    q_in.get_nowait()
-                except (queue.Empty, ValueError, OSError):
-                    break
+        # Fresh result_queue per inference generation. The inference
+        # process is the only writer; a force-kill mid-put can leave a
+        # partial message that makes get_nowait() block in _recv forever.
+        result_q = self.ctx.Queue(maxsize=256)
+        self.result_queue = result_q
         proc = self.ctx.Process(
             target=inference_process,
             args=(
@@ -3458,7 +3462,7 @@ class Supervisor:
                 track,
                 self.cam_overrides,
                 self.infer_input_queues,
-                self.result_queue,
+                result_q,
                 stop_ev,
             ),
             name="inference",
@@ -3484,72 +3488,60 @@ class Supervisor:
         LOG.warning("Restarting inference process (%s); attempt #%d in %.1fs", reason, self.infer_restarts, backoff)
         old_proc = self.infer_proc
         old_stop = self.infer_stop
+        old_result_q = self.result_queue
         self.infer_proc = None
         self.infer_stop = None
+        self.result_queue = None
         self.infer_ready = False
         self.infer_pending_since.clear()
         terminate_process(old_proc, old_stop, grace_sec=1.0, force_immediately=True)
+        if old_result_q is not None:
+            close_mp_queue(old_result_q, timeout_sec=0.5)
 
     def _drain_queues(self) -> None:
-        while True:
-            try:
-                name, gen, state, detail = self.status_queue.get_nowait()
-            except (queue.Empty, ValueError, OSError):
-                break
-            prev_gen = self.cam_generations.get(name, 0)
-            if gen > prev_gen:
-                self.cam_generations[name] = gen
-                self.recorders[name].close(reason=f"stream generation {gen}")
-                self.infer_pending_since = {
-                    k: v for k, v in self.infer_pending_since.items() if k[0] != name
-                }
-                q_in = self.infer_input_queues.get(name)
-                if q_in is not None:
-                    while True:
-                        try:
-                            q_in.get_nowait()
-                        except (queue.Empty, ValueError, OSError):
-                            break
-            self.cam_state[name] = state
-            self.cam_detail[name] = detail
-            if state == "connected":
-                self.cam_restarts[name] = 0
-                self.cam_last_packet_at[name] = time.monotonic()
-            LOG.info("Camera %s -> %s %s", name, state, f"({detail})" if detail else "")
+        for _qname, sq in list(self.status_queues.items()):
+            while True:
+                try:
+                    name, gen, state, detail = sq.get_nowait()
+                except (queue.Empty, ValueError, OSError):
+                    break
+                self._handle_status_message(name, gen, state, detail)
 
-        while True:
-            try:
-                item = self.result_queue.get_nowait()
-            except (queue.Empty, ValueError, OSError):
-                break
-            if not item or len(item) < 2:
-                continue
-            if item[0] == READY_SENTINEL:
-                if not self.infer_ready:
-                    LOG.info("Inference backend ready")
-                self.infer_ready = True
-                self.infer_last_activity = time.monotonic()
-                sd_notify("READY=1")
-                continue
-            if item[0] == HEARTBEAT_SENTINEL:
-                self.infer_last_activity = time.monotonic()
-                continue
-            if len(item) < 8:
-                continue
 
-            name, gen, seq, result_time, trigger_classes, trigger_count, tracks, max_conf = item[:8]
-            self.infer_last_activity = time.monotonic()
-            self.infer_pending_since.pop((name, gen), None)
-            current_gen = self.cam_generations.get(name, 0)
-            if gen == current_gen:
-                self.ledger.update(
-                    camera=name,
-                    session=self.current_session(),
-                    tracks=tracks,
-                    now_mono=result_time,
-                    trigger_classes=trigger_classes,
-                )
-            self.recorders[name].note_inference(gen, current_gen, item)
+        if self.result_queue is not None:
+            while True:
+                try:
+                    item = self.result_queue.get_nowait()
+                except (queue.Empty, ValueError, OSError):
+                    break
+                if not item or len(item) < 2:
+                    continue
+                if item[0] == READY_SENTINEL:
+                    if not self.infer_ready:
+                        LOG.info("Inference backend ready")
+                    self.infer_ready = True
+                    self.infer_last_activity = time.monotonic()
+                    sd_notify("READY=1")
+                    continue
+                if item[0] == HEARTBEAT_SENTINEL:
+                    self.infer_last_activity = time.monotonic()
+                    continue
+                if len(item) < 8:
+                    continue
+
+                name, gen, seq, result_time, trigger_classes, trigger_count, tracks, max_conf = item[:8]
+                self.infer_last_activity = time.monotonic()
+                self.infer_pending_since.pop((name, gen), None)
+                current_gen = self.cam_generations.get(name, 0)
+                if gen == current_gen:
+                    self.ledger.update(
+                        camera=name,
+                        session=self.current_session(),
+                        tracks=tracks,
+                        now_mono=result_time,
+                        trigger_classes=trigger_classes,
+                    )
+                self.recorders[name].note_inference(gen, current_gen, item)
 
         det_cfg = self.cfg.get("detection", {})
         default_interval = float(det_cfg.get("interval", 1.0))
@@ -3592,6 +3584,28 @@ class Supervisor:
                 if q_in is not None:
                     put_latest(q_in, (name, gen, seq, ts, frame))
                     self.infer_pending_since[(name, gen)] = time.monotonic()
+
+    def _handle_status_message(self, name: str, gen: int, state: str, detail: str) -> None:
+        prev_gen = self.cam_generations.get(name, 0)
+        if gen > prev_gen:
+            self.cam_generations[name] = gen
+            self.recorders[name].close(reason=f"stream generation {gen}")
+            self.infer_pending_since = {
+                k: v for k, v in self.infer_pending_since.items() if k[0] != name
+            }
+            q_in = self.infer_input_queues.get(name)
+            if q_in is not None:
+                while True:
+                    try:
+                        q_in.get_nowait()
+                    except (queue.Empty, ValueError, OSError):
+                        break
+        self.cam_state[name] = state
+        self.cam_detail[name] = detail
+        if state == "connected":
+            self.cam_restarts[name] = 0
+            self.cam_last_packet_at[name] = time.monotonic()
+        LOG.info("Camera %s -> %s %s", name, state, f"({detail})" if detail else "")
 
     def _monitor_health(self) -> None:
         now = time.monotonic()
@@ -3687,6 +3701,7 @@ class Supervisor:
         try:
             while not self.stop_event.is_set():
                 self._drain_queues()
+                sd_notify("WATCHDOG=1")
                 self._monitor_health()
                 self.ledger.expire()
                 now = time.monotonic()
@@ -3725,8 +3740,15 @@ class Supervisor:
         self.storage.cleanup_once()
         self.storage.close()
 
-        for q in (*self.frame_queues.values(), *self.infer_input_queues.values(), self.status_queue, self.result_queue):
-            close_mp_queue(q, timeout_sec=0.5)
+        for q in (
+            *self.frame_queues.values(),
+            *self.infer_input_queues.values(),
+            *self.status_queues.values(),
+            self.result_queue,
+        ):
+            if q is not None:
+                close_mp_queue(q, timeout_sec=0.5)
+        self.status_queues.clear()
         LOG.info("Bipod Live stopped cleanly")
 
 
@@ -3739,6 +3761,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     faulthandler.enable(all_threads=True)
+    # Periodic all-thread stack dump to stderr (journald) so a hang
+    # leaves a traceback even without py-spy attached.
+    faulthandler.dump_traceback_later(30, repeat=True)
+    # Periodic all-thread stack dump to stderr (journald) so a hang
+    # leaves a traceback even without py-spy attached.
+    faulthandler.dump_traceback_later(30, repeat=True)
     args = parse_args(argv)
     cfg_path = resolve_path(args.config)
     cfg = load_config(cfg_path)
