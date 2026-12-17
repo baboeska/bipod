@@ -2,7 +2,9 @@
 setlocal EnableExtensions
 
 title Bipod Auto Installer
-cd /d "%~dp0"
+set "ROOT_DIR=%~dp0"
+set "SELF_FILE=%~f0"
+cd /d "%ROOT_DIR%"
 
 echo.
 echo =================================================
@@ -14,18 +16,19 @@ REM -------------------------------------------------
 REM Verify installer and launcher files exist
 REM -------------------------------------------------
 for %%F in ("install-bipod-rtx.bat" "install-bipod-ov.bat" "install-bipod-vulkan.bat" "bipod.bat") do (
-    if not exist "%%~F" (
-        echo ERROR: %%~F not found in "%~dp0".
+    if not exist "%ROOT_DIR%%%~F" (
+        echo ERROR: %%~F not found in "%ROOT_DIR%".
         pause
         exit /b 1
     )
 )
 
 REM -------------------------------------------------
-REM Parse optional CLI flags: rtx | ov | vulkan | --no-launch
+REM Parse optional CLI flags: rtx | ov | vulkan | --no-launch | --reinstall
 REM -------------------------------------------------
 set "CHOICE="
 set "NO_LAUNCH=0"
+set "REINSTALL=0"
 
 :PARSE_ARGS
 if "%~1"=="" goto ARGS_DONE
@@ -35,6 +38,7 @@ if /i "%~1"=="openvino"    set "CHOICE=ov"
 if /i "%~1"=="vulkan"      set "CHOICE=vulkan"
 if /i "%~1"=="ncnn"        set "CHOICE=vulkan"
 if /i "%~1"=="--no-launch" set "NO_LAUNCH=1"
+if /i "%~1"=="--reinstall" set "REINSTALL=1"
 shift
 goto PARSE_ARGS
 
@@ -92,26 +96,41 @@ if /i "%CHOICE%"=="rtx" (
     exit /b 1
 )
 
-echo.
-echo Selected: %LABEL%
-echo Launching %INSTALLER%...
-echo.
-
-call "%INSTALLER%"
-if errorlevel 1 (
+set "SKIP_INSTALL=0"
+if "%REINSTALL%"=="0" if exist "%ROOT_DIR%%BACKEND_VENV%\Scripts\python.exe" (
     echo.
-    echo ERROR: %LABEL% installation failed.
-    pause
-    exit /b 1
+    echo Existing virtual environment detected: %BACKEND_VENV%
+    echo   [S] Skip reinstall and verify tzdata only [default]
+    echo   [R] Re-run %INSTALLER% over existing venv
+    choice /c SR /n /t 10 /d S /m "Choose [S/R] (skipping in 10s): "
+    if not errorlevel 2 set "SKIP_INSTALL=1"
+)
+
+if "%SKIP_INSTALL%"=="0" (
+    echo.
+    echo Selected: %LABEL%
+    echo Launching %INSTALLER%...
+    echo.
+
+    call "%ROOT_DIR%%INSTALLER%"
+    if errorlevel 1 (
+        echo.
+        echo ERROR: %LABEL% installation failed.
+        pause
+        exit /b 1
+    )
+) else (
+    echo.
+    echo Keeping existing %BACKEND_VENV%.
 )
 
 REM -------------------------------------------------
 REM Ensure tzdata is installed for Pacific/Auckland on Windows
 REM -------------------------------------------------
-if exist "%BACKEND_VENV%\Scripts\python.exe" (
+if exist "%ROOT_DIR%%BACKEND_VENV%\Scripts\python.exe" (
     echo.
     echo Ensuring tzdata is installed in %BACKEND_VENV%...
-    "%BACKEND_VENV%\Scripts\python.exe" -m pip install --quiet tzdata
+    "%ROOT_DIR%%BACKEND_VENV%\Scripts\python.exe" -m pip install --quiet tzdata
 )
 
 echo.
@@ -128,7 +147,13 @@ if "%NO_LAUNCH%"=="1" (
     exit /b 0
 )
 
+if /i "%SELF_FILE%"=="%ROOT_DIR%bipod.bat" (
+    echo WARNING: This installer is named bipod.bat; skipping self-launch to prevent a loop.
+    pause
+    exit /b 0
+)
+
 echo Starting bipod.bat...
 echo.
-call "%~dp0bipod.bat"
+"%ROOT_DIR%bipod.bat"
 exit /b %errorlevel%
