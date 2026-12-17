@@ -6,11 +6,11 @@ set -euo pipefail
 # Covers: bipod-image, bipod-video, and bipod-live
 #
 # Usage:
-#   ./install-bipod-linux.sh          -> autodetect + prompt user to confirm/choose (if interactive)
-#   ./install-bipod-linux.sh --auto   -> autodetect without prompting (defaults to ov if unsure)
-#   ./install-bipod-linux.sh --rtx    -> force RTX (TensorRT + RF-DETR + engine export)
-#   ./install-bipod-linux.sh --ov     -> force OpenVINO (YOLO26s + OpenVINO export)
-#   ./install-bipod-linux.sh --rknn   -> force RKNN (Rockchip NPU base setup, no model export)
+#   ./install_bipod.sh          -> autodetect + prompt user to confirm/choose (if interactive)
+#   ./install_bipod.sh --auto   -> autodetect without prompting (defaults to ov if unsure)
+#   ./install_bipod.sh --rtx    -> force RTX (TensorRT + RF-DETR + engine export)
+#   ./install_bipod.sh --ov     -> force OpenVINO (YOLO26s + OpenVINO export)
+#   ./install_bipod.sh --rknn   -> force RKNN (Rockchip NPU base setup, no model export)
 # =================================================
 
 MODE_FLAG="${1:-}"
@@ -131,6 +131,7 @@ install_common_apt_base() {
     python3-full \
     python3-venv \
     python3-pip \
+    tzdata \
     libgl1 \
     libglib2.0-0
 }
@@ -139,8 +140,8 @@ install_rtx_linux() {
   local venv_dir="${HOME}/bipod-rtx-env"
   local torch_version="2.5.1"
   local torchvision_version="0.20.1"
-  local cuda_url="https://download.pytorch.org/whl/cu121"
-  local model_dir="${HOME}/rfdetr_trt_model"
+  local cuda_url="https://pytorch.org"
+  local model_dir="${PWD}/rfdetr_trt_model"
 
   echo "================================================="
   echo "STARTING LINUX RTX (RF-DETR + TENSORRT) INSTALL"
@@ -155,13 +156,13 @@ install_rtx_linux() {
   source "${venv_dir}/bin/activate"
 
   python -m pip install --upgrade pip wheel
-  pip install numpy pillow tqdm opencv-python supervision av trackers mutagen PyYAML psutil flask
+  pip install numpy pillow tqdm opencv-python supervision av trackers mutagen PyYAML psutil flask tzdata
   pip install "inference-models[trt10]" "rfdetr[tensorrt]"
   pip uninstall -y torch torchvision
   pip install "torch==${torch_version}" "torchvision==${torchvision_version}" --index-url "${cuda_url}"
 
   echo "==> Verifying RTX / CUDA / NVR imports..."
-  python -c "import torch, rfdetr, cv2, PIL, supervision, av, trackers, yaml, psutil; print('Torch:', torch.__version__, 'CUDA:', torch.cuda.is_available()); assert torch.cuda.is_available(), 'CUDA not available'"
+  python -c "import torch, rfdetr, cv2, PIL, supervision, av, trackers, yaml, psutil, flask; from zoneinfo import ZoneInfo; ZoneInfo('Pacific/Auckland'); print('Torch:', torch.__version__, 'CUDA:', torch.cuda.is_available()); assert torch.cuda.is_available(), 'CUDA not available'"
 
   echo "==> Downloading and exporting RF-DETR TensorRT engine to ${model_dir}..."
   mkdir -p "${model_dir}"
@@ -191,10 +192,10 @@ install_ov_linux() {
   source "${venv_dir}/bin/activate"
 
   python -m pip install --upgrade pip wheel
-  pip install ultralytics openvino numpy pillow tqdm opencv-python supervision av trackers mutagen PyYAML psutil flask
+  pip install ultralytics openvino numpy pillow tqdm opencv-python supervision av trackers mutagen PyYAML psutil flask tzdata
 
   echo "==> Verifying OpenVINO / Ultralytics / NVR imports..."
-  python -c "import openvino as ov, ultralytics, cv2, PIL, supervision, av, trackers, yaml, psutil; print('OpenVINO:', ov.__version__, 'Ultralytics:', ultralytics.__version__)"
+  python -c "import openvino as ov, ultralytics, cv2, PIL, supervision, av, trackers, yaml, psutil, flask; from zoneinfo import ZoneInfo; ZoneInfo('Pacific/Auckland'); print('OpenVINO:', ov.__version__, 'Ultralytics:', ultralytics.__version__)"
 
   echo "==> Downloading and converting YOLO26s to OpenVINO format in ${work_dir}..."
   cd "${work_dir}"
@@ -224,7 +225,7 @@ install_rknn_linux() {
   source "${venv_dir}/bin/activate"
 
   python -m pip install --upgrade pip wheel
-  pip install numpy pillow tqdm opencv-python supervision av trackers mutagen PyYAML psutil flask
+  pip install numpy pillow tqdm opencv-python supervision av trackers mutagen PyYAML psutil flask tzdata
 
   # Install rknn-toolkit-lite2 if available in the active Python index; otherwise remind user.
   if ! pip install rknn-toolkit-lite2; then
@@ -233,7 +234,16 @@ install_rknn_linux() {
   fi
 
   echo "==> Verifying NVR base imports..."
-  python -c "import cv2, PIL, supervision, av, trackers, yaml, psutil, numpy; print('RKNN base NVR imports OK')"
+  python -c "import cv2, PIL, supervision, av, trackers, yaml, psutil, numpy, flask; from zoneinfo import ZoneInfo; ZoneInfo('Pacific/Auckland'); print('RKNN base NVR imports OK')"
+
+  if compgen -G "/dev/rknpu*" >/dev/null 2>&1; then
+    local npu_group
+    npu_group="$(stat -c '%G' /dev/rknpu* | head -n 1)"
+    if [[ -n "${npu_group}" && "${npu_group}" != "root" ]] && ! id -nG "${USER}" | tr ' ' '\n' | grep -qx "${npu_group}"; then
+      echo "NOTE: Add ${USER} to group '${npu_group}' for non-root NPU access:"
+      echo "      sudo usermod -aG ${npu_group} ${USER}  (then log out and back in)"
+    fi
+  fi
 
   echo ""
   echo "================================================="
