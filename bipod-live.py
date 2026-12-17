@@ -1427,7 +1427,6 @@ def inference_process(
 ) -> None:
     """Single killable inference process sharing one backend detector across all cameras."""
     _ignore_worker_sigint()
-    _isolate_process_group()
     logging.basicConfig(
         level=getattr(logging, str(det_cfg.get("log_level", "INFO")).upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(processName)s %(message)s",
@@ -3794,9 +3793,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     faulthandler.enable(all_threads=True)
-    # Periodic all-thread stack dump to stderr (journald) so a hang
-    # leaves a traceback even without py-spy attached.
-    faulthandler.dump_traceback_later(300, repeat=True)
     # Periodic all-thread stack dump to stderr (journald) so a hang
     # leaves a traceback even without py-spy attached.
     faulthandler.dump_traceback_later(300, repeat=True)
