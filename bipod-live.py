@@ -1427,6 +1427,7 @@ def inference_process(
 ) -> None:
     """Single killable inference process sharing one backend detector across all cameras."""
     _ignore_worker_sigint()
+    _isolate_process_group()
     logging.basicConfig(
         level=getattr(logging, str(det_cfg.get("log_level", "INFO")).upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(processName)s %(message)s",
