@@ -43,7 +43,7 @@ echo STEP 2: Installing dependencies...
 python -m pip install --upgrade pip
 if errorlevel 1 ( echo ERROR: pip upgrade failed. & pause & exit /b 1 )
 
-pip install opencv-python ultralytics openvino supervision av trackers mutagen pyyaml psutil flask numpy pillow tqdm
+pip install opencv-python ultralytics openvino "supervision<0.26" av trackers mutagen pyyaml psutil flask numpy pillow tqdm
 if errorlevel 1 ( echo ERROR: dependency install failed. & pause & exit /b 1 )
 
 REM -------------------------------------------------
