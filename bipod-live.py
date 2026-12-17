@@ -3795,10 +3795,10 @@ def main(argv: list[str] | None = None) -> int:
     faulthandler.enable(all_threads=True)
     # Periodic all-thread stack dump to stderr (journald) so a hang
     # leaves a traceback even without py-spy attached.
-    faulthandler.dump_traceback_later(30, repeat=True)
+    faulthandler.dump_traceback_later(300, repeat=True)
     # Periodic all-thread stack dump to stderr (journald) so a hang
     # leaves a traceback even without py-spy attached.
-    faulthandler.dump_traceback_later(30, repeat=True)
+    faulthandler.dump_traceback_later(300, repeat=True)
     args = parse_args(argv)
     cfg_path = resolve_path(args.config)
     cfg = load_config(cfg_path)
