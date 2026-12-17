@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR" || exit 1
+
+LOG_DIR="${SCRIPT_DIR}/logs"
+mkdir -p "$LOG_DIR"
+
+CONFIG_FILE="${SCRIPT_DIR}/config.yaml"
+EXPLICIT_VENV=""
+BACKEND="auto"
+MODEL_PATH=""
+TZ_SETTING="Pacific/Auckland"
+
+if [[ -f "$CONFIG_FILE" ]]; then
+  SECTION=""
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    [[ "$raw_line" =~ ^[[:space:]]*(#|$) ]] && continue
+    if [[ "$raw_line" =~ ^([A-Za-z0-9_-]+):[[:space:]]*(#.*)?$ ]]; then
+      SECTION="${BASH_REMATCH[1],,}"
+      continue
+    fi
+    if [[ "$raw_line" =~ ^[[:space:]]*(venv|virtual_env|venv_path):[[:space:]]*(.+)$ ]]; then
+      val="${BASH_REMATCH[2]%%#*}"
+      val="${val%"${val##*[![:space:]]}"}"
+      val="${val#\"}" ; val="${val%\"}"
+      val="${val#\'}" ; val="${val%\'}"
+      [[ -n "$val" ]] && EXPLICIT_VENV="$val"
+    elif [[ "$raw_line" =~ ^[[:space:]]*timezone:[[:space:]]*(.+)$ ]]; then
+      val="${BASH_REMATCH[1]%%#*}"
+      val="${val%"${val##*[![:space:]]}"}"
+      val="${val#\"}" ; val="${val%\"}"
+      val="${val#\'}" ; val="${val%\'}"
+      [[ -n "$val" ]] && TZ_SETTING="$val"
+    elif [[ "$SECTION" == "detection" && "$raw_line" =~ ^[[:space:]]{2}backend:[[:space:]]*(.+)$ ]]; then
+      val="${BASH_REMATCH[1]%%#*}"
+      val="${val%"${val##*[![:space:]]}"}"
+      val="${val#\"}" ; val="${val%\"}"
+      val="${val#\'}" ; val="${val%\'}"
+      [[ -n "$val" ]] && BACKEND="${val,,}"
+    elif [[ "$SECTION" == "detection" && "$raw_line" =~ ^[[:space:]]{2}model:[[:space:]]*(.+)$ ]]; then
+      val="${BASH_REMATCH[1]%%#*}"
+      val="${val%"${val##*[![:space:]]}"}"
+      val="${val#\"}" ; val="${val%\"}"
+      val="${val#\'}" ; val="${val%\'}"
+      [[ -n "$val" ]] && MODEL_PATH="${val,,}"
+    fi
+  done < "$CONFIG_FILE"
+fi
+
+map_backend_to_venv() {
+  local b="$1" m="$2"
+  case "$b" in
+    rknn|npu|rockchip)              echo "bipod-rknn-env" ; return ;;
+    rtx|trt|tensorrt|rfdetr|cuda)   echo "bipod-rtx-env"  ; return ;;
+    ov|openvino)                    echo "bipod-ov-env"   ; return ;;
+  esac
+  if [[ "$m" == *".rknn"* ]]; then
+    echo "bipod-rknn-env"
+  elif [[ "$m" == *".trt"* || "$m" == *"rfdetr"* ]]; then
+    echo "bipod-rtx-env"
+  elif [[ "$m" == *"openvino"* ]]; then
+    echo "bipod-ov-env"
+  fi
+}
+
+CANDIDATES=()
+[[ -n "$EXPLICIT_VENV" ]] && CANDIDATES+=("$EXPLICIT_VENV")
+MAPPED="$(map_backend_to_venv "$BACKEND" "$MODEL_PATH")"
+[[ -n "$MAPPED" ]] && CANDIDATES+=("$MAPPED")
+for fb in bipod-rknn-env bipod-ov-env bipod-rtx-env; do
+  CANDIDATES+=("$fb")
+done
+
+PYTHON_BIN=""
+VENV_DIR=""
+for cand in "${CANDIDATES[@]}"; do
+  if [[ "$cand" = /* ]]; then
+    SEARCH_PATHS=("$cand")
+  else
+    SEARCH_PATHS=("${SCRIPT_DIR}/${cand}" "${HOME}/${cand}")
+  fi
+  for p in "${SEARCH_PATHS[@]}"; do
+    if [[ -x "$p" && "$p" == *python* ]]; then
+      PYTHON_BIN="$p"
+      VENV_DIR="$(dirname "$(dirname "$p")")"
+      break 2
+    elif [[ -x "${p}/bin/python" ]]; then
+      PYTHON_BIN="${p}/bin/python"
+      VENV_DIR="$p"
+      break 2
+    fi
+  done
+done
+
+if [[ -z "$PYTHON_BIN" ]]; then
+  echo "[INIT] ERROR: No valid venv found. Checked: ${CANDIDATES[*]}" >&2
+  exit 1
+fi
+
+export VIRTUAL_ENV="$VENV_DIR"
+export PATH="${VENV_DIR}/bin:${PATH}"
+export TZ="$TZ_SETTING"
+export PYTHONUNBUFFERED=1
+
+echo "[INIT] backend=${BACKEND} | venv=${VENV_DIR} | TZ=${TZ_SETTING}"
+
+STOPPING=0
+LIVE_LOOP_PID=""
+SERVER_LOOP_PID=""
+
+run_worker() {
+  local tag="$1"
+  local script_name="$2"
+  local log_file="$3"
+  local delay_sec="$4"
+  local use_high_prio="$5"
+
+  while [[ "$STOPPING" -eq 0 ]]; do
+    local ts
+    ts="$(date '+%Y-%m-%d %H:%M:%S')"
+    echo "[${ts}] Starting ${script_name}..." | tee -a "$log_file" | sed -u "s/^/[${tag}] /"
+
+    local cmd=("$PYTHON_BIN" -u "${SCRIPT_DIR}/${script_name}")
+    if [[ "$use_high_prio" -eq 1 ]] && nice -n -5 true 2>/dev/null; then
+      cmd=(nice -n -5 "${cmd[@]}")
+    fi
+
+    "${cmd[@]}" 2>&1 | tee -a "$log_file" | sed -u "s/^/[${tag}] /"
+    local rc="${PIPESTATUS[0]}"
+
+    [[ "$STOPPING" -eq 1 ]] && break
+
+    ts="$(date '+%Y-%m-%d %H:%M:%S')"
+    echo "[${ts}] Exited with code ${rc}. Restarting in ${delay_sec}s..." | tee -a "$log_file" | sed -u "s/^/[${tag}] /"
+    sleep "$delay_sec" &
+    wait $! 2>/dev/null || true
+  done
+}
+
+cleanup() {
+  [[ "$STOPPING" -eq 1 ]] && return
+  STOPPING=1
+  echo "[INIT] Stopping Bipod..."
+  pkill -TERM -P $$ 2>/dev/null || true
+  sleep 1
+  pkill -KILL -P $$ 2>/dev/null || true
+  wait 2>/dev/null || true
+}
+trap cleanup INT TERM EXIT
+
+run_worker "SERVER" "bipod-server.py" "${LOG_DIR}/bipod-server.log" 5 0 &
+SERVER_LOOP_PID=$!
+
+sleep 2
+
+run_worker "LIVE" "bipod-live.py" "${LOG_DIR}/bipod-live.log" 2 1 &
+LIVE_LOOP_PID=$!
+
+wait "$SERVER_LOOP_PID" "$LIVE_LOOP_PID" 2>/dev/null || true
