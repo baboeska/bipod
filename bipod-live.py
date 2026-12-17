@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Bipod Live v4.25 - supervised multi-camera event recorder (unified backends).
-011517122026G
+"""Bipod Live v4.26 - supervised multi-camera event recorder (unified backends).
+
 
 Architecture:
   * One restartable capture process per camera (RTSP/HTTP/OpenCV reconnection,
@@ -39,6 +39,7 @@ from typing import Any, Callable
 
 import cv2
 import numpy as np
+import psutil
 
 try:
     import yaml
@@ -77,6 +78,46 @@ def now_iso() -> str:
 def now_iso_utc() -> str:
     """Archival UTC ISO-8601 timestamp for SQLite storage."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _format_memory_mib(value: int | None) -> str:
+    return "n/a" if value is None else f"{value / (1024**2):.0f}MiB"
+
+
+def _process_rss_bytes(pid: int | None) -> int | None:
+    if pid is None:
+        return None
+    try:
+        return int(psutil.Process(pid).memory_info().rss)
+    except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
+        return None
+
+
+def _nvidia_memory_usage() -> tuple[int, int]:
+    result = subprocess.run(
+        [
+            "nvidia-smi",
+            "--query-gpu=memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ],
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=3.0,
+    )
+    gpu_rows: list[tuple[int, int]] = []
+    for line in result.stdout.splitlines():
+        if line.strip():
+            fields = line.split(",")
+            if len(fields) != 2:
+                raise ValueError("nvidia-smi returned malformed GPU memory values")
+            gpu_rows.append((int(fields[0].strip()), int(fields[1].strip())))
+    if not gpu_rows:
+        raise ValueError("nvidia-smi returned no usable GPU memory values")
+    return (
+        sum(row[0] for row in gpu_rows) * 1024**2,
+        sum(row[1] for row in gpu_rows) * 1024**2,
+    )
 
 
 def resolve_path(value: str | Path, base: Path = SCRIPT_DIR) -> Path:
@@ -175,6 +216,17 @@ def _write_plain_jpeg_atomic(image: np.ndarray, final_path: Path, quality: int =
     except OSError:
         tmp_path.unlink(missing_ok=True)
         return False
+
+
+def _submit_jpeg(
+    image: np.ndarray,
+    final_path: Path,
+    quality: int,
+    writer: AsyncJpegWriter | None,
+) -> bool:
+    if writer is not None:
+        return writer.submit(image, final_path, quality=quality)
+    return _write_plain_jpeg_atomic(image, final_path, quality=quality)
 
 
 _DISK_USAGE_CACHE: dict[str, tuple[float, object]] = {}
@@ -343,6 +395,22 @@ def validate_config(cfg: dict[str, Any]) -> None:
             if not (v <= hi if hi_inclusive else v < hi):
                 raise ValueError(msg)
 
+    def _validate_timelapse_settings(tl_map: dict[str, Any], context: str) -> None:
+        if "interval_seconds" in tl_map:
+            _check_range(
+                tl_map["interval_seconds"],
+                f"{context}.interval_seconds must be between 2 and 86400",
+                lo=2.0,
+                hi=86400.0,
+            )
+        if "jpeg_quality" in tl_map:
+            _check_range(
+                int(tl_map["jpeg_quality"]),
+                f"{context}.jpeg_quality must be 1..100",
+                lo=1.0,
+                hi=100.0,
+            )
+
     if "timezone" in cfg and cfg["timezone"] is not None and not str(cfg["timezone"]).strip():
         raise ValueError("timezone must be a non-empty POSIX TZ string")
 
@@ -377,20 +445,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
         tl = item.get("timelapse")
         if tl is not None:
             tl_map = _ensure_dict(tl, f"Camera {name!r} timelapse must be a mapping")
-            if "interval_seconds" in tl_map:
-                _check_range(
-                    tl_map["interval_seconds"],
-                    f"Camera {name!r} timelapse.interval_seconds must be between 2 and 86400",
-                    lo=2.0,
-                    hi=86400.0,
-                )
-            if "jpeg_quality" in tl_map:
-                _check_range(
-                    int(tl_map["jpeg_quality"]),
-                    f"Camera {name!r} timelapse.jpeg_quality must be 1..100",
-                    lo=1.0,
-                    hi=100.0,
-                )
+            _validate_timelapse_settings(tl_map, f"Camera {name!r} timelapse")
 
         jf = item.get("junk_filter")
         if jf is not None:
@@ -496,20 +551,7 @@ def validate_config(cfg: dict[str, Any]) -> None:
     _check_range(tracks.get("min_duration_seconds", 0), "tracks.min_duration_seconds must be >=0", ge=0.0)
 
     timelapse = _ensure_dict(cfg.get("timelapse", {}), "'timelapse' must be a YAML mapping")
-    if "interval_seconds" in timelapse:
-        _check_range(
-            timelapse["interval_seconds"],
-            "timelapse.interval_seconds must be between 2 and 86400",
-            lo=2.0,
-            hi=86400.0,
-        )
-    if "jpeg_quality" in timelapse:
-        _check_range(
-            int(timelapse["jpeg_quality"]),
-            "timelapse.jpeg_quality must be 1..100",
-            lo=1.0,
-            hi=100.0,
-        )
+    _validate_timelapse_settings(timelapse, "timelapse")
     if "min_free_disk_gb" in timelapse:
         _check_range(timelapse["min_free_disk_gb"], "timelapse.min_free_disk_gb must be >=0", ge=0.0)
 
@@ -835,7 +877,9 @@ def camera_process(
     delay = initial
     generation = int(initial_generation)
     sequence = 0
+    open_failures = 0
     cap = None
+    stream_size: tuple[int, int] | None = None
     junk_counts: dict[str, int] = {}
     last_junk_log = time.monotonic()
 
@@ -847,6 +891,7 @@ def camera_process(
                 src_lower = src_str.lower()
                 is_http = src_lower.startswith(("http://", "https://"))
                 is_rtsp = src_lower.startswith(("rtsp://", "rtsps://"))
+                source_kind = "HTTP MJPEG" if is_http else "RTSP/FFmpeg" if is_rtsp else "OpenCV"
                 open_timeout_sec = max(1.0, float(capture_cfg.get("open_timeout_ms", 10000)) / 1000.0)
                 read_timeout_sec = max(1.0, float(capture_cfg.get("read_timeout_ms", 10000)) / 1000.0)
 
@@ -906,7 +951,17 @@ def camera_process(
                         except Exception:
                             pass
                     cap = None
-                    put_latest(status, (name, generation, "disconnected", "open failed"))
+                    open_failures += 1
+                    retry_detail = f", retry_in={delay:.1f}s" if reconnect_enabled else ""
+                    put_latest(
+                        status,
+                        (
+                            name,
+                            generation,
+                            "disconnected",
+                            f"{source_kind} open failed (attempt={open_failures}{retry_detail})",
+                        ),
+                    )
                     if not reconnect_enabled:
                         put_latest(status, (name, generation, "disabled", "automatic reconnection disabled"))
                         stop_event.wait()
@@ -917,12 +972,15 @@ def camera_process(
                     continue
 
                 generation += 1
+                open_failures = 0
                 failed = 0
                 last_change = time.monotonic()
                 last_sig = None
+                stream_size = None
                 connected_at = time.monotonic()
                 put_latest(status, (name, generation, "connected", f"generation={generation}"))
 
+            restart_worker = False
             ok, frame = cap.read()
             now = time.monotonic()
             wall_now = time.time()
@@ -936,11 +994,22 @@ def camera_process(
             else:
                 failed = 0
                 reason = ""
+                frame_size = (int(frame.shape[1]), int(frame.shape[0]))
+                if stream_size is None:
+                    stream_size = frame_size
+                elif frame_size != stream_size:
+                    reason = (
+                        f"resolution changed from {stream_size[0]}x{stream_size[1]} "
+                        f"to {frame_size[0]}x{frame_size[1]}"
+                    )
+                    restart_worker = True
+                    ok = False
+
                 small_64: np.ndarray | None = None
-                if frozen_timeout > 0 or junk_enabled:
+                if ok and (frozen_timeout > 0 or junk_enabled):
                     small_64 = cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA)
 
-                if frozen_timeout > 0 and small_64 is not None:
+                if ok and frozen_timeout > 0 and small_64 is not None:
                     signature = hash(small_64[::2, ::2].tobytes())
                     if signature != last_sig:
                         last_sig, last_change = signature, now
@@ -998,6 +1067,9 @@ def camera_process(
             except Exception:
                 pass
             cap = None
+            if restart_worker:
+                LOG.warning("Camera %s: %s; restarting capture worker", name, reason)
+                break
             if not reconnect_enabled:
                 put_latest(status, (name, generation, "disabled", "automatic reconnection disabled"))
                 stop_event.wait()
@@ -1153,23 +1225,6 @@ def _prepare_inference_batches(
         return [(0, 0, sx, sy, resized)]
 
     return [(0, 0, cap_scale_x, cap_scale_y, work_frame)]
-
-
-def make_tiles(frame: np.ndarray, tile_size: int, overlap: int):
-    h, w = frame.shape[:2]
-    if tile_size <= 0 or (h <= tile_size and w <= tile_size):
-        yield 0, 0, frame
-        return
-    step = max(1, tile_size - overlap)
-    ys = list(range(0, max(1, h - tile_size + 1), step))
-    xs = list(range(0, max(1, w - tile_size + 1), step))
-    if not ys or ys[-1] != max(0, h - tile_size):
-        ys.append(max(0, h - tile_size))
-    if not xs or xs[-1] != max(0, w - tile_size):
-        xs.append(max(0, w - tile_size))
-    for y in ys:
-        for x in xs:
-            yield x, y, frame[y : min(h, y + tile_size), x : min(w, x + tile_size)]
 
 
 class StationaryFilter:
@@ -1561,6 +1616,11 @@ def inference_process(
         # NPU session and yields empty detections. Lock the effective size to
         # whatever the backend loaded.
         _detector_name = type(detector).__name__.lower()
+        _is_rtx_backend = (
+            backend_choice == "rtx"
+            or "rtx" in _detector_name
+            or "rfdetr" in type(detector).__module__.lower()
+        )
         _is_fixed_shape_backend = (
             backend_choice == "rknn"
             or _detector_name.startswith("rknn")
@@ -1599,6 +1659,11 @@ def inference_process(
             0.0, float(det_cfg.get("performance_log_interval_sec", 60.0) or 0.0)
         )
         perf_stats: dict[str, dict[str, float]] = {}
+        if _is_rtx_backend and perf_interval_sec > 0.0:
+            LOG.info(
+                "RTX frame handoff profiling enabled (interval=%.1fs)",
+                perf_interval_sec,
+            )
 
         while not stop_event.is_set():
             packet = None
@@ -1625,6 +1690,15 @@ def inference_process(
                 continue
 
             name, generation, sequence, timestamp, frame = packet[:5]
+            queue_handoff_ms: float | None = None
+            frame_payload_bytes = int(frame.nbytes)
+            source_jpeg_bytes = 0
+            if len(packet) >= 8 and packet[5] is not None:
+                queue_handoff_ms = max(
+                    0.0, (time.monotonic() - float(packet[5])) * 1000.0
+                )
+                frame_payload_bytes = int(packet[6])
+                source_jpeg_bytes = int(packet[7])
             frame_started = time.perf_counter()
             cam_det = cam_overrides.get(name, {})
             conf_floor = float(det_cfg.get("confidence_floor", 0.25))
@@ -1906,6 +1980,10 @@ def inference_process(
                         "tracking_ms": 0.0,
                         "total_ms": 0.0,
                         "delivery_ms": 0.0,
+                        "handoff_samples": 0.0,
+                        "handoff_ms": 0.0,
+                        "frame_payload_bytes": 0.0,
+                        "source_jpeg_bytes": 0.0,
                     }
                     perf_stats[name] = stats
 
@@ -1920,6 +1998,11 @@ def inference_process(
                 stats["tracking_ms"] += tracking_ms
                 stats["total_ms"] += total_ms
                 stats["delivery_ms"] += delivery_ms
+                if _is_rtx_backend and queue_handoff_ms is not None:
+                    stats["handoff_samples"] += 1.0
+                    stats["handoff_ms"] += queue_handoff_ms
+                    stats["frame_payload_bytes"] += frame_payload_bytes
+                    stats["source_jpeg_bytes"] += source_jpeg_bytes
 
                 elapsed = now_perf - stats["window_start"]
                 if elapsed >= perf_interval_sec and stats["frames"] > 0:
@@ -1944,6 +2027,16 @@ def inference_process(
                         avg("total_ms"),
                         avg("delivery_ms"),
                     )
+                    handoff_samples = stats["handoff_samples"]
+                    if _is_rtx_backend and handoff_samples > 0:
+                        LOG.info(
+                            "RTX frame IPC %s: enqueue_to_dequeue=%.1fms "
+                            "raw_frame=%.2fMiB source_jpeg=%.1fKiB",
+                            name,
+                            stats["handoff_ms"] / handoff_samples,
+                            stats["frame_payload_bytes"] / handoff_samples / (1024**2),
+                            stats["source_jpeg_bytes"] / handoff_samples / 1024,
+                        )
                     perf_stats[name] = {
                         "window_start": now_perf,
                         "frames": 0.0,
@@ -1957,6 +2050,10 @@ def inference_process(
                         "tracking_ms": 0.0,
                         "total_ms": 0.0,
                         "delivery_ms": 0.0,
+                        "handoff_samples": 0.0,
+                        "handoff_ms": 0.0,
+                        "frame_payload_bytes": 0.0,
+                        "source_jpeg_bytes": 0.0,
                     }
     except BaseException:
         LOG.exception("Inference process failed")
@@ -2978,7 +3075,6 @@ class CameraRecorder:
         if not self._best_track_candidates:
             return
         snap_cfg = _get_snapshot_cfg(self.cfg)
-        forensics_cfg = self.cfg.get("forensics") if isinstance(self.cfg.get("forensics"), dict) else {}
         cam_cfg = self.cfg.get("cameras", {}).get(self.name)
         cam_cfg = cam_cfg if isinstance(cam_cfg, dict) else {}
 
@@ -2987,17 +3083,14 @@ class CameraRecorder:
             cam_snap = cam_cfg.get("snapshot")
         cam_snap = cam_snap if isinstance(cam_snap, dict) else {}
 
-        default_enabled = snap_cfg.get(
-            "enabled",
-            forensics_cfg.get("best_track_snapshots_enabled", True),
-        )
+        default_enabled = snap_cfg.get("enabled", True)
         enabled = bool(cam_snap.get("enabled", default_enabled))
         if not enabled:
             return
 
         raw_mode = cam_snap.get(
             "mode",
-            snap_cfg.get("mode", forensics_cfg.get("best_track_snapshot_mode", "crop")),
+            snap_cfg.get("mode", "crop"),
         )
         mode = str(raw_mode or "crop").strip().lower()
         if mode in {"full_frame", "full"}:
@@ -3006,19 +3099,19 @@ class CameraRecorder:
         padding = float(
             cam_snap.get(
                 "crop_padding",
-                snap_cfg.get("crop_padding", forensics_cfg.get("best_track_crop_padding", 0.15)),
+                snap_cfg.get("crop_padding", 0.15),
             )
         )
         min_conf = float(
             cam_snap.get(
                 "min_confidence",
-                snap_cfg.get("min_confidence", forensics_cfg.get("best_track_min_confidence", 0.0)),
+                snap_cfg.get("min_confidence", 0.0),
             )
         )
         quality = int(
             cam_snap.get(
                 "jpeg_quality",
-                snap_cfg.get("jpeg_quality", forensics_cfg.get("jpeg_quality", 85)),
+                snap_cfg.get("jpeg_quality", 85),
             )
         )
 
@@ -3045,10 +3138,11 @@ class CameraRecorder:
                 out_img = full_frame
 
             snap_name = f"{final_path.stem}_track_{tid:04d}_{_sanitise_label(cls_name)}_{conf_f:.2f}.jpg"
-            written = (
-                self.jpeg_writer.submit(out_img, snap_dir / snap_name, quality=quality)
-                if self.jpeg_writer is not None
-                else _write_plain_jpeg_atomic(out_img, snap_dir / snap_name, quality=quality)
+            written = _submit_jpeg(
+                out_img,
+                snap_dir / snap_name,
+                quality,
+                self.jpeg_writer,
             )
             if written:
                 exported_count += 1
@@ -3278,11 +3372,7 @@ class TimelapseScheduler:
         target_dir = self.output_root / TIMELAPSE_ROOT_NAME / safe_cam / day_folder
         filename = f"{safe_cam}_{stamp}.jpg"
         final_path = target_dir / filename
-        written = (
-            self.jpeg_writer.submit(packet.frame, final_path, quality=quality)
-            if self.jpeg_writer is not None
-            else _write_plain_jpeg_atomic(packet.frame, final_path, quality=quality)
-        )
+        written = _submit_jpeg(packet.frame, final_path, quality, self.jpeg_writer)
         if written:
             return True
         self._log_throttled_error(cam_name, f"failed writing JPEG {final_path}")
@@ -3385,6 +3475,7 @@ class Supervisor:
         self.infer_restarts = 0
         self.infer_next_start = 0.0
         self.infer_pending_since: dict[tuple[str, int], float] = {}
+        self._gpu_memory_warning_logged = False
 
         for name in cfg["cameras"]:
             self.frame_queues[name] = ctx.Queue(maxsize=4)
@@ -3578,9 +3669,11 @@ class Supervisor:
 
             # New format: (name, gen, seq, ts, jpg_bytes, wall_ts, shape)
             # Old format: (name, gen, seq, ts, ndarray, wall_ts) or 5-tuple
+            source_jpeg_bytes = 0
             if len(latest) >= 7:
                 cam_name, gen, seq, ts, _frame_raw, wall_ts, _shape = latest[:7]
                 if isinstance(_frame_raw, (bytes, bytearray)):
+                    source_jpeg_bytes = len(_frame_raw)
                     _arr = np.frombuffer(_frame_raw, dtype=np.uint8)
                     frame = cv2.imdecode(_arr, cv2.IMREAD_COLOR)
                     if frame is None:
@@ -3614,7 +3707,19 @@ class Supervisor:
                 self.cam_last_infer_sent[name] = ts
                 q_in = self.infer_input_queues.get(name)
                 if q_in is not None:
-                    put_latest(q_in, (name, gen, seq, ts, frame))
+                    put_latest(
+                        q_in,
+                        (
+                            name,
+                            gen,
+                            seq,
+                            ts,
+                            frame,
+                            time.monotonic(),
+                            int(frame.nbytes),
+                            source_jpeg_bytes,
+                        ),
+                    )
                     self.infer_pending_since[(name, gen)] = time.monotonic()
 
     def _handle_status_message(self, name: str, gen: int, state: str, detail: str) -> None:
@@ -3701,21 +3806,77 @@ class Supervisor:
 
 
     def _log_health_summary(self) -> None:
-        cams = ", ".join(f"{n}:{self.cam_state.get(n, '?')}" for n in self.cfg["cameras"])
+        cam_statuses = []
+        for name in self.cfg["cameras"]:
+            state = self.cam_state.get(name, "?")
+            detail = self.cam_detail.get(name, "")
+            status = f"{name}:{state}"
+            if detail and state in {"disconnected", "disabled", "failed"}:
+                status += f"({detail})"
+            restart_count = self.cam_restarts.get(name, 0)
+            if restart_count:
+                status += f"[restarts={restart_count}]"
+            cam_statuses.append(status)
+        cams = ", ".join(cam_statuses)
         acct = self.storage.disk_accounting()
         free_gib = acct["disk_free_bytes"] / (1024**3)
         idx_gib = acct["indexed_bytes"] / (1024**3)
         part_gib = acct["partial_bytes"] / (1024**3)
         active_events = sum(1 for r in self.recorders.values() if r.writer is not None)
+        infer_status = "ready" if self.infer_ready else "starting"
+        if self.infer_proc is not None:
+            infer_status += f"(pid={self.infer_proc.pid},restarts={self.infer_restarts})"
         LOG.info(
             "Health: infer=%s cameras=[%s] active_events=%d archive=%.2fGiB (partial=%.2fGiB) free=%.2fGiB",
-            "ready" if self.infer_ready else "starting",
+            infer_status,
             cams,
             active_events,
             idx_gib,
             part_gib,
             free_gib,
         )
+
+        supervisor_rss = _process_rss_bytes(os.getpid())
+        infer_rss = (
+            _process_rss_bytes(self.infer_proc.pid)
+            if self.infer_proc is not None and self.infer_proc.is_alive()
+            else None
+        )
+        camera_rss = [
+            _process_rss_bytes(proc.pid)
+            for proc in self.cam_procs.values()
+            if proc.is_alive()
+        ]
+        camera_rss = [value for value in camera_rss if value is not None]
+        system_memory = psutil.virtual_memory()
+        LOG.info(
+            "Memory: supervisor=%s inference=%s cameras=%s(%d/%d workers) system_available=%s",
+            _format_memory_mib(supervisor_rss),
+            _format_memory_mib(infer_rss),
+            _format_memory_mib(sum(camera_rss)),
+            len(camera_rss),
+            len(self.cam_procs),
+            _format_memory_mib(system_memory.available),
+        )
+
+        detection = self.cfg.get("detection", {})
+        model = str(detection.get("model", "")).lower()
+        backend = str(detection.get("backend", "auto")).lower()
+        device = str(detection.get("device", "")).lower()
+        if backend == "rtx" or "cuda" in device or model.endswith((".trt", ".engine", ".plan")):
+            try:
+                gpu_used, gpu_total = _nvidia_memory_usage()
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                if not self._gpu_memory_warning_logged:
+                    LOG.warning("Could not read NVIDIA GPU memory via nvidia-smi: %s", exc)
+                    self._gpu_memory_warning_logged = True
+                LOG.info("GPU memory: unavailable")
+            else:
+                LOG.info(
+                    "GPU memory: used=%s total=%s",
+                    _format_memory_mib(gpu_used),
+                    _format_memory_mib(gpu_total),
+                )
 
     def run(self) -> int:
         interval = float(self.cfg.get("health", {}).get("interval_seconds", 30))
@@ -3795,7 +3956,7 @@ def main(argv: list[str] | None = None) -> int:
     faulthandler.enable(all_threads=True)
     # Periodic all-thread stack dump to stderr (journald) so a hang
     # leaves a traceback even without py-spy attached.
-    faulthandler.dump_traceback_later(300, repeat=True)
+    faulthandler.dump_traceback_later(3000, repeat=True)
     args = parse_args(argv)
     cfg_path = resolve_path(args.config)
     cfg = load_config(cfg_path)
