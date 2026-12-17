@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Bipod Live v4.25 - supervised multi-camera event recorder (unified backends).
-011517122026GG
+011517122026G
 
 Architecture:
   * One restartable capture process per camera (RTSP/HTTP/OpenCV reconnection,
@@ -975,7 +975,19 @@ def camera_process(
 
                 if ok:
                     sequence += 1
-                    put_latest(output, (name, generation, sequence, now, frame, wall_now))
+                    # JPEG-encode before queuing: a raw numpy frame is
+                    # ~1 MB and blocks the supervisor's get_nowait() in
+                    # _recv for tens of seconds.  JPEG bytes are ~10x
+                    # smaller.  The supervisor decodes back to numpy.
+                    _enc_ok, _jpg = cv2.imencode(
+                        ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85]
+                    )
+                    if _enc_ok:
+                        put_latest(
+                            output,
+                            (name, generation, sequence, now,
+                             _jpg.tobytes(), wall_now, frame.shape),
+                        )
                     if now - connected_at >= stable_reset:
                         delay = initial
                     continue
@@ -3547,16 +3559,36 @@ class Supervisor:
         default_interval = float(det_cfg.get("interval", 1.0))
 
         for name, fq in self.frame_queues.items():
+            _t0 = time.monotonic()
             latest: tuple | None = None
             while True:
                 try:
                     latest = fq.get_nowait()
                 except (queue.Empty, ValueError, OSError):
                     break
+            _dt = time.monotonic() - _t0
+            if _dt > 0.25:
+                LOG.warning(
+                    "Frame queue %s drain took %.2fs (type=%s)",
+                    name, _dt,
+                    type(latest[4]).__name__ if latest and len(latest) > 4 else "none",
+                )
             if latest is None:
                 continue
 
-            if len(latest) >= 6:
+            # New format: (name, gen, seq, ts, jpg_bytes, wall_ts, shape)
+            # Old format: (name, gen, seq, ts, ndarray, wall_ts) or 5-tuple
+            if len(latest) >= 7:
+                cam_name, gen, seq, ts, _frame_raw, wall_ts, _shape = latest[:7]
+                if isinstance(_frame_raw, (bytes, bytearray)):
+                    _arr = np.frombuffer(_frame_raw, dtype=np.uint8)
+                    frame = cv2.imdecode(_arr, cv2.IMREAD_COLOR)
+                    if frame is None:
+                        LOG.warning("Camera %s: JPEG decode failed, dropping frame", name)
+                        continue
+                else:
+                    frame = _frame_raw
+            elif len(latest) >= 6:
                 cam_name, gen, seq, ts, frame, wall_ts = latest[:6]
             else:
                 cam_name, gen, seq, ts, frame = latest[:5]
