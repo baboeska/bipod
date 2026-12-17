@@ -160,7 +160,7 @@ install_rtx_linux() {
   source "${venv_dir}/bin/activate"
 
   python -m pip install --upgrade pip wheel
-  pip install numpy pillow tqdm opencv-python supervision av trackers mutagen PyYAML psutil flask tzdata
+  pip install numpy pillow tqdm opencv-python "supervision<0.26" av trackers mutagen PyYAML psutil flask tzdata
   pip install "inference-models[trt10]" "rfdetr[tensorrt]"
   pip uninstall -y torch torchvision
   pip install "torch==${torch_version}" "torchvision==${torchvision_version}" --index-url "${cuda_url}"
@@ -196,8 +196,8 @@ install_ov_linux() {
   source "${venv_dir}/bin/activate"
 
   python -m pip install --upgrade pip wheel
-  pip install ultralytics openvino numpy pillow tqdm opencv-python supervision av trackers mutagen PyYAML psutil flask tzdata
-
+  pip install ultralytics openvino numpy pillow tqdm opencv-python "supervision<0.26" av trackers mutagen PyYAML psutil flask tzdata
+  
   echo "==> Verifying OpenVINO / Ultralytics / NVR imports..."
   python -c "from zoneinfo import ZoneInfo; import openvino as ov, ultralytics, cv2, PIL, supervision, av, trackers, yaml, psutil, flask; ZoneInfo('Pacific/Auckland'); print('OpenVINO:', ov.__version__, 'Ultralytics:', ultralytics.__version__)"
 
@@ -248,7 +248,8 @@ install_rknn_linux() {
   source "${venv_dir}/bin/activate"
 
   python -m pip install --upgrade pip wheel
-  pip install numpy pillow tqdm opencv-python supervision av trackers mutagen PyYAML psutil flask tzdata
+  pip install numpy pillow tqdm opencv-python "supervision<0.26" av trackers mutagen PyYAML psutil flask tzdata
+
 
   echo "==> Installing rknn-toolkit-lite2==${rknn_ver}..."
   if ! pip install "rknn-toolkit-lite2==${rknn_ver}"; then
