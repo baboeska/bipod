@@ -126,7 +126,6 @@ choose_backend() {
   done
 }
 
-
 install_common_apt_base() {
   echo "==> Updating apt and installing base Python/OpenCV system dependencies..."
   sudo apt-get update
@@ -134,6 +133,9 @@ install_common_apt_base() {
     python3-full \
     python3-venv \
     python3-pip \
+    tzdata \
+    curl \
+    binutils \
     libgl1 \
     libglib2.0-0
 }
@@ -143,7 +145,7 @@ install_rtx_linux() {
   local torch_version="2.5.1"
   local torchvision_version="0.20.1"
   local cuda_url="https://download.pytorch.org/whl/cu121"
-  local model_dir="${HOME}/rfdetr_trt_model"
+  local model_dir="${PWD}/rfdetr_trt_model"
 
   echo "================================================="
   echo "STARTING LINUX RTX (RF-DETR + TENSORRT) INSTALL"
@@ -158,13 +160,13 @@ install_rtx_linux() {
   source "${venv_dir}/bin/activate"
 
   python -m pip install --upgrade pip wheel
-  pip install numpy pillow tqdm opencv-python supervision av trackers mutagen PyYAML psutil flask
+  pip install numpy pillow tqdm opencv-python supervision av trackers mutagen PyYAML psutil flask tzdata
   pip install "inference-models[trt10]" "rfdetr[tensorrt]"
   pip uninstall -y torch torchvision
   pip install "torch==${torch_version}" "torchvision==${torchvision_version}" --index-url "${cuda_url}"
 
   echo "==> Verifying RTX / CUDA / NVR imports..."
-  python -c "import torch, rfdetr, cv2, PIL, supervision, av, trackers, yaml, psutil; print('Torch:', torch.__version__, 'CUDA:', torch.cuda.is_available()); assert torch.cuda.is_available(), 'CUDA not available'"
+  python -c "from zoneinfo import ZoneInfo; import torch, rfdetr, cv2, PIL, supervision, av, trackers, yaml, psutil, flask; ZoneInfo('Pacific/Auckland'); print('Torch:', torch.__version__, 'CUDA:', torch.cuda.is_available()); assert torch.cuda.is_available(), 'CUDA not available'"
 
   echo "==> Downloading and exporting RF-DETR TensorRT engine to ${model_dir}..."
   mkdir -p "${model_dir}"
@@ -194,10 +196,10 @@ install_ov_linux() {
   source "${venv_dir}/bin/activate"
 
   python -m pip install --upgrade pip wheel
-  pip install ultralytics openvino numpy pillow tqdm opencv-python supervision av trackers mutagen PyYAML psutil flask
+  pip install ultralytics openvino numpy pillow tqdm opencv-python supervision av trackers mutagen PyYAML psutil flask tzdata
 
   echo "==> Verifying OpenVINO / Ultralytics / NVR imports..."
-  python -c "import openvino as ov, ultralytics, cv2, PIL, supervision, av, trackers, yaml, psutil; print('OpenVINO:', ov.__version__, 'Ultralytics:', ultralytics.__version__)"
+  python -c "from zoneinfo import ZoneInfo; import openvino as ov, ultralytics, cv2, PIL, supervision, av, trackers, yaml, psutil, flask; ZoneInfo('Pacific/Auckland'); print('OpenVINO:', ov.__version__, 'Ultralytics:', ultralytics.__version__)"
 
   echo "==> Downloading and converting YOLO26s to OpenVINO format in ${work_dir}..."
   cd "${work_dir}"
@@ -213,6 +215,7 @@ install_ov_linux() {
 
 install_rknn_linux() {
   local venv_dir="${HOME}/bipod-rknn-env"
+  local rknn_ver="2.5.0"
 
   echo "================================================="
   echo "STARTING LINUX RKNN NPU INSTALL"
@@ -221,22 +224,73 @@ install_rknn_linux() {
 
   install_common_apt_base
 
-  echo "==> Creating virtual environment at ${venv_dir}..."
-  python3 -m venv "${venv_dir}"
+  local py_bin=""
+  for candidate in python3.12 python3.11 python3.10 python3; do
+    if command -v "${candidate}" >/dev/null 2>&1; then
+      local minor
+      minor="$("${candidate}" -c 'import sys; print(sys.version_info.minor)')"
+      if [[ "${minor}" -ge 7 && "${minor}" -le 12 ]]; then
+        py_bin="${candidate}"
+        break
+      fi
+    fi
+  done
+
+  if [[ -z "${py_bin}" ]]; then
+    echo "ERROR: rknn-toolkit-lite2 requires Python 3.7-3.12 on aarch64 (found $(python3 --version))." >&2
+    echo "Install python3.12 and re-run ./install-bipod-linux.sh --rknn." >&2
+    exit 1
+  fi
+
+  echo "==> Creating virtual environment at ${venv_dir} using ${py_bin} ($("${py_bin}" --version))..."
+  "${py_bin}" -m venv "${venv_dir}"
   # shellcheck disable=SC1091
   source "${venv_dir}/bin/activate"
 
   python -m pip install --upgrade pip wheel
-  pip install numpy pillow tqdm opencv-python supervision av trackers mutagen PyYAML psutil flask
+  pip install numpy pillow tqdm opencv-python supervision av trackers mutagen PyYAML psutil flask tzdata
 
-  # Install rknn-toolkit-lite2 if available in the active Python index; otherwise remind user.
-  if ! pip install rknn-toolkit-lite2; then
-    echo "WARNING: Could not pip-install rknn-toolkit-lite2 automatically." >&2
-    echo "Install your board/SDK's rknn-toolkit-lite2 wheel inside ${venv_dir} before running RKNN inference." >&2
+  echo "==> Installing rknn-toolkit-lite2==${rknn_ver}..."
+  if ! pip install "rknn-toolkit-lite2==${rknn_ver}"; then
+    echo "==> Pinned ${rknn_ver} unavailable; trying latest rknn-toolkit-lite2 from PyPI..."
+    if ! pip install rknn-toolkit-lite2; then
+      echo "WARNING: Could not pip-install rknn-toolkit-lite2 automatically (requires Python 3.7-3.12 on aarch64)." >&2
+      echo "Install your board/SDK's rknn-toolkit-lite2 wheel inside ${venv_dir} before running RKNN inference." >&2
+    fi
   fi
 
-  echo "==> Verifying NVR base imports..."
-  python -c "import cv2, PIL, supervision, av, trackers, yaml, psutil, numpy; print('RKNN base NVR imports OK')"
+  if python -c "import importlib.metadata as m; m.version('rknn-toolkit-lite2')" >/dev/null 2>&1; then
+    local installed_ver
+    installed_ver="$(python -c "import importlib.metadata as m; print(m.version('rknn-toolkit-lite2'))")"
+
+    if [[ ! -f /usr/lib/librknnrt.so ]] || ! strings /usr/lib/librknnrt.so 2>/dev/null | grep -q "${installed_ver}"; then
+      echo "==> Fetching matching librknnrt.so (v${installed_ver}) into /usr/lib/..."
+      local tmp_so
+      tmp_so="$(mktemp)"
+      local so_url="https://githubusercontent.com{installed_ver}/rknpu2/runtime/Linux/librknn_api/aarch64/librknnrt.so"
+      if curl -fsSL "${so_url}" -o "${tmp_so}"; then
+        sudo install -m 0644 "${tmp_so}" /usr/lib/librknnrt.so
+        [[ -d /usr/lib64 ]] && sudo install -m 0644 "${tmp_so}" /usr/lib64/librknnrt.so
+        sudo ldconfig
+      else
+        echo "WARNING: Could not download ${so_url}; copy librknnrt.so from your board SDK to /usr/lib/." >&2
+      fi
+      rm -f "${tmp_so}"
+    fi
+  fi
+
+  echo "==> Verifying RKNNLite + NVR base imports..."
+  python -c "from zoneinfo import ZoneInfo; from rknnlite.api import RKNNLite; import cv2, PIL, supervision, av, trackers, yaml, psutil, numpy, flask; ZoneInfo('Pacific/Auckland'); print('RKNNLite + NVR imports OK')"
+
+  if compgen -G "/dev/rknpu*" >/dev/null 2>&1; then
+    local npu_group
+    npu_group="$(stat -c '%G' /dev/rknpu* | head -n 1)"
+    if [[ -n "${npu_group}" ]] && [[ "${npu_group}" != "root" ]] && ! id -nG "${USER}" | grep -qw "${npu_group}"; then
+      echo "==> Adding ${USER} to '${npu_group}' for non-root /dev/rknpu access..."
+      sudo usermod -aG "${npu_group}" "${USER}" || true
+      echo "NOTE: Log out and back in for '${npu_group}' group membership to take effect."
+    fi
+  fi
 
   echo ""
   echo "================================================="
