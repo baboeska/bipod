@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bipod Live v4.27 - supervised multi-camera event recorder (unified backends).
+"""Bipod Live v4.27 Audio - supervised multi-camera event recorder (unified backends).
 
 
 Architecture:
@@ -11,6 +11,7 @@ Architecture:
     per-camera timelapse scheduling, peak-confidence track snapshots,
     stationary vehicle gating, and cleanup.
   * Bounded IPC queues with active request/generation tracking and recovery.
+  * FFMPEG on path is required for audio video muxing.
 """
 from __future__ import annotations
 
@@ -268,6 +269,147 @@ def _cached_disk_usage(path: Path, ttl_sec: float = 4.0):
     return usage
 
 
+# --- BIPOD_EVENT_AUDIO_PATCH_V1 ---
+import functools as _functools
+import json as _json
+import math as _math
+import urllib.request as _urllib_request
+
+
+def _ffmpeg_cfr_mode_args_for_version(version_output: str) -> tuple[str, str]:
+    match = re.search(r"\bffmpeg version\s+n?(\d+)\.", version_output)
+    if match is None:
+        version_line = version_output.splitlines()[0] if version_output.splitlines() else "<empty>"
+        raise ValueError(f"Could not determine FFmpeg version from: {version_line!r}")
+    return ("-fps_mode", "cfr") if int(match.group(1)) >= 5 else ("-vsync", "cfr")
+
+
+@_functools.lru_cache(maxsize=1)
+def _ffmpeg_cfr_mode_args() -> tuple[str, str]:
+    proc = subprocess.run(
+        ["ffmpeg", "-version"],
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Could not query FFmpeg version: {(proc.stderr or '').strip()}")
+    return _ffmpeg_cfr_mode_args_for_version(proc.stdout)
+
+
+@dataclass(frozen=True)
+class PtsPlan:
+    ratio: float
+    should_scale: bool
+    reason: str
+    audio_dur_s: float | None
+    video_dur_s: float | None
+
+
+def probe_duration_s(media_path: Path, timeout_s: float = 5.0) -> float | None:
+    if not media_path.exists():
+        return None
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "json", str(media_path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    try:
+        raw = _json.loads(proc.stdout).get("format", {}).get("duration")
+        val = float(raw)
+        return val if _math.isfinite(val) and val > 0 else None
+    except (ValueError, TypeError, _json.JSONDecodeError):
+        return None
+
+
+def compute_safe_pts_plan(
+    audio_dur_s: float | None,
+    video_dur_s: float | None,
+    *,
+    min_ratio: float = 0.70,
+    max_ratio: float = 1.40,
+    deadband: float = 0.02,
+    min_duration_s: float = 0.5,
+) -> PtsPlan:
+    if not audio_dur_s or not video_dur_s:
+        return PtsPlan(1.0, False, "missing_duration", audio_dur_s, video_dur_s)
+    if not (_math.isfinite(audio_dur_s) and _math.isfinite(video_dur_s)):
+        return PtsPlan(1.0, False, "non_finite_duration", audio_dur_s, video_dur_s)
+    if audio_dur_s < min_duration_s or video_dur_s < min_duration_s:
+        return PtsPlan(1.0, False, "clip_too_short", audio_dur_s, video_dur_s)
+
+    ratio = audio_dur_s / video_dur_s
+    if abs(ratio - 1.0) <= deadband:
+        return PtsPlan(1.0, False, "within_deadband", audio_dur_s, video_dur_s)
+    if ratio < min_ratio or ratio > max_ratio:
+        clamped = max(min_ratio, min(max_ratio, ratio))
+        return PtsPlan(clamped, False, "outside_clamp_band", audio_dur_s, video_dur_s)
+    return PtsPlan(ratio, True, "scaled_to_audio", audio_dur_s, video_dur_s)
+
+
+class EventSidecarAudioCapture:
+    """Event-gated HTTP audio sidecar recorder; opens only during active events."""
+
+    def __init__(self, audio_cfg: dict[str, Any], out_path: Path) -> None:
+        self.cfg = audio_cfg
+        self.out_path = out_path
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="nvr-audio-rx", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        url = str(self.cfg.get("url", "")).strip()
+        if not url:
+            return
+        timeout = max(1.0, float(self.cfg.get("read_timeout_seconds", 15.0)))
+        req = _urllib_request.Request(url, headers={"User-Agent": f"BipodLive/{VERSION}"})
+        resp = None
+        try:
+            self.out_path.parent.mkdir(parents=True, exist_ok=True)
+            resp = _urllib_request.urlopen(req, timeout=timeout)
+            with self.out_path.open("wb") as fh:
+                while not self._stop.is_set():
+                    chunk = resp.read(4096)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+        except Exception:
+            if not self._stop.is_set():
+                LOG.warning("Event audio capture failed for %s", url, exc_info=True)
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+    def stop(self, timeout: float = 2.0) -> Path | None:
+        self._stop.set()
+        if self._thread is not None:
+            read_timeout = max(1.0, float(self.cfg.get("read_timeout_seconds", 15.0)))
+            self._thread.join(timeout=max(timeout, read_timeout + 1.0))
+            if self._thread.is_alive():
+                LOG.warning("Event audio capture is still stopping; waiting for its HTTP read to finish")
+                self._thread.join()
+            self._thread = None
+        if self.out_path.exists() and self.out_path.stat().st_size > 0:
+            return self.out_path
+        self.out_path.unlink(missing_ok=True)
+        LOG.warning("Event audio capture produced no data for %s", self.out_path)
+        return None
+# --- end BIPOD_EVENT_AUDIO_PATCH_V1 ---
+
+
 class AsyncJpegWriter:
     """Background worker for plain-JPEG snapshot and timelapse encoding/writes."""
 
@@ -443,6 +585,14 @@ def validate_config(cfg: dict[str, Any]) -> None:
         cam = _ensure_dict(item, f"Camera {name!r} must be a mapping")
         if "source" not in cam or cam["source"] in (None, ""):
             raise ValueError(f"Camera {name!r} must have a non-empty 'source'")
+        aud = cam.get("audio")
+        if aud is not None:
+            aud_map = _ensure_dict(aud, f"Camera {name!r} audio must be a mapping")
+            if aud_map.get("enabled") and not str(aud_map.get("url") or "").strip():
+                raise ValueError(f"Camera {name!r} audio.url is required when audio.enabled is true")
+            fmt = str(aud_map.get("format", "wav")).strip().lower()
+            if fmt not in {"wav", "s16le", "aac", "ogg"}:
+                raise ValueError(f"Camera {name!r} audio.format must be one of: wav, s16le, aac, ogg")
         if "confidence" in cam:
             _check_range(
                 cam["confidence"],
@@ -1489,7 +1639,6 @@ def _build_live_backend(
         )
 
     raise ValueError(f"Unsupported backend: {choice}")
-
 
 def inference_process(
     model_path: str,
@@ -2879,6 +3028,15 @@ class CameraRecorder:
         self.peak_confidence: float = 0.0
         self.primary_track_id: int = 0
         self._best_track_candidates: dict[int, dict[str, Any]] = {}
+        cam_cfg = cfg.get("cameras", {}).get(name, {})
+        self.audio_cfg = (
+            cam_cfg.get("audio")
+            if isinstance(cam_cfg, dict) and isinstance(cam_cfg.get("audio"), dict)
+            else None
+        )
+        self.audio_capture: EventSidecarAudioCapture | None = None
+        self.audio_tmp: Path | None = None
+        self.frames_written: int = 0
         self.writer: cv2.VideoWriter | None = None
         self.tmp: Path | None = None
         self.final: Path | None = None
@@ -3029,6 +3187,15 @@ class CameraRecorder:
         self.last_written = -1.0
         self.last_disk_check = packet.timestamp
         self._best_track_candidates.clear()
+        self.frames_written = 0
+        self.audio_capture = None
+        self.audio_tmp = None
+        if self.audio_cfg and self.audio_cfg.get("enabled") and self.audio_cfg.get("url") and self.tmp is not None:
+            fmt = str(self.audio_cfg.get("format", "wav")).strip().lower()
+            ext = "pcm" if fmt == "s16le" else fmt
+            self.audio_tmp = self.tmp.with_suffix(f".audio.{ext}")
+            self.audio_capture = EventSidecarAudioCapture(self.audio_cfg, self.audio_tmp)
+            self.audio_capture.start()
 
         cutoff = packet.timestamp - self.pre_seconds
         pre_packets = [item for item in self.buffer if item.timestamp >= cutoff]
@@ -3046,6 +3213,7 @@ class CameraRecorder:
             return
         try:
             self.writer.write(item.frame)
+            self.frames_written += 1
             self.last_written = item.timestamp
         except Exception as exc:
             self.error_count += 1
@@ -3201,6 +3369,11 @@ class CameraRecorder:
             self.error_count += 1
             self.last_error = str(exc)
             LOG.exception("Video writer release failed for %s", self.name)
+        audio_sidecar = self.audio_capture.stop() if self.audio_capture is not None else None
+        self.audio_capture = None
+        self.audio_tmp = None
+        keep_audio_sidecar = False
+        measured_dur = max(0.0, end_mono - start_mono)
 
         session = self.session_provider()
         recorded_classes = set(self.active_classes) | self.ledger.get_recording_classes(self.name, session)
@@ -3225,7 +3398,24 @@ class CameraRecorder:
                         final = relabeled_final
 
                 os.replace(tmp, final)
-                duration = round(max(0.0, end_mono - start_mono), 2)
+                duration = round(measured_dur, 2)
+                if audio_sidecar is not None:
+                    audio_output = final.with_name(f"{final.stem}.audio{audio_sidecar.suffix}")
+                    if audio_output.exists() and audio_output != audio_sidecar:
+                        audio_output = final.with_name(
+                            f"{final.stem}.{uuid.uuid4().hex[:8]}.audio{audio_sidecar.suffix}"
+                        )
+                    os.replace(audio_sidecar, audio_output)
+                    audio_sidecar = audio_output
+                    keep_audio_sidecar = True
+                    LOG.info("Saved event audio sidecar to %s", audio_output)
+                if audio_sidecar is not None and shutil.which("ffmpeg"):
+                    final, mux_dur, plan = self._mux_sidecar_audio(final, audio_sidecar, measured_dur)
+                    if mux_dur is not None:
+                        duration = round(mux_dur, 2)
+                    LOG.info("Audio mux %s: reason=%s ratio=%.3f", self.name, plan.reason, plan.ratio)
+                elif audio_sidecar is not None:
+                    LOG.warning("Skipping audio mux for %s: ffmpeg was not found", self.name)
                 ended_iso = now_iso()
                 objects_str = ",".join(sorted(recorded_classes))
 
@@ -3258,11 +3448,76 @@ class CameraRecorder:
                 tmp.unlink(missing_ok=True)
         elif tmp is not None:
             tmp.unlink(missing_ok=True)
+        if audio_sidecar is not None and not keep_audio_sidecar:
+            audio_sidecar.unlink(missing_ok=True)
 
         self.active_classes.clear()
         self.peak_confidence = 0.0
         self.primary_track_id = 0
         self._best_track_candidates.clear()
+
+
+    def _mux_sidecar_audio(
+        self,
+        video_mp4: Path,
+        audio_path: Path,
+        measured_video_dur_s: float,
+    ) -> tuple[Path, float | None, PtsPlan]:
+        aud = self.audio_cfg or {}
+        fmt = str(aud.get("format", "wav")).strip().lower()
+        sample_rate = int(aud.get("sample_rate", 16000))
+        channels = int(aud.get("channels", 1))
+        offset_s = float(aud.get("offset_s", 0.0))
+        bitrate = str(aud.get("bitrate", "64k"))
+        deadband = float(aud.get("pts_deadband", 0.02))
+        min_ratio = float(aud.get("pts_min_ratio", 0.70))
+        max_ratio = float(aud.get("pts_max_ratio", 1.40))
+
+        audio_dur_s = probe_duration_s(audio_path)
+        if audio_dur_s is None and fmt == "s16le" and audio_path.exists():
+            bytes_per_sec = max(1, sample_rate * channels * 2)
+            audio_dur_s = audio_path.stat().st_size / bytes_per_sec
+
+        plan = compute_safe_pts_plan(
+            audio_dur_s,
+            measured_video_dur_s if measured_video_dur_s > 0 else probe_duration_s(video_mp4),
+            min_ratio=min_ratio,
+            max_ratio=max_ratio,
+            deadband=deadband,
+        )
+
+        mux_tmp = video_mp4.with_name(f".{video_mp4.stem}.mux.mp4")
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-i", str(video_mp4)]
+        if offset_s != 0.0:
+            cmd += ["-itsoffset", f"{offset_s:.3f}"]
+        if fmt == "s16le":
+            cmd += ["-f", "s16le", "-ar", str(sample_rate), "-ac", str(channels)]
+        else:
+            cmd += ["-f", fmt]
+        cmd += ["-i", str(audio_path)]
+
+        if plan.should_scale:
+            cmd += [
+                "-filter_complex", f"[0:v]setpts=PTS*{plan.ratio:.6f}[v]",
+                "-map", "[v]", "-map", "1:a:0",
+                "-c:v", "libx264", "-crf", "23", "-preset", "veryfast",
+                *_ffmpeg_cfr_mode_args(),
+            ]
+        else:
+            cmd += ["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"]
+
+        cmd += ["-c:a", "aac", "-b:a", bitrate, "-movflags", "+faststart", str(mux_tmp)]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0)
+            if proc.returncode == 0 and mux_tmp.exists() and mux_tmp.stat().st_size > 0:
+                os.replace(mux_tmp, video_mp4)
+                return video_mp4, probe_duration_s(video_mp4), plan
+            LOG.warning("FFmpeg mux failed for %s: %s", self.name, (proc.stderr or "").strip())
+        except Exception as exc:
+            LOG.warning("FFmpeg mux error for %s: %s", self.name, exc)
+        finally:
+            mux_tmp.unlink(missing_ok=True)
+        return video_mp4, None, plan
 
     def _trim_buffer(self, cutoff: float) -> None:
         while self.buffer and self.buffer[0].timestamp < cutoff:
