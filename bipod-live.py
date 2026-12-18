@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bipod Live v4.3 Audio - supervised multi-camera event recorder (unified backends).
+"""Bipod Live v4.27 Audio - supervised multi-camera event recorder (unified backends).
 
 
 Architecture:
@@ -47,7 +47,7 @@ try:
 except ImportError:  # pragma: no cover
     yaml = None  # type: ignore[assignment]
 
-VERSION = "4.3"
+VERSION = "4.27"
 
 _PERF_PATCHED_V4 = True
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -4235,7 +4235,7 @@ class Supervisor:
                     continue
                 if item[0] == PERFORMANCE_SENTINEL:
                     if isinstance(item[1], str):
-                        LOG.info("%s", item[1])
+                        LOG.debug("%s", item[1])
                     continue
                 if len(item) < 8:
                     continue
@@ -4436,7 +4436,7 @@ class Supervisor:
         infer_status = "ready" if self.infer_ready else "starting"
         if self.infer_proc is not None:
             infer_status += f"(pid={self.infer_proc.pid},restarts={self.infer_restarts})"
-        LOG.info(
+        LOG.debug(
             "Health: infer=%s cameras=[%s] active_events=%d",
             infer_status,
             cams,
@@ -4445,7 +4445,7 @@ class Supervisor:
         if self.storage.enabled and self.storage.max_bytes > 0:
             quota_gib = self.storage.max_bytes / (1024**3)
             quota_percent = 100 * acct["total_archive_bytes"] / self.storage.max_bytes
-            LOG.info(
+            LOG.debug(
                 "Storage: archive=%.2f/%.2fGiB (%.0f%%; cleanup %d%%->%d%%) "
                 "video=%.2f partial=%.2f audio=%.2fGiB disk_free=%.2fGiB (reserve=%.1fGiB)",
                 archive_gib,
@@ -4460,7 +4460,7 @@ class Supervisor:
                 self.storage.min_free / (1024**3),
             )
         else:
-            LOG.info(
+            LOG.debug(
                 "Storage: archive=%.2fGiB (quota disabled; video=%.2f partial=%.2f "
                 "audio=%.2fGiB) disk_free=%.2fGiB (reserve=%.1fGiB)",
                 archive_gib,
@@ -4484,7 +4484,7 @@ class Supervisor:
         ]
         camera_rss = [value for value in camera_rss if value is not None]
         system_memory = psutil.virtual_memory()
-        LOG.info(
+        LOG.debug(
             "Memory: supervisor=%s inference=%s cameras=%s(%d/%d workers) system_available=%s",
             _format_memory_mib(supervisor_rss),
             _format_memory_mib(infer_rss),
@@ -4505,9 +4505,9 @@ class Supervisor:
                 if not self._gpu_memory_warning_logged:
                     LOG.warning("Could not read NVIDIA GPU memory via nvidia-smi: %s", exc)
                     self._gpu_memory_warning_logged = True
-                LOG.info("GPU memory: unavailable")
+                LOG.debug("GPU memory: unavailable")
             else:
-                LOG.info(
+                LOG.debug(
                     "GPU memory: used=%s total=%s",
                     _format_memory_mib(gpu_used),
                     _format_memory_mib(gpu_total),

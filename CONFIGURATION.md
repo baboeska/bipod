@@ -126,7 +126,7 @@ At this point Bipod will:
 3. Record events
 4. Save recordings under `recording.output_dir` (the current `config.yaml` example uses `./events`)
 
-When camera audio is enabled, the capture is temporarily saved while FFmpeg muxes it into the event MP4. The temporary audio file is deleted after the mux attempt; if muxing fails, no separate audio file is retained.
+When camera audio is enabled, the capture is temporarily saved in the system temporary directory—not beside the event MP4—while FFmpeg muxes it into the video. The temporary file is deleted after the mux attempt; if muxing fails, no separate audio file is retained.
 
 Most users can stop here and evaluate results before making further adjustments.
 
@@ -437,7 +437,7 @@ Most users should leave this at:
 level: INFO
 ```
 
-At INFO level, Bipod reports camera/inference health, memory, storage quota and free space at `health.interval_seconds` (30 seconds by default). Per-camera inference timing summaries are emitted every `detection.performance_log_interval_sec` (60 seconds by default) and are included in the rotating log file. Set that interval to `0` to disable performance summaries. Per-frame tracker diagnostics are DEBUG-only; use `level: DEBUG` when investigating tracker behavior.
+Routine health, memory, storage, GPU-memory, and per-camera inference timing summaries are DEBUG-only, reducing recurring noise at INFO level. Use `level: DEBUG` to include them when investigating performance or resource usage. `health.interval_seconds` (30 seconds by default) controls health-summary cadence; `detection.performance_log_interval_sec` (60 seconds by default) controls inference timing-summary cadence. Set the performance interval to `0` to disable those summaries. Warnings, errors, and important lifecycle events remain visible at INFO.
 
 ---
 
@@ -485,7 +485,7 @@ cameras:
       pts_max_ratio: 1.40
 ```
 
-Capture is event-gated: it starts when the camera begins an event recording and stops when the event ends. Audio is held in a temporary file for muxing into the MP4, then that temporary file is deleted. If FFmpeg is missing or muxing fails, the video remains usable but the captured audio is not retained separately. The input format must match the bytes returned by the URL.
+Capture is event-gated: it starts when the camera begins an event recording and stops when the event ends. Audio is held in a temporary file in the system temporary directory for muxing into the MP4, then that file is deleted. It is not written beside the event video. If FFmpeg is missing or muxing fails, the video remains usable but the captured audio is not retained separately. The input format must match the bytes returned by the URL.
 
 | Key | How it is used |
 |---|---|
@@ -640,7 +640,7 @@ Camera-level `junk_filter` values override the global settings. See [Junk Frame 
 
 | Key | Purpose |
 |---|---|
-| `health.interval_seconds` | Interval between worker, memory, storage, and disk health summaries. |
+| `health.interval_seconds` | Interval between DEBUG-only worker, memory, storage, and disk health summaries. |
 | `health.model_load_timeout_seconds` | Time allowed for the inference worker to load its model before recovery is attempted. |
 | `health.inference_timeout_seconds` | Maximum time without inference progress before recovery is attempted. |
 | `health.camera_frame_timeout_seconds` | Maximum time without a camera frame before that camera worker is restarted. |
