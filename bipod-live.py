@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bipod Live v4.26 - supervised multi-camera event recorder (unified backends).
+"""Bipod Live v4.27 - supervised multi-camera event recorder (unified backends).
 
 
 Architecture:
@@ -46,7 +46,7 @@ try:
 except ImportError:  # pragma: no cover
     yaml = None  # type: ignore[assignment]
 
-VERSION = "4.25"
+VERSION = "4.27"
 
 _PERF_PATCHED_V4 = True
 SCRIPT_DIR = Path(__file__).resolve().parent
