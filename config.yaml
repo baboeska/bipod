@@ -45,6 +45,18 @@ cameras:
       enabled: false                       # dark scenes trigger false junk
       min_resolution: 120                  # reject frames smaller than this
       log_interval_seconds: 60             # rate-limit junk warnings
+    audio:
+      enabled: true
+      url: "http://192.168.50.50:82/audio"
+      format: "wav"
+      sample_rate: 16000
+      channels: 1
+      offset_s: 0.0
+      bitrate: "64k"
+      read_timeout_seconds: 15.0
+      pts_deadband: 0.02
+      pts_min_ratio: 0.70
+      pts_max_ratio: 1.40
 
   # Per-camera overrides fully demonstrated:
   # interval: 1.0
