@@ -65,6 +65,7 @@ class VulkanYoloBackend(ImageDetector):
         gpu_index: int = 0,
         class_names: list[str] | None = None,
         use_fp16: bool = True,
+        use_fp16_arithmetic: bool = False,
         nms_iou: float = 0.45,
     ) -> None:
         self.model_path = str(model_path)
@@ -72,6 +73,9 @@ class VulkanYoloBackend(ImageDetector):
         self.input_h = int(input_size)
         self.gpu_index = int(gpu_index)
         self.use_fp16 = bool(use_fp16)
+        # RX 580 (Polaris) reports fp16 arithmetic unsupported (gpuinfo a=0).
+        # Keep this False unless you know the GPU supports fp16 arithmetic.
+        self.use_fp16_arithmetic = bool(use_fp16_arithmetic)
         self.nms_iou = float(nms_iou)
         self.class_names = (
             list(class_names) if class_names is not None else list(COCO_80_CLASSES)
@@ -190,7 +194,7 @@ class VulkanYoloBackend(ImageDetector):
         net.opt.use_vulkan_compute = use_vulkan
         net.opt.use_fp16_packed = bool(self.use_fp16)
         net.opt.use_fp16_storage = bool(self.use_fp16)
-        net.opt.use_fp16_arithmetic = bool(self.use_fp16)
+        net.opt.use_fp16_arithmetic = bool(self.use_fp16 and self.use_fp16_arithmetic)
 
         selected_gpu = self.gpu_index
         if use_vulkan:
