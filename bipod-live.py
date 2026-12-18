@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bipod Live v4.27 Audio - supervised multi-camera event recorder (unified backends).
+"""Bipod Live v4.3 Audio - supervised multi-camera event recorder (unified backends).
 
 
 Architecture:
@@ -47,7 +47,7 @@ try:
 except ImportError:  # pragma: no cover
     yaml = None  # type: ignore[assignment]
 
-VERSION = "4.27"
+VERSION = "4.3"
 
 _PERF_PATCHED_V4 = True
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -4436,11 +4436,13 @@ class Supervisor:
         infer_status = "ready" if self.infer_ready else "starting"
         if self.infer_proc is not None:
             infer_status += f"(pid={self.infer_proc.pid},restarts={self.infer_restarts})"
-        LOG.debug(
-            "Health: infer=%s cameras=[%s] active_events=%d",
+        LOG.info(
+            "Health: infer=%s cameras=[%s] active_events=%d archive=%.2fGiB disk_free=%.2fGiB",
             infer_status,
             cams,
             active_events,
+            archive_gib,
+            free_gib,
         )
         if self.storage.enabled and self.storage.max_bytes > 0:
             quota_gib = self.storage.max_bytes / (1024**3)
@@ -4514,7 +4516,7 @@ class Supervisor:
                 )
 
     def run(self) -> int:
-        interval = float(self.cfg.get("health", {}).get("interval_seconds", 30))
+        interval = float(self.cfg.get("health", {}).get("interval_seconds", 300))
         cleanup_thread = threading.Thread(target=self.storage.run, args=(self.stop_event,), daemon=True)
         cleanup_thread.start()
         self.jpeg_writer.start()
