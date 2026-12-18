@@ -59,14 +59,35 @@ TIMELAPSE_ROOT_NAME = "Bipod_Timelapse"
 DEFAULT_FOLDER_ORDER: list[str] = ["label", "date", "camera"]
 
 
+class LocalTimeFormatter(logging.Formatter):
+    """Formatter that renders log timestamps in the local/system timezone.
+
+    On Windows time.tzset() does not exist, so os.environ["TZ"] alone
+    does not affect logging timestamps. Using datetime.fromtimestamp()
+    with the current system timezone gives the correct local time.
+    """
+    def formatTime(self, record, datefmt=None):
+        dt = datetime.fromtimestamp(record.created)
+        if datefmt:
+            return dt.strftime(datefmt)
+        return dt.strftime("%Y-%m-%d %H:%M:%S,%f")[:-3]
+
+
 def apply_timezone(tz_posix: str | None) -> str:
     """Apply single POSIX TZ string to process environment before logging/spawning."""
     tz_value = str(tz_posix or DEFAULT_TZ_POSIX).strip() or DEFAULT_TZ_POSIX
-    os.environ["TZ"] = tz_value
-    try:
-        time.tzset()
-    except AttributeError:
-        pass
+    if sys.platform == "win32":
+        # Windows C runtime doesn't understand POSIX TZ strings like
+        # "NZST-12NZDT,M9.5.0,M4.1.0/3". Setting os.environ["TZ"] to such
+        # a value causes localtime() to fall back to UTC. Unset it so
+        # Windows uses the system timezone instead.
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = tz_value
+        try:
+            time.tzset()
+        except AttributeError:
+            pass
     return tz_value
 
 
@@ -1482,10 +1503,12 @@ def inference_process(
 ) -> None:
     """Single killable inference process sharing one backend detector across all cameras."""
     _ignore_worker_sigint()
-    logging.basicConfig(
-        level=getattr(logging, str(det_cfg.get("log_level", "INFO")).upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s %(processName)s %(message)s",
-    )
+    _root = logging.getLogger()
+    _root.setLevel(getattr(logging, str(det_cfg.get("log_level", "INFO")).upper(), logging.INFO))
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(LocalTimeFormatter("%(asctime)s %(levelname)s %(processName)s %(message)s"))
+    _root.handlers.clear()
+    _root.addHandler(_handler)
     cv2.setNumThreads(1)
     detector = None
     try:
