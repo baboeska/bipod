@@ -35,7 +35,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 
 import cv2
 import numpy as np
@@ -313,6 +313,8 @@ class PtsPlan:
     reason: str
     audio_dur_s: float | None
     video_dur_s: float | None
+    target_dur_s: float | None = None
+    target_fps: float | None = None
 
 
 def probe_duration_s(media_path: Path, timeout_s: float = 5.0) -> float | None:
@@ -337,29 +339,41 @@ def probe_duration_s(media_path: Path, timeout_s: float = 5.0) -> float | None:
         return None
 
 
-def compute_safe_pts_plan(
+def compute_audio_duration_plan(
     audio_dur_s: float | None,
     video_dur_s: float | None,
+    frame_count: int,
     *,
-    min_ratio: float = 0.70,
-    max_ratio: float = 1.40,
-    deadband: float = 0.02,
-    min_duration_s: float = 0.5,
+    offset_s: float = 0.0,
 ) -> PtsPlan:
-    if not audio_dur_s or not video_dur_s:
+    if audio_dur_s is None or video_dur_s is None:
         return PtsPlan(1.0, False, "missing_duration", audio_dur_s, video_dur_s)
-    if not (_math.isfinite(audio_dur_s) and _math.isfinite(video_dur_s)):
+    if not all(_math.isfinite(value) for value in (audio_dur_s, video_dur_s, offset_s)):
         return PtsPlan(1.0, False, "non_finite_duration", audio_dur_s, video_dur_s)
-    if audio_dur_s < min_duration_s or video_dur_s < min_duration_s:
-        return PtsPlan(1.0, False, "clip_too_short", audio_dur_s, video_dur_s)
+    if audio_dur_s <= 0 or video_dur_s <= 0:
+        return PtsPlan(1.0, False, "invalid_duration", audio_dur_s, video_dur_s)
 
-    ratio = audio_dur_s / video_dur_s
-    if abs(ratio - 1.0) <= deadband:
-        return PtsPlan(1.0, False, "within_deadband", audio_dur_s, video_dur_s)
-    if ratio < min_ratio or ratio > max_ratio:
-        clamped = max(min_ratio, min(max_ratio, ratio))
-        return PtsPlan(clamped, False, "outside_clamp_band", audio_dur_s, video_dur_s)
-    return PtsPlan(ratio, True, "scaled_to_audio", audio_dur_s, video_dur_s)
+    target_dur_s = audio_dur_s + offset_s
+    if target_dur_s <= 0:
+        return PtsPlan(1.0, False, "offset_exceeds_audio_duration", audio_dur_s, video_dur_s)
+    if frame_count <= 0:
+        return PtsPlan(1.0, False, "missing_video_frames", audio_dur_s, video_dur_s)
+
+    ratio = target_dur_s / video_dur_s
+    target_fps = frame_count / target_dur_s
+    if not (_math.isfinite(ratio) and _math.isfinite(target_fps)) or target_fps <= 0:
+        return PtsPlan(1.0, False, "invalid_target_rate", audio_dur_s, video_dur_s)
+    should_scale = not _math.isclose(target_dur_s, video_dur_s, rel_tol=0.0, abs_tol=1e-6)
+    reason = "matched_audio_duration" if should_scale else "already_matches"
+    return PtsPlan(
+        ratio,
+        should_scale,
+        reason,
+        audio_dur_s,
+        video_dur_s,
+        target_dur_s,
+        target_fps,
+    )
 
 
 class EventSidecarAudioCapture:
@@ -422,6 +436,125 @@ class EventSidecarAudioCapture:
         LOG.warning("Event audio capture produced no data for %s", self.out_path)
         return None
 # --- end BIPOD_EVENT_AUDIO_PATCH_V1 ---
+
+
+class RcloneUploader:
+    """Uploads completed event files asynchronously without deleting local copies."""
+
+    def __init__(self, cfg: dict[str, Any], output_root: Path) -> None:
+        self.enabled = bool(cfg.get("enabled", False))
+        self.upload_videos = bool(cfg.get("upload_videos", True))
+        self.upload_snapshots = bool(cfg.get("upload_snapshots", True))
+        self.output_root = output_root.resolve()
+        self.destination = str(cfg.get("destination", "")).strip().rstrip("/")
+        self.config_file = (
+            resolve_path(cfg["config_file"])
+            if cfg.get("config_file") is not None
+            else None
+        )
+        self.upload_timeout_s = max(1.0, float(cfg.get("upload_timeout_seconds", 600)))
+        self.shutdown_timeout_s = max(1.0, float(cfg.get("shutdown_timeout_seconds", 30)))
+        self._queue: queue.Queue[tuple[Path, str, str]] = queue.Queue(maxsize=256)
+        self._stopping = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        if not self.enabled:
+            return
+
+        executable = str(cfg.get("executable", "rclone")).strip()
+        resolved_executable = shutil.which(executable)
+        if resolved_executable is None:
+            raise ValueError(f"rclone.enabled is true but executable {executable!r} was not found")
+        self.executable = resolved_executable
+        self._thread = threading.Thread(target=self._worker, name="rclone-upload", daemon=True)
+        self._thread.start()
+        LOG.info(
+            "rclone uploads enabled: destination=%s videos=%s snapshots=%s",
+            self.destination,
+            self.upload_videos,
+            self.upload_snapshots,
+        )
+
+    def enqueue_event(
+        self,
+        video_path: Path,
+        snapshots: list[Path],
+    ) -> None:
+        if self.upload_videos:
+            self.enqueue(video_path, "video")
+        if self.upload_snapshots:
+            for snapshot in snapshots:
+                self.enqueue(snapshot, "event snapshot")
+
+    def enqueue_snapshot(self, snapshot_path: Path) -> None:
+        if self.upload_snapshots:
+            self.enqueue(snapshot_path, "timelapse snapshot")
+
+    def enqueue(self, source_path: Path, kind: str) -> None:
+        if not self.enabled:
+            return
+        source = source_path.resolve()
+        try:
+            relative = source.relative_to(self.output_root)
+        except ValueError:
+            LOG.warning("Skipping rclone upload outside recording.output_dir: %s", source)
+            return
+        destination = f"{self.destination}/{relative.as_posix()}"
+        try:
+            self._queue.put_nowait((source, destination, kind))
+        except queue.Full:
+            LOG.error("rclone upload queue is full; keeping local file without queueing: %s", source)
+
+    def _worker(self) -> None:
+        while not self._stopping.is_set() or not self._queue.empty():
+            try:
+                source, destination, kind = self._queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            try:
+                deadline = time.monotonic() + 30.0
+                while not source.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                if not source.is_file():
+                    LOG.warning("rclone upload source did not appear; keeping local state: %s", source)
+                    continue
+
+                cmd = [self.executable]
+                if self.config_file is not None:
+                    cmd.extend(["--config", str(self.config_file)])
+                cmd.extend(["copyto", str(source), destination])
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=self.upload_timeout_s,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    LOG.warning("rclone upload failed for %s: %s", source, exc)
+                    continue
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "").strip()[-1000:]
+                    LOG.warning("rclone upload failed for %s: %s", source, detail or "unknown error")
+                    continue
+                if kind == "video":
+                    LOG.info("rclone uploaded %s to %s", source, destination)
+                else:
+                    LOG.debug("rclone uploaded %s to %s (%s)", source, destination, kind)
+            finally:
+                self._queue.task_done()
+
+    def close(self) -> None:
+        if self._thread is None:
+            return
+        self._stopping.set()
+        self._thread.join(timeout=self.shutdown_timeout_s)
+        if self._thread.is_alive():
+            LOG.warning(
+                "rclone shutdown timed out with %d queued upload(s); local files are retained",
+                self._queue.qsize(),
+            )
+        self._thread = None
 
 
 class AsyncJpegWriter:
@@ -775,6 +908,34 @@ def validate_config(cfg: dict[str, Any]) -> None:
     _check_range(health.get("inference_timeout_seconds", 90), "health.inference_timeout_seconds must be >0", gt=0.0)
     _check_range(health.get("camera_frame_timeout_seconds", 45), "health.camera_frame_timeout_seconds must be >0", gt=0.0)
 
+    rclone = _ensure_dict(cfg.get("rclone", {}), "'rclone' must be a YAML mapping")
+    for key in ("enabled", "upload_videos", "upload_snapshots"):
+        if key in rclone and not isinstance(rclone[key], bool):
+            raise ValueError(f"rclone.{key} must be true or false")
+    if rclone.get("enabled", False):
+        destination = str(rclone.get("destination") or "").strip()
+        if not destination or ":" not in destination:
+            raise ValueError("rclone.destination must be an rclone remote path such as 'remote:folder'")
+        if not rclone.get("upload_videos", True) and not rclone.get("upload_snapshots", True):
+            raise ValueError("Enable at least one of rclone.upload_videos or rclone.upload_snapshots")
+        executable = str(rclone.get("executable", "rclone")).strip()
+        if not executable:
+            raise ValueError("rclone.executable must be a non-empty command or path")
+        if shutil.which(executable) is None:
+            raise ValueError(f"rclone.enabled is true but executable {executable!r} was not found")
+        config_file = rclone.get("config_file")
+        if config_file is not None and not resolve_path(config_file).is_file():
+            raise ValueError("rclone.config_file must point to an existing rclone.conf file")
+        _check_range(
+            rclone.get("upload_timeout_seconds", 600),
+            "rclone.upload_timeout_seconds must be >0",
+            gt=0.0,
+        )
+        _check_range(
+            rclone.get("shutdown_timeout_seconds", 30),
+            "rclone.shutdown_timeout_seconds must be >0",
+            gt=0.0,
+        )
 
 def sd_notify(message: str) -> None:
     """Best-effort systemd notification; no-op outside a Type=notify service."""
@@ -2432,9 +2593,22 @@ class MeshCoreNotifier:
         self.tcp_port = int(mcfg.get("tcp_port", 5000))
         self.channel_index = int(mcfg.get("channel_index", 0))
         self.recipient = str(mcfg.get("recipient") or "").strip() or None
-        self.classes = {str(c).lower() for c in (mcfg.get("classes") or ["person"])}
+        self.classes = {
+            str(c).strip().lower()
+            for c in (mcfg.get("classes") or ["person"])
+            if str(c).strip()
+        }
         self.cooldown = max(5.0, float(mcfg.get("cooldown_seconds", 60.0)))
         self.prefix = str(mcfg.get("prefix", "Bipod")).strip() or "Bipod"
+        if self.enabled:
+            if self.transport not in {"serial", "ble", "tcp"}:
+                raise ValueError("meshcore.transport must be one of: serial, ble, tcp")
+            if self.transport in {"ble", "tcp"} and not self.port:
+                raise ValueError(f"meshcore.port is required when transport is {self.transport!r}")
+            if self.transport == "tcp" and not 1 <= self.tcp_port <= 65535:
+                raise ValueError("meshcore.tcp_port must be between 1 and 65535")
+            if self.recipient is None and self.channel_index < 0:
+                raise ValueError("meshcore.channel_index must be >= 0")
         self._last_sent: dict[str, float] = {}
         self._q: queue.Queue[str] = queue.Queue(maxsize=16)
         self._stop = threading.Event()
@@ -2454,17 +2628,19 @@ class MeshCoreNotifier:
     def notify(self, camera: str, class_name: str, track_id: int) -> None:
         if not self.enabled:
             return
-        if self.classes and class_name.lower() not in self.classes:
+        normalized_class = str(class_name or "").strip().lower()
+        if not normalized_class or (self.classes and normalized_class not in self.classes):
             return
         now = time.monotonic()
         if now - self._last_sent.get(camera, 0.0) < self.cooldown:
             return
-        self._last_sent[camera] = now
-        msg = f"{self.prefix}: {class_name} on {camera} (#{track_id}) @ {time.strftime('%H:%M:%S')}"
+        msg = f"{self.prefix}: {normalized_class} on {camera} (#{track_id}) @ {time.strftime('%H:%M:%S')}"
         try:
             self._q.put_nowait(msg)
         except queue.Full:
-            pass
+            LOG.warning("MeshCore notification queue is full; dropping alert for %s on %s", normalized_class, camera)
+            return
+        self._last_sent[camera] = now
 
     def _run_loop(self) -> None:
         try:
@@ -2531,6 +2707,19 @@ class MeshCoreNotifier:
                 await mc.disconnect()
             except Exception:
                 pass
+
+
+class TrackNotifier(Protocol):
+    def notify(self, camera: str, class_name: str, track_id: int) -> None: ...
+
+
+class CompositeNotifier:
+    def __init__(self, *notifiers: TrackNotifier) -> None:
+        self.notifiers = notifiers
+
+    def notify(self, camera: str, class_name: str, track_id: int) -> None:
+        for notifier in self.notifiers:
+            notifier.notify(camera, class_name, track_id)
 
 
 def _mesh_allow_and_cooldown(
@@ -2601,7 +2790,7 @@ class TrackLedger:
         writer: TrackCsvWriter | None,
         expiry_seconds: float = 15.0,
         min_duration_seconds: float = 0.0,
-        notifier: MeshtasticNotifier | None = None,
+        notifier: TrackNotifier | None = None,
     ) -> None:
         self.writer = writer
         self.notifier = notifier
@@ -3061,6 +3250,7 @@ class CameraRecorder:
         ledger: TrackLedger,
         session_provider: Callable[[], int],
         jpeg_writer: AsyncJpegWriter | None = None,
+        rclone_uploader: RcloneUploader | None = None,
     ):
         self.name = name
         self.cfg = cfg
@@ -3069,6 +3259,7 @@ class CameraRecorder:
         self.ledger = ledger
         self.session_provider = session_provider
         self.jpeg_writer = jpeg_writer
+        self.rclone_uploader = rclone_uploader
         self.rec = cfg.get("recording", {})
         self.folder_order = _resolve_folder_order(self.rec.get("folder_order"))
         self.pre_seconds = max(0.0, float(self.rec.get("prebuffer_seconds", 8.0)))
@@ -3315,10 +3506,10 @@ class CameraRecorder:
                     ),
                 }
 
-    def _export_best_track_snapshots(self, final_path: Path) -> None:
+    def _export_best_track_snapshots(self, final_path: Path) -> list[Path]:
         """Export highest-probability per-track plain JPEG snapshots next to the event video."""
         if not self._best_track_candidates:
-            return
+            return []
         snap_cfg = _get_snapshot_cfg(self.cfg)
         cam_cfg = self.cfg.get("cameras", {}).get(self.name)
         cam_cfg = cam_cfg if isinstance(cam_cfg, dict) else {}
@@ -3331,7 +3522,7 @@ class CameraRecorder:
         default_enabled = snap_cfg.get("enabled", True)
         enabled = bool(cam_snap.get("enabled", default_enabled))
         if not enabled:
-            return
+            return []
 
         raw_mode = cam_snap.get(
             "mode",
@@ -3362,6 +3553,7 @@ class CameraRecorder:
 
         snap_dir = final_path.parent
         exported_count = 0
+        exported_paths: list[Path] = []
 
         for tid, cand in sorted(self._best_track_candidates.items()):
             conf_f = float(cand.get("confidence", 0.0) or 0.0)
@@ -3391,9 +3583,11 @@ class CameraRecorder:
             )
             if written:
                 exported_count += 1
+                exported_paths.append(snap_dir / snap_name)
 
         if exported_count > 0:
             LOG.info("Exported %d track JPEG snapshot(s) to %s", exported_count, snap_dir)
+        return exported_paths
 
     def _finish(self, end_mono: float) -> None:
         if self.writer is None:
@@ -3426,7 +3620,7 @@ class CameraRecorder:
         audio_sidecar = self.audio_capture.stop() if self.audio_capture is not None else None
         self.audio_capture = None
         self.audio_tmp = None
-        keep_audio_sidecar = False
+        audio_muxed = False
         measured_dur = max(0.0, end_mono - start_mono)
 
         session = self.session_provider()
@@ -3453,23 +3647,30 @@ class CameraRecorder:
 
                 os.replace(tmp, final)
                 duration = round(measured_dur, 2)
-                if audio_sidecar is not None:
-                    audio_output = final.with_name(f"{final.stem}.audio{audio_sidecar.suffix}")
-                    if audio_output.exists() and audio_output != audio_sidecar:
-                        audio_output = final.with_name(
-                            f"{final.stem}.{uuid.uuid4().hex[:8]}.audio{audio_sidecar.suffix}"
-                        )
-                    os.replace(audio_sidecar, audio_output)
-                    audio_sidecar = audio_output
-                    keep_audio_sidecar = True
-                    LOG.info("Saved event audio sidecar to %s", audio_output)
                 if audio_sidecar is not None and shutil.which("ffmpeg"):
-                    final, mux_dur, plan = self._mux_sidecar_audio(final, audio_sidecar, measured_dur)
+                    final, mux_dur, plan, audio_muxed = self._mux_sidecar_audio(
+                        final, audio_sidecar, measured_dur, self.frames_written
+                    )
                     if mux_dur is not None:
                         duration = round(mux_dur, 2)
-                    LOG.info("Audio mux %s: reason=%s ratio=%.3f", self.name, plan.reason, plan.ratio)
+                    LOG.info(
+                        "Audio mux %s: reason=%s ratio=%.3f output_fps=%s",
+                        self.name,
+                        plan.reason,
+                        plan.ratio,
+                        f"{plan.target_fps:.3f}" if plan.target_fps is not None else "unchanged",
+                    )
+                    if not audio_muxed:
+                        LOG.warning(
+                            "Audio mux failed for %s; temporary captured audio will be discarded",
+                            self.name,
+                        )
                 elif audio_sidecar is not None:
-                    LOG.warning("Skipping audio mux for %s: ffmpeg was not found", self.name)
+                    LOG.warning(
+                        "Skipping audio mux for %s: ffmpeg was not found; temporary captured audio "
+                        "will be discarded",
+                        self.name,
+                    )
                 ended_iso = now_iso()
                 objects_str = ",".join(sorted(recorded_classes))
 
@@ -3486,7 +3687,12 @@ class CameraRecorder:
                         "protected": False,
                     }
                 )
-                self._export_best_track_snapshots(final_path=final)
+                snapshots = self._export_best_track_snapshots(final_path=final)
+                if self.rclone_uploader is not None:
+                    self.rclone_uploader.enqueue_event(
+                        final,
+                        snapshots,
+                    )
                 LOG.info(
                     "Finished event %s on %s (%.1fs, label=%s, objects=%s)",
                     event_id,
@@ -3502,8 +3708,11 @@ class CameraRecorder:
                 tmp.unlink(missing_ok=True)
         elif tmp is not None:
             tmp.unlink(missing_ok=True)
-        if audio_sidecar is not None and not keep_audio_sidecar:
-            audio_sidecar.unlink(missing_ok=True)
+        if audio_sidecar is not None:
+            try:
+                audio_sidecar.unlink(missing_ok=True)
+            except OSError:
+                LOG.exception("Could not remove temporary event audio capture %s", audio_sidecar)
 
         self.active_classes.clear()
         self.peak_confidence = 0.0
@@ -3516,62 +3725,79 @@ class CameraRecorder:
         video_mp4: Path,
         audio_path: Path,
         measured_video_dur_s: float,
-    ) -> tuple[Path, float | None, PtsPlan]:
+        frame_count: int,
+    ) -> tuple[Path, float | None, PtsPlan, bool]:
         aud = self.audio_cfg or {}
         fmt = str(aud.get("format", "wav")).strip().lower()
         sample_rate = int(aud.get("sample_rate", 16000))
         channels = int(aud.get("channels", 1))
         offset_s = float(aud.get("offset_s", 0.0))
         bitrate = str(aud.get("bitrate", "64k"))
-        deadband = float(aud.get("pts_deadband", 0.02))
-        min_ratio = float(aud.get("pts_min_ratio", 0.70))
-        max_ratio = float(aud.get("pts_max_ratio", 1.40))
-
         audio_dur_s = probe_duration_s(audio_path)
         if audio_dur_s is None and fmt == "s16le" and audio_path.exists():
             bytes_per_sec = max(1, sample_rate * channels * 2)
             audio_dur_s = audio_path.stat().st_size / bytes_per_sec
 
-        plan = compute_safe_pts_plan(
+        video_dur_s = probe_duration_s(video_mp4)
+        if video_dur_s is None and frame_count > 0:
+            try:
+                source_fps = float(self.rec.get("fps", 15))
+            except (TypeError, ValueError):
+                source_fps = 0.0
+            if source_fps > 0 and _math.isfinite(source_fps):
+                video_dur_s = frame_count / source_fps
+        if video_dur_s is None and measured_video_dur_s > 0:
+            video_dur_s = measured_video_dur_s
+
+        plan = compute_audio_duration_plan(
             audio_dur_s,
-            measured_video_dur_s if measured_video_dur_s > 0 else probe_duration_s(video_mp4),
-            min_ratio=min_ratio,
-            max_ratio=max_ratio,
-            deadband=deadband,
+            video_dur_s,
+            frame_count,
+            offset_s=offset_s,
         )
 
         mux_tmp = video_mp4.with_name(f".{video_mp4.stem}.mux.mp4")
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-i", str(video_mp4)]
-        if offset_s != 0.0:
-            cmd += ["-itsoffset", f"{offset_s:.3f}"]
         if fmt == "s16le":
             cmd += ["-f", "s16le", "-ar", str(sample_rate), "-ac", str(channels)]
         else:
             cmd += ["-f", fmt]
         cmd += ["-i", str(audio_path)]
 
+        if offset_s > 0:
+            cmd += ["-af", f"adelay={offset_s * 1000:.3f}:all=1"]
+        elif offset_s < 0:
+            cmd += ["-af", f"atrim=start={abs(offset_s):.6f},asetpts=PTS-STARTPTS"]
+
         if plan.should_scale:
             cmd += [
-                "-filter_complex", f"[0:v]setpts=PTS*{plan.ratio:.6f}[v]",
+                "-filter_complex", f"[0:v]setpts=PTS*{plan.ratio:.9f}[v]",
                 "-map", "[v]", "-map", "1:a:0",
                 "-c:v", "libx264", "-crf", "23", "-preset", "veryfast",
+                "-r", f"{plan.target_fps:.9f}",
                 *_ffmpeg_cfr_mode_args(),
             ]
         else:
             cmd += ["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"]
 
+        if plan.target_dur_s is not None:
+            cmd += ["-t", f"{plan.target_dur_s:.6f}"]
         cmd += ["-c:a", "aac", "-b:a", bitrate, "-movflags", "+faststart", str(mux_tmp)]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0)
             if proc.returncode == 0 and mux_tmp.exists() and mux_tmp.stat().st_size > 0:
                 os.replace(mux_tmp, video_mp4)
-                return video_mp4, probe_duration_s(video_mp4), plan
+                return video_mp4, probe_duration_s(video_mp4), plan, True
             LOG.warning("FFmpeg mux failed for %s: %s", self.name, (proc.stderr or "").strip())
         except Exception as exc:
             LOG.warning("FFmpeg mux error for %s: %s", self.name, exc)
         finally:
             mux_tmp.unlink(missing_ok=True)
-        return video_mp4, None, plan
+            try:
+                audio_path.unlink(missing_ok=True)
+            except OSError:
+                LOG.exception("Could not remove temporary event audio capture %s", audio_path)
+        return video_mp4, None, plan, False
 
     def _trim_buffer(self, cutoff: float) -> None:
         while self.buffer and self.buffer[0].timestamp < cutoff:
@@ -3627,6 +3853,7 @@ class TimelapseScheduler:
         output_root: Path,
         cam_timelapse_overrides: dict[str, dict[str, Any] | None] | None = None,
         jpeg_writer: AsyncJpegWriter | None = None,
+        rclone_uploader: RcloneUploader | None = None,
     ) -> None:
         self.cfg = cfg
         self.output_root = output_root
@@ -3637,6 +3864,7 @@ class TimelapseScheduler:
         self.default_quality = max(1, min(100, int(self.tl_cfg.get("jpeg_quality", 85))))
         self.min_free_gb = max(0.0, float(self.tl_cfg.get("min_free_disk_gb", 5.0)))
         self.jpeg_writer = jpeg_writer
+        self.rclone_uploader = rclone_uploader
         self._last_saved_mono: dict[str, float] = {}
         self._last_disk_warn_mono: float = 0.0
         self._last_err_log_mono: dict[str, float] = {}
@@ -3706,6 +3934,8 @@ class TimelapseScheduler:
         final_path = target_dir / filename
         written = _submit_jpeg(packet.frame, final_path, quality, self.jpeg_writer)
         if written:
+            if self.rclone_uploader is not None:
+                self.rclone_uploader.enqueue_snapshot(final_path)
             return True
         self._log_throttled_error(cam_name, f"failed writing JPEG {final_path}")
         return False
@@ -3734,6 +3964,11 @@ class Supervisor:
         self._session_lock = threading.Lock()
         self.output = resolve_path(cfg.get("recording", {}).get("output_dir", "Bipod_Events"))
         self.output.mkdir(parents=True, exist_ok=True)
+        rclone_cfg = cfg.get("rclone", {})
+        self.rclone_uploader = RcloneUploader(
+            rclone_cfg if isinstance(rclone_cfg, dict) else {},
+            self.output,
+        )
         folder_order = _resolve_folder_order(cfg.get("recording", {}).get("folder_order"))
         self.storage = StorageManager(cfg.get("storage", {}), self.output, folder_order=folder_order)
 
@@ -3748,7 +3983,7 @@ class Supervisor:
             writer=self.track_writer,
             expiry_seconds=float(tracks_cfg.get("expiry_seconds", 15.0)),
             min_duration_seconds=float(tracks_cfg.get("min_duration_seconds", 0.0)),
-            notifier=self.notifier,
+            notifier=CompositeNotifier(self.notifier, self.meshcore_notifier),
         )
 
         self.frame_queues: dict[str, mp.Queue] = {}
@@ -3798,6 +4033,7 @@ class Supervisor:
             output_root=self.output,
             cam_timelapse_overrides=self.cam_timelapse_overrides,
             jpeg_writer=self.jpeg_writer,
+            rclone_uploader=self.rclone_uploader,
         )
 
         self.infer_proc: mp.Process | None = None
@@ -3825,6 +4061,7 @@ class Supervisor:
                 self.ledger,
                 self.current_session,
                 jpeg_writer=self.jpeg_writer,
+                rclone_uploader=self.rclone_uploader,
             )
 
 
@@ -4294,6 +4531,7 @@ class Supervisor:
         self.notifier.stop()
         self.meshcore_notifier.stop()
         self.jpeg_writer.stop()
+        self.rclone_uploader.close()
         self.storage.cleanup_once()
         self.storage.close()
 

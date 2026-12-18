@@ -2,38 +2,20 @@
 
 # BIPOD
 
-**AI-Powered Computer Vision Tools for Images, Video, and Live Cameras**
+**Local computer-vision tools for image collections, recorded video, and live cameras**
 
-> **Help humans spend less time watching footage and more time reviewing events.**
->
-> This is currently experimental software.
+BIPOD turns visual media into material that is quicker to review: sorted image folders, timestamped video detections, and event clips from live cameras. Processing runs locally using a configured model and inference backend; these tools do not require a BIPOD cloud service.
 
-
-# "This helps you find events in images, live video, camera recordings, as they happened without manually reviewing everything."
-
-
-BIPOD is a collection of practical computer vision tools designed to turn large photo libraries, video archives, and live camera streams into searchable events.
-
-Whether you're sorting thousands of wildlife photos, searching CCTV footage for a vehicle, or monitoring cameras in real time, BIPOD helps transform unstructured visual data into useful information.
-
-BIPOD supports multiple hardware platforms including:
-
-- NVIDIA GPUs (TensorRT)
-- Intel CPUs and iGPUs (OpenVINO)
-- AMD CPUs (OpenVINO)
-- Rockchip NPUs (RKNN)
-- Raspberry Pi (work in progress)
+The repository includes three media-processing programs and a small web interface.
 
 ---
 
 # What Can BIPOD Do?
 
 
-## 📹 Live Camera Monitoring
+## Live Camera Recording
 
-Monitor multiple cameras in real time and record only meaningful activity.
-
-Instead of continuously recording empty footage, BIPOD records events and maintains searchable records.
+`bipod-live.py` supervises camera-capture and inference workers, tracks detections, and records clips when configured classes trigger an event. Clips include configurable pre- and post-event footage. Cameras can also capture audio for muxing into event videos, save event snapshots, and produce periodic timelapse images.
 
 Typical uses:
 
@@ -45,31 +27,23 @@ Typical uses:
 
 ---
 
-# Key Features
+# Capabilities
 
 - Hardware-accelerated inference (TensorRT, OpenVINO, RKNN)
 - ByteTrack object tracking
-- Automatic image sorting
-- Searchable event databases
-- Snapshot extraction
-- SQLite indexing
-- <img width="1451" height="370" alt="camerasql" src="https://github.com/user-attachments/assets/fa1397a2-34cb-4c57-849f-2760b7b03813" />
-
-- Event-based recording
-- Corruption handling and fault tolerance
-- Automatic camera reconnects
-- Recovery of interrupted recordings
-- Local-first operation
-- No cloud dependency
-- Meshtastic support for remote notifications
-- <img width="1876" height="280" alt="cameralogs" src="https://github.com/user-attachments/assets/39f2f480-7f58-4908-93b1-31e0d4deec5b" />
+- Image sorting into object-category folders
+- Offline video analysis with per-object event rows and representative snapshots
+- Live event recording with tracking, SQLite indexing, and optional per-camera audio
+- Camera reconnection and recovery paths for interrupted work
+- Local logs and configurable storage cleanup
+- Optional Meshtastic and MeshCore notifications for newly tracked objects
 
 
 ---
 
-## 🎬 Video Event Extraction
+## Offline Video Analysis
 
-Process video archives and generate searchable event databases.
+`bipod-video.py` scans existing video files, samples frames, tracks detections within each video, and exports searchable CSV reports and snapshots. It analyzes the source; it is not a continuous recorder and does not create a new event video for each detection.
 
 Instead of watching hours of footage, search for:
 
@@ -83,20 +57,12 @@ Bird
 
 and jump directly to the relevant timestamp.
 
-Outputs include:
-<img width="1343" height="153" alt="logs" src="https://github.com/user-attachments/assets/ad46d610-058a-4d39-a5a2-ad40568d09b3" />
-```text  
-events.csv
-video_summary.csv
-snapshots
-failures.csv
-```
-<img width="700" height="280" alt="snapshots" src="https://github.com/user-attachments/assets/42da7149-e7ea-4a82-9882-b5773b79b469" />
-Example:
+Typical output includes `events.csv` (tracked-object events), `video_summary.csv` (one summary per source video), `snapshots/`, and `failures.csv`.
+Example columns (the CSV contains additional metadata columns):
 
 ```csv
-video_file,class_name,start_time_sec,end_time_sec,peak_confidence
-cam_front.mp4,person,145.2,167.8,0.89
+video_file,video_primary_class,class_name,start_time_sec,end_time_sec,duration_sec,peak_confidence,track_id
+cam_front.mp4,person,person,145.2,167.8,22.6,0.89,4
 ```
 
 Typical uses:
@@ -109,21 +75,9 @@ Typical uses:
 
 ---
 
-# Supported Backends
+## Image Sorting
 
-| Backend | Hardware | Typical Use |
-|----------|----------|------------|
-| TensorRT | NVIDIA GPUs | Maximum performance |
-| OpenVINO | Intel CPUs, Intel iGPU, AMD CPUs | General-purpose systems |
-| RKNN | RK3588, RK3588S, RK3568 | Edge AI devices |
-
-<img width="1536" height="1024" alt="Designer (1)" src="https://github.com/user-attachments/assets/d2f545c6-20f4-41f2-87fa-1c0f6dc82098" />
-
----
-
-## 📷 Image Sorting
-
-Scan large image collections and automatically sort photos into folders based on detected objects.
+`bipod-image.py` scans a directory of still images and routes each image into category folders based on configured detections. It supports combined categories, copying an image into each matching category, or selecting one category. `--dry-run` previews routing without writing sorted files.
 
 <img width="1353" height="441" alt="picturefolders" src="https://github.com/user-attachments/assets/d5f55e6e-7f0b-47b3-b317-0a962548b844" />
 
@@ -157,53 +111,35 @@ Typical uses:
 | **bipod-image.py** | Image analysis and automatic sorting |
 | **bipod-video.py** | Offline video event extraction |
 | **bipod-live.py** | Real-time multi-camera monitoring |
+| **bipod-server.py** | Web pages for cameras, configuration, logs, and saved media |
 
 ---
 
-# How BIPOD Works
+## Web Interface
+
+Run `bipod-server.py` in a separate terminal, normally alongside the live recorder, then open `http://localhost:6195/`. The interface includes camera pages, a config view, a log tail, and a browser for event and timelapse media. It has no authentication and listens on all interfaces by default, so keep it on a trusted network. See [the server guide](./docs/bipod-server.md) for details.
+
+# How the Tools Differ
 
 ```text
-Cameras / Images / Videos
-            │
-            ▼
-     Object Detection
-            │
-            ▼
-      Object Tracking
-            │
-            ▼
-       Event Analysis
-            │
-            ▼
- Searchable Outputs
+Still images   -> detect -> sort into folders
+Recorded video -> sample -> detect/track -> CSV events and snapshots
+Live cameras   -> capture -> detect/track -> event clips and archive
 ```
 
-Outputs may include:
-
-- Sorted image folders
-- Event databases
-- Snapshots
-- SQLite archives
-- Event recordings
-- Tracking logs
+Image sorting routes each image independently. The offline-video and live-camera tools also track detections over time.
 
 ---
 
-# Hardware Support
+# Inference Backends
 
-| Platform | Status |
-|-----------|--------|
-| Windows | ✅ Production Ready |
-| Linux | ✅ Production Ready |
-| WSL2 | ✅ Production Ready |
-| NVIDIA RTX | ✅ Production Ready |
-| Intel CPU | ✅ Production Ready |
-| AMD CPU | ✅ Production Ready |
-| Intel iGPU | ✅ Production Ready |
-| RK3588 / RK3588S | ✅ Production Ready |
-| RK3568 | ✅ Supported |
-| Raspberry Pi 4 | 🚧 Testing |
-| Raspberry Pi 5 | 🚧 Testing |
+| Backend | Typical model / hardware |
+|----------|---------------------------|
+| RTX | TensorRT engines on supported NVIDIA GPUs |
+| OpenVINO (`ov`) | OpenVINO models on supported CPU, GPU, or NPU devices |
+| RKNN | RKNN models on supported Rockchip NPU devices |
+
+Model format, runtime packages, drivers, and device must match. Automatic backend selection does not make an unsupported model or device compatible.
 
 ---
 
@@ -220,22 +156,19 @@ Outputs may include:
 
 ## Quick Start
 
-Windows: Open Command prompt, type autoinstall_bipod.bat press enter, wait.
-```bash
+Use the installer appropriate for the operating system and backend. Backend runtimes have different package and driver requirements, so avoid combining every backend's dependencies in one environment.
+
+Windows Command Prompt:
+```cmd
 autoinstall_bipod.bat
-./install-bipod.sh
 ```
 
-Activate VENV
+Linux:
+```bash
+bash install_bipod.sh
 ```
-source bipod-ov-env/bin/activate
-call bipod-ov-env\Scripts\activate
-```
-OR
-```
-source bipod-rtx-env/bin/activate
-call bipod-rtx-env\Scripts\activate
-```
+
+Activate the virtual environment created by your installer before running the examples below.
 
 ---
 
@@ -297,54 +230,19 @@ python bipod-video.py \
 
 ## Live Monitoring
 
-Edit bipod-config.yaml to add your model, cameras and settings.
+Edit [`config.yaml`](./config.yaml) to select a model, define cameras, and configure recording.
 
 ```bash
-python bipod-live.py
+python bipod-live.py --config config.yaml
 ```
 
-Useful options:
+The live program also accepts `--log-level` and `--help`. Run the web interface separately; see [Web Interface](#web-interface).
 
-```text
---check-config
---self-test
---version
-```
+Live files are written below `recording.output_dir` (currently `./events` in the checked-in config). Event videos use the configured label/date/camera folder order. Captured audio is temporarily stored for muxing into the MP4 and deleted afterward; it is not retained separately if muxing fails. The archive index, track CSV, log, event snapshots, and timelapse images are separate outputs. Optional rclone uploads can send new event videos and selected snapshots to a configured remote.
 
 ---
 
-# Detection Priority
-
-Objects are classified by the highest-priority object detected.
-
-Current priority order:
-
-1. Person
-2. Dog
-3. Cat
-4. Bird
-5. Horse
-6. Sheep
-7. Cow
-8. Motorcycle
-9. Bicycle
-10. Car
-11. Truck
-12. Bus
-13. Train
-14. Boat
-
-Example:
-
-```text
-Dog + Car
-```
-
-will be classified as:
-
-```text
-Dog
-```
+For image sorting, choose how images containing multiple classes are routed with the configured sorting mode or `--multi-mode` (a configured value takes precedence). Live and offline-video behavior is controlled by their detection, class-filter, and tracking settings; a single class-priority list does not apply to every tool.
 
 ---
 
@@ -363,15 +261,7 @@ Tile mode improves detection of small or distant objects but requires additional
 
 ---
 
-## Typical Backend Performance
-
-| Backend | Hardware | Approximate Performance Tiles per Second |
-|----------|----------|-------------------------|
-| TensorRT | RTX 4060 Laptop GPU | 60-80 T/sec |
-| OpenVINO | Intel Iris Xe | 30-40 TPS |
-| RKNN | RK3588 | 6-15 FPS |
-
-Actual performance depends on:
+Actual throughput depends on:
 
 - Resolution
 - Model
@@ -454,11 +344,17 @@ BIPOD is designed around a few simple principles:
 
 ---
 
-# License
+# Guides
 
-Apache 2.0
-
-Do good things, share and share alike.
+- [Getting started](./TUTORIAL.md)
+- [Configuration guide](./CONFIGURATION.md)
+- [Live runtime reference](./docs/bipod-live-configuration-reference.md)
+- [Per-camera settings](./docs/cameras.md)
+- [Image sorter guide](./docs/bipod-image-reademe.md)
+- [Offline video guide](./docs/bipod-video-readme.md)
+- [Web server guide](./docs/bipod-server.md)
+- [BIPOD concepts](./docs/useful.md)
+- [Licensing notes](./docs/LICENSE.md)
 
 ---
 
