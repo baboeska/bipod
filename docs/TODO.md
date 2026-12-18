@@ -8,8 +8,7 @@ Working backlog. Categories follow the repo structure: `bipod-live`, `bipod-imag
 
 ### Stability, storage & core reliability
 
-- [ ] **Fix dynamic camera resolution glitch**: lock inference engine to initial input resolution once running; if camera output resolution changes, cleanly restart `bipod-live` afterward for unattended operation
-- [ ] **Get snapshot mode working.
+- [x] **Restart camera worker on resolution changes**: the supervisor replaces the affected capture worker when decoded frame dimensions change, subject to the configured camera restart limit
 - [ ] **Audit inference restart criteria & input filters**: double-check edge cases that trigger unnecessary engine restarts or drop valid frames
 - [ ] **Fix self-test failure on synthetic junk frame**: cosmetic fix so startup self-tests pass cleanly without false-alarm noise
 - [ ] **Decouple timelapse storage limit from event detection**: ensure hitting the timelapse disk quota doesn't silently halt video event detection
@@ -22,7 +21,7 @@ Working backlog. Categories follow the repo structure: `bipod-live`, `bipod-imag
 - [ ] **Flexible detection output (jpg, video, or both)**: allow saving tracked objects as still JPEGs, video clips, or both into the detection folder
 - [ ] **Peak-confidence native snapshot**: grab a full camera-resolution JPEG at the exact frame of highest tracking confidence (both standalone and alongside video clips)
 - [ ] **Burst capture mode**: add option to capture a rapid burst of frames around peak detection confidence
-- [ ] **Peak-confidence thumbnails for web display**: enable `forensics.best_track_snapshots_enabled` by default so each event writes a representative still into `snapshots/` for the media browser to display
+- [ ] **Peak-confidence thumbnails for web display**: confirm the media browser displays the representative JPEGs emitted by `snapshots`
 
 ### Notifications & off-grid comms
 
@@ -52,14 +51,14 @@ Working backlog. Categories follow the repo structure: `bipod-live`, `bipod-imag
 
 ### Docs & repo structure
 
-- [ ] Add a **"Web interface"** section to `README.md` covering `bipod-server.py`:
+- [x] Add a **"Web interface"** section to `README.md` covering `bipod-server.py`:
   - What it is and what it does
   - Port `6195`
   - The pages (Home, Cameras, Config, Log, Browse)
   - That it runs alongside `bipod-live.py`
 - [ ] Mention **`start-bipod.bat`** as the recommended way to launch both together
-- [ ] Note the **config redaction** behaviour (HMAC key env + `origin.*` fields hidden in the web view)
-- [ ] Optionally add `docs/bipod-server.md` with the route table:
+- [x] Note the **config redaction** behaviour (selected HMAC/provenance fields are hidden; camera URLs are not)
+- [x] Add `docs/bipod-server.md` with the route table:
   - `/` — Home
   - `/cams` — Cameras
   - `/config` — Config (redacted)
@@ -123,3 +122,4 @@ Eliminate manual venv activation and streamline x86 setup so users can launch BI
   #!/usr/bin/env bash
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   exec "$SCRIPT_DIR/.venv/bin/python" "$SCRIPT_DIR/bipod.py" "$@"
+  ```

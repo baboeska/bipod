@@ -1,12 +1,7 @@
-Licensing review required before any commercial release.
+# Licensing Notes
 
-Current YOLO/OpenVINO and YOLO/RKNN paths use Ultralytics YOLO.
+This note is not a license grant and does not establish licensing terms for BIPOD.
 
-RF-DETR path may provide a future route that avoids
-Ultralytics-specific licensing considerations.
+Before redistributing the project or using it commercially, confirm the applicable license for the repository and review the separate terms for the models, Python packages, accelerator runtimes, and other third-party components you use. Those terms may differ between backends and model distributions.
 
-Do good things, share wealth.
-
-For great justice.
-
-All your base are belong to us.
+This document is an administrative reminder, not legal advice.

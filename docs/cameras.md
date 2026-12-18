@@ -14,9 +14,9 @@ For most users:
 
 > A simple working configuration is almost always better than a complex configuration that has not yet been validated. 😄
 
-Complete reference for all per-camera configuration options currently supported by `bipod-live.py`.
+Reference for camera-level settings supported by `bipod-live.py`. Only settings that explicitly support a camera override should be placed under `cameras.<name>`; global-only settings remain under their top-level section.
 
-This guide focuses on practical usage rather than implementation details. Every option documented here is read by the current BIPOD Live configuration system and may be defined on a per-camera basis.
+This guide focuses on practical usage rather than implementation details. The current example configuration is [`../config.yaml`](../config.yaml).
 
 ---
 
@@ -24,8 +24,8 @@ This guide focuses on practical usage rather than implementation details. Every 
 
 Before editing camera settings, there are a few behaviours that catch users out more often than anything else.
 
-### `classes` Replaces The Global List
-If a camera defines its own `classes`, it replaces the global list entirely.
+### A Camera `classes` List Overrides Global Class Filtering
+If a camera defines `classes`, only classes in that camera list can pass the allowlist. The camera's `exclude` list still takes precedence.
 
 **Global:**
 ```yaml
@@ -56,8 +56,8 @@ car
 dog
 ```
 
-### `exclude` Always Wins
-If a class appears in both `classes` and `exclude`, it will be removed.
+### Camera `exclude` Always Wins
+The per-camera `exclude` list rejects a class even if it is in that camera's `classes` list. Global `exclude` is applied when no camera-level `classes` allowlist is supplied.
 
 ```yaml
 classes:
@@ -73,19 +73,34 @@ exclude:
 person
 ```
 
-### `classes: []` Is Not The Same As Missing
+### Empty and Missing Camera `classes` Behave Differently
 
-#### Accept Everything
+#### Accept All Classes Globally
 ```yaml
-classes: []
+detection:
+  classes: []
 ```
-Accept any class emitted by the model.
+An empty global allowlist means that no global allowlist is applied (subject to exclusions).
 
-#### Inherit Global Classes
+#### Inherit Global Filtering for a Camera
 ```yaml
-# classes omitted
+# omit cameras.<name>.classes
 ```
-Use whatever is defined under `detection.classes`.
+The camera uses global `detection.classes` and `detection.exclude` settings.
+
+#### Accept No Classes for One Camera
+```yaml
+cameras:
+  quiet_camera:
+    classes: []
+```
+An explicitly empty camera-level `classes` list matches no classes. Omit the key to inherit the global policy.
+
+The effective filtering order is:
+
+1. A camera-level `exclude` always rejects its class.
+2. If camera-level `classes` is supplied, that list determines what remains; global allow/exclude lists are bypassed.
+3. Otherwise, global `classes` is applied when non-empty, then global `exclude`.
 
 ### Unknown Settings Are Ignored
 Typos do not generate errors.
@@ -139,6 +154,46 @@ cameras:
   source: "C:/Videos/test.mp4"
   ```
 
+## Camera Audio
+
+Audio is configured separately for each camera. Capture runs only while that camera has an active recording event.
+
+```yaml
+cameras:
+  driveway:
+    source: "rtsp://camera/stream"
+    audio:
+      enabled: true
+      url: "http://camera/audio"
+      format: wav
+      sample_rate: 16000
+      channels: 1
+      offset_s: 0.0
+      bitrate: "64k"
+```
+
+When enabled, `audio.url` is required. Supported formats are `wav`, `s16le`, `aac`, and `ogg`. Captured audio is temporarily stored in the system temporary directory for muxing into the MP4, not beside the event video, and deleted afterward. If FFmpeg is missing or muxing fails, no separate audio file is retained. The input format must match the stream bytes; raw `s16le` is interpreted using the configured sample rate and channel count.
+
+| Key | Purpose |
+|---|---|
+| `audio.enabled` | Starts event-gated audio capture when true. |
+| `audio.url` | HTTP audio-stream URL; required when audio is enabled. |
+| `audio.format` | Stream format: `wav`, `s16le`, `aac`, or `ogg`. |
+| `audio.sample_rate` | Sample rate in Hz. Used to interpret raw `s16le` audio. |
+| `audio.channels` | Number of channels. Used to interpret raw `s16le` audio. |
+| `audio.offset_s` | Mux-time audio shift in seconds; positive adds silence before audio, negative trims the start of audio. |
+| `audio.bitrate` | AAC output bitrate used when muxing, for example `64k`. |
+| `audio.read_timeout_seconds` | Maximum HTTP read timeout in seconds. |
+| `audio.pts_deadband` | Legacy setting retained for older configurations; current duration matching does not use it. |
+| `audio.pts_min_ratio` | Legacy setting retained for older configurations; it no longer blocks duration matching. |
+| `audio.pts_max_ratio` | Legacy setting retained for older configurations; it no longer blocks duration matching. |
+
+`sample_rate` and `channels` matter when the input is raw `s16le`; WAV and compressed formats carry their own stream metadata. If muxing is unavailable or fails, BIPOD logs a warning and discards the temporary audio file.
+
+When both durations and the encoded frame count are available, BIPOD targets the audio timeline duration and computes the output frame rate as `video frame count / target duration`. It preserves the captured frames and retimes/re-encodes video with `libx264` when the durations differ; this also applies to short clips and ratios outside the legacy settings. Exact-duration matches can use video stream copy. The `pts_deadband`, `pts_min_ratio`, and `pts_max_ratio` settings are retained for compatibility but no longer gate the correction. Re-encoding can increase event-finalization time, and the FFmpeg build must include `libx264`.
+
+The video may contain pre-event footage from `recording.prebuffer_seconds`, while audio capture starts at the event and has no corresponding audio prebuffer. If needed, a positive `offset_s` roughly equal to the prebuffer can delay audio toward the event point; BIPOD adds silence to the muxed audio and includes that offset in the target video duration. A negative offset trims the start of the muxed audio. Test and verify the resulting clip because audio-stream startup time can vary.
+
 ---
 
 ## Detection Settings
@@ -147,7 +202,7 @@ These settings control how detection runs for a specific camera.
 
 ### `confidence`
 * **Type:** Float
-* **Range:** `0.0` - `1.0`
+* **Range:** greater than `0.0` and at most `1.0`
 * **Description:** Overrides the global confidence threshold.
 
 ```yaml
@@ -193,14 +248,14 @@ interval: 0.5  # Twice per second
 interval: 2.0  # Every two seconds
 ```
 
-#### Current Status
-The setting is validated but is not currently applied by the runtime scheduler. At present, inference timing is still controlled globally via:
+The per-camera value overrides the global inference interval. If omitted, inference uses:
 
 ```yaml
 detection:
-  interval:
+  interval: 1.0
 ```
-*Future releases may use the per-camera value directly.*
+
+The live scheduler uses the per-camera value when deciding how often to submit that camera's frames for inference.
 
 ---
 
@@ -302,11 +357,11 @@ classes:
   - dog
 ```
 
-#### Accept Everything
+#### Accept No Classes
 ```yaml
 classes: []
 ```
-No filtering. Every model output is accepted.
+For a camera-level allowlist, an explicitly empty list matches no classes. Omit the camera-level `classes` key to inherit the global policy. An empty global `detection.classes` list means there is no global allowlist.
 
 #### Typical Examples
 * **People only:**
@@ -405,6 +460,39 @@ jpeg_quality: 90  # Higher image quality
 #### Global-Only Timelapse Options
 These cannot currently be overridden per camera:
 * `min_free_disk_gb`
+
+---
+
+## Event Snapshot Settings
+
+The global `snapshots` section controls the highest-confidence snapshot saved for each tracked object in an event. These JPEGs are written beside the event MP4; they are separate from periodic timelapse images.
+
+```yaml
+snapshots:
+  enabled: true
+  mode: crop               # crop | full
+  crop_padding: 0.15
+  min_confidence: 0.4
+  jpeg_quality: 85
+```
+
+Each setting can be overridden per camera under `cameras.<name>.snapshots` (the legacy singular `snapshot` key is also accepted):
+
+```yaml
+cameras:
+  driveway:
+    source: "rtsp://camera/stream"
+    snapshots:
+      enabled: false
+```
+
+| Key | Purpose |
+|---|---|
+| `snapshots.enabled` | Enables or disables event snapshots. |
+| `snapshots.mode` | `crop` saves a padded object crop; `full` saves the full frame. |
+| `snapshots.crop_padding` | Fractional padding around the object's bounding box in crop mode. |
+| `snapshots.min_confidence` | Minimum confidence required for an event snapshot. |
+| `snapshots.jpeg_quality` | JPEG quality from 1 to 100. |
 
 ---
 
