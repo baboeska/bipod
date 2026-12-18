@@ -13,14 +13,22 @@ import cv2
 BASE = Path(__file__).resolve().parent
 CONFIG_PATH = BASE / "config.yaml"
 
+def _resolve_config_path(value) -> Path:
+    path = Path(os.path.expandvars(str(value))).expanduser()
+    return (path if path.is_absolute() else BASE / path).resolve()
+
 def _log_path() -> Path:
     """Resolve log path from config, falling back to default."""
     try:
         cfg = yaml.safe_load(CONFIG_PATH.read_text()) or {}
-        out = cfg.get("recording", {}).get("output_dir", "Bipod_Events")
-        return (BASE / out / "bipod.log").resolve()
+        log_cfg = cfg.get("logging", {})
+        if isinstance(log_cfg, dict) and log_cfg.get("file"):
+            return _resolve_config_path(log_cfg["file"])
+        rec_cfg = cfg.get("recording", {})
+        output_dir = rec_cfg.get("output_dir", "Bipod_Events") if isinstance(rec_cfg, dict) else "Bipod_Events"
+        return _resolve_config_path(Path(output_dir) / "bipod.log")
     except Exception:
-        return (BASE / "Bipod_Events" / "bipod.log").resolve()
+        return _resolve_config_path("Bipod_Events/bipod.log")
 
 LOG_PATH = _log_path()
 
@@ -90,7 +98,9 @@ def _media_roots() -> dict[str, Path]:
         cfg = yaml.safe_load(CONFIG_PATH.read_text()) or {}
     except Exception:
         pass
-    events = (BASE / cfg.get("recording", {}).get("output_dir", "Bipod_Events")).resolve()
+    rec_cfg = cfg.get("recording", {})
+    output_dir = rec_cfg.get("output_dir", "Bipod_Events") if isinstance(rec_cfg, dict) else "Bipod_Events"
+    events = _resolve_config_path(output_dir)
     timelapse = (events / "Bipod_Timelapse").resolve()
     return {"events": events, "timelapse": timelapse}
 

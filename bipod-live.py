@@ -11,7 +11,6 @@ Architecture:
     per-camera timelapse scheduling, peak-confidence track snapshots,
     stationary vehicle gating, and cleanup.
   * Bounded IPC queues with active request/generation tracking and recovery.
-  * FFMPEG on path is required for audio video muxing.
 """
 from __future__ import annotations
 
@@ -55,6 +54,7 @@ LOG = logging.getLogger("bipod")
 
 READY_SENTINEL = "__BIPOD_READY__"
 HEARTBEAT_SENTINEL = "__BIPOD_INFER_HEARTBEAT__"
+PERFORMANCE_SENTINEL = "__BIPOD_INFER_PERFORMANCE__"
 DEFAULT_TZ_POSIX = "NZST-12NZDT,M9.5.0,M4.1.0/3"
 TIMELAPSE_ROOT_NAME = "Bipod_Timelapse"
 DEFAULT_FOLDER_ORDER: list[str] = ["label", "date", "camera"]
@@ -145,6 +145,15 @@ def _nvidia_memory_usage() -> tuple[int, int]:
 def resolve_path(value: str | Path, base: Path = SCRIPT_DIR) -> Path:
     p = Path(os.path.expandvars(str(value))).expanduser()
     return (p if p.is_absolute() else base / p).resolve()
+
+
+def resolve_log_path(cfg: dict[str, Any]) -> Path:
+    log_cfg = cfg.get("logging", {})
+    if isinstance(log_cfg, dict) and log_cfg.get("file"):
+        return resolve_path(log_cfg["file"])
+    rec_cfg = cfg.get("recording", {})
+    output_dir = rec_cfg.get("output_dir", "Bipod_Events") if isinstance(rec_cfg, dict) else "Bipod_Events"
+    return resolve_path(output_dir) / "bipod.log"
 
 
 def safe_name(value) -> str:
@@ -364,6 +373,7 @@ class EventSidecarAudioCapture:
 
     def start(self) -> None:
         self._stop.clear()
+        LOG.info("Starting event audio capture to %s", self.out_path)
         self._thread = threading.Thread(target=self._run, name="nvr-audio-rx", daemon=True)
         self._thread.start()
 
@@ -378,6 +388,7 @@ class EventSidecarAudioCapture:
             self.out_path.parent.mkdir(parents=True, exist_ok=True)
             resp = _urllib_request.urlopen(req, timeout=timeout)
             with self.out_path.open("wb") as fh:
+                LOG.info("Event audio stream connected; writing to %s", self.out_path)
                 while not self._stop.is_set():
                     chunk = resp.read(4096)
                     if not chunk:
@@ -402,8 +413,11 @@ class EventSidecarAudioCapture:
                 LOG.warning("Event audio capture is still stopping; waiting for its HTTP read to finish")
                 self._thread.join()
             self._thread = None
-        if self.out_path.exists() and self.out_path.stat().st_size > 0:
-            return self.out_path
+        if self.out_path.exists():
+            size_bytes = self.out_path.stat().st_size
+            if size_bytes > 0:
+                LOG.info("Event audio capture stopped: %s (%d bytes)", self.out_path, size_bytes)
+                return self.out_path
         self.out_path.unlink(missing_ok=True)
         LOG.warning("Event audio capture produced no data for %s", self.out_path)
         return None
@@ -1757,7 +1771,7 @@ def inference_process(
 
                     # Log the first 30 updates, then only updates containing detections.
                     if self._debug_updates <= 30 or input_count > 0 or output_count > 0:
-                        LOG.info(
+                        LOG.debug(
                             "[BYTETRACK DEBUG] update=%d input=%d conf=%s "
                             "boxes=%s output=%d tracker_ids=%s",
                             self._debug_updates,
@@ -2180,11 +2194,12 @@ def inference_process(
                 if elapsed >= perf_interval_sec and stats["frames"] > 0:
                     count = stats["frames"]
                     avg = lambda key: stats[key] / count
-                    LOG.info(
+                    performance_summary = (
                         "Performance %s: %.1f fps | frames=%d tiles/frame=%.2f "
                         "detections/frame=%.2f tracks/frame=%.2f | avg ms/frame "
                         "prepare=%.1f backend=%.1f merge_nms=%.1f policy=%.1f "
-                        "tracking=%.1f total=%.1f delivery=%.1f",
+                        "tracking=%.1f total=%.1f delivery=%.1f"
+                    ) % (
                         name,
                         count / max(elapsed, 0.001),
                         int(count),
@@ -2199,16 +2214,25 @@ def inference_process(
                         avg("total_ms"),
                         avg("delivery_ms"),
                     )
+                    try:
+                        output_queue.put_nowait((PERFORMANCE_SENTINEL, performance_summary))
+                    except (queue.Full, OSError, ValueError):
+                        LOG.debug("Inference performance summary queue full; dropping %s", name)
                     handoff_samples = stats["handoff_samples"]
                     if _is_rtx_backend and handoff_samples > 0:
-                        LOG.info(
+                        ipc_summary = (
                             "RTX frame IPC %s: enqueue_to_dequeue=%.1fms "
-                            "raw_frame=%.2fMiB source_jpeg=%.1fKiB",
+                            "raw_frame=%.2fMiB source_jpeg=%.1fKiB"
+                        ) % (
                             name,
                             stats["handoff_ms"] / handoff_samples,
                             stats["frame_payload_bytes"] / handoff_samples / (1024**2),
                             stats["source_jpeg_bytes"] / handoff_samples / 1024,
                         )
+                        try:
+                            output_queue.put_nowait((PERFORMANCE_SENTINEL, ipc_summary))
+                        except (queue.Full, OSError, ValueError):
+                            LOG.debug("Inference IPC summary queue full; dropping %s", name)
                     perf_stats[name] = {
                         "window_start": now_perf,
                         "frames": 0.0,
@@ -2871,10 +2895,20 @@ class StorageManager:
             row = self.db.execute("SELECT COALESCE(SUM(size), 0) FROM events").fetchone()
             indexed_bytes = int(row[0] or 0)
         partial_bytes = 0
+        audio_bytes = 0
         try:
             for p in self.output.glob("**/*.partial.mp4"):
                 try:
                     partial_bytes += p.stat().st_size
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        try:
+            for p in self.output.glob("**/*.audio.*"):
+                try:
+                    if p.is_file():
+                        audio_bytes += p.stat().st_size
                 except OSError:
                     pass
         except OSError:
@@ -2886,9 +2920,16 @@ class StorageManager:
         return {
             "indexed_bytes": indexed_bytes,
             "partial_bytes": partial_bytes,
-            "total_archive_bytes": indexed_bytes + partial_bytes,
+            "audio_bytes": audio_bytes,
+            "total_archive_bytes": indexed_bytes + partial_bytes + audio_bytes,
             "disk_free_bytes": free_bytes,
         }
+
+    @staticmethod
+    def _event_audio_sidecars(video_path: Path) -> list[Path]:
+        sidecars = set(video_path.parent.glob(f"{video_path.stem}.audio.*"))
+        sidecars.update(video_path.parent.glob(f"{video_path.stem}.*.audio.*"))
+        return sorted(path for path in sidecars if path.is_file())
 
     def cleanup_once(self) -> None:
         if not self.enabled:
@@ -2930,15 +2971,28 @@ class StorageManager:
                         continue
                     try:
                         ev_path = Path(raw)
+                        audio_bytes = 0
+                        for sidecar in self._event_audio_sidecars(ev_path):
+                            try:
+                                sidecar_size = sidecar.stat().st_size
+                                sidecar.unlink(missing_ok=True)
+                                audio_bytes += sidecar_size
+                            except FileNotFoundError:
+                                pass
                         ev_path.unlink(missing_ok=True)
                         tracks_dir = ev_path.parent / f"{ev_path.stem}_tracks"
                         if tracks_dir.is_dir():
                             shutil.rmtree(tracks_dir, ignore_errors=True)
                         self.db.execute("DELETE FROM events WHERE id=?", (event_id,))
                         indexed_usage = max(0, indexed_usage - int(size))
-                        total_usage = max(0, total_usage - int(size))
-                        free += int(size)
-                        LOG.info("Removed oldest archive event %s (%d bytes)", event_id, size)
+                        total_usage = max(0, total_usage - int(size) - audio_bytes)
+                        free += int(size) + audio_bytes
+                        LOG.info(
+                            "Removed oldest archive event %s (video=%d audio=%d bytes)",
+                            event_id,
+                            size,
+                            audio_bytes,
+                        )
                     except OSError:
                         LOG.exception("Could not remove archive item %s", raw)
                 self.db.commit()
@@ -3824,7 +3878,8 @@ class Supervisor:
         self.cam_last_packet_at.pop(name, None)
 
     def _start_inference(self) -> None:
-        det = self.cfg.get("detection", {})
+        det = dict(self.cfg.get("detection", {}))
+        det.setdefault("log_level", self.cfg.get("logging", {}).get("level", "INFO"))
         track = self.cfg.get("tracking", {})
         model_path = str(resolve_path(det["model"]))
         device = det.get("device")
@@ -3906,6 +3961,10 @@ class Supervisor:
                     continue
                 if item[0] == HEARTBEAT_SENTINEL:
                     self.infer_last_activity = time.monotonic()
+                    continue
+                if item[0] == PERFORMANCE_SENTINEL:
+                    if isinstance(item[1], str):
+                        LOG.info("%s", item[1])
                     continue
                 if len(item) < 8:
                     continue
@@ -4100,19 +4159,46 @@ class Supervisor:
         free_gib = acct["disk_free_bytes"] / (1024**3)
         idx_gib = acct["indexed_bytes"] / (1024**3)
         part_gib = acct["partial_bytes"] / (1024**3)
+        audio_gib = acct["audio_bytes"] / (1024**3)
+        archive_gib = acct["total_archive_bytes"] / (1024**3)
         active_events = sum(1 for r in self.recorders.values() if r.writer is not None)
         infer_status = "ready" if self.infer_ready else "starting"
         if self.infer_proc is not None:
             infer_status += f"(pid={self.infer_proc.pid},restarts={self.infer_restarts})"
         LOG.info(
-            "Health: infer=%s cameras=[%s] active_events=%d archive=%.2fGiB (partial=%.2fGiB) free=%.2fGiB",
+            "Health: infer=%s cameras=[%s] active_events=%d",
             infer_status,
             cams,
             active_events,
-            idx_gib,
-            part_gib,
-            free_gib,
         )
+        if self.storage.enabled and self.storage.max_bytes > 0:
+            quota_gib = self.storage.max_bytes / (1024**3)
+            quota_percent = 100 * acct["total_archive_bytes"] / self.storage.max_bytes
+            LOG.info(
+                "Storage: archive=%.2f/%.2fGiB (%.0f%%; cleanup %d%%->%d%%) "
+                "video=%.2f partial=%.2f audio=%.2fGiB disk_free=%.2fGiB (reserve=%.1fGiB)",
+                archive_gib,
+                quota_gib,
+                quota_percent,
+                round(self.storage.trigger * 100),
+                round(self.storage.target * 100),
+                idx_gib,
+                part_gib,
+                audio_gib,
+                free_gib,
+                self.storage.min_free / (1024**3),
+            )
+        else:
+            LOG.info(
+                "Storage: archive=%.2fGiB (quota disabled; video=%.2f partial=%.2f "
+                "audio=%.2fGiB) disk_free=%.2fGiB (reserve=%.1fGiB)",
+                archive_gib,
+                idx_gib,
+                part_gib,
+                audio_gib,
+                free_gib,
+                self.storage.min_free / (1024**3),
+            )
 
         supervisor_rss = _process_rss_bytes(os.getpid())
         infer_rss = (
@@ -4244,22 +4330,23 @@ def main(argv: list[str] | None = None) -> int:
     log_cfg = cfg.get("logging", {})
     level_name = str(args.log_level or log_cfg.get("level", "INFO")).upper()
     level = getattr(logging, level_name, logging.INFO)
+    log_cfg["level"] = level_name
     handlers: list[logging.Handler] = [logging.StreamHandler(sys.stdout)]
-    if "file" in log_cfg and log_cfg["file"]:
-        from logging.handlers import RotatingFileHandler
+    from logging.handlers import RotatingFileHandler
 
-        log_path = resolve_path(log_cfg["file"])
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        handlers.append(
-            RotatingFileHandler(
-                log_path,
-                maxBytes=int(log_cfg.get("max_bytes", 10_000_000)),
-                backupCount=int(log_cfg.get("backup_count", 5)),
-                encoding="utf-8",
-            )
+    log_path = resolve_log_path(cfg)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    handlers.append(
+        RotatingFileHandler(
+            log_path,
+            maxBytes=int(log_cfg.get("max_bytes", 10_000_000)),
+            backupCount=int(log_cfg.get("backup_count", 5)),
+            encoding="utf-8",
         )
+    )
     logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s %(message)s", handlers=handlers, force=True)
     LOG.info("Bipod Live v%s starting (config=%s, tz=%s)", VERSION, cfg_path, tz_applied)
+    LOG.info("Writing logs to %s", log_path)
 
     ctx = mp.get_context("spawn")
     supervisor = Supervisor(cfg, ctx)

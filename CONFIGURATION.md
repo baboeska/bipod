@@ -123,6 +123,8 @@ At this point Bipod will:
 3. Record events
 4. Save recordings under `Bipod_Events`
 
+When camera audio is enabled, the captured audio is also kept beside each event video as `<video-stem>.audio.<format>` (for example, `event.audio.wav`; raw `s16le` is saved as `.pcm`).
+
 Most users can stop here and evaluate results before making further adjustments.
 
 ---
@@ -342,6 +344,8 @@ Storage management can:
 - Enforce retention periods
 - Prevent disks filling completely
 
+The archive quota includes indexed event videos, partial event videos, and retained audio sidecars. When an event is removed, its matching audio sidecar is removed with it. The periodic health summary reports archive usage against the quota and actual free disk space against the configured reserve; timelapses and other non-event files are reflected in free disk space, not the event archive quota.
+
 ## Retention
 
 Example:
@@ -406,22 +410,25 @@ SQLite event timestamps are stored internally in UTC.
 ```yaml
 logging:
   level: INFO
+  # file: "./events/bipod.log"  # optional; defaults to recording.output_dir/bipod.log
 ```
 
-Logging controls diagnostic output.
+Logging controls diagnostic output. The rotating log file is also used by the server's log viewer.
 
-| Level | Description |
-|---------|---------|
-| `DEBUG` | Detailed troubleshooting information |
-| `INFO` | Normal operation |
-| `WARNING` | Potential issues |
-| `ERROR` | Errors only |
+| Key | Default | Description |
+|---------|---------|---------|
+| `level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` verbosity. |
+| `file` | `<recording.output_dir>/bipod.log` | Optional log-file path override. |
+| `max_bytes` | `10000000` | Maximum size of the log file before rotation. |
+| `backup_count` | `5` | Number of rotated log files to keep. |
 
 Most users should leave this at:
 
 ```yaml
 level: INFO
 ```
+
+At INFO level, Bipod reports camera/inference health, memory, storage quota and free space at `health.interval_seconds` (30 seconds by default). Per-camera inference timing summaries are emitted every `detection.performance_log_interval_sec` (60 seconds by default) and are included in the rotating log file. Set that interval to `0` to disable performance summaries. Per-frame tracker diagnostics are DEBUG-only; use `level: DEBUG` when investigating tracker behavior.
 
 ---
 
