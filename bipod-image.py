@@ -203,6 +203,7 @@ def load_config_settings(config_arg: str | None) -> dict:
         "model_path": None,
         "backend": None,
         "device": None,
+        "gpu_index": None,
         "config_path": None,
         "priority": None,
         "multi_mode": None,
@@ -291,6 +292,13 @@ def load_config_settings(config_arg: str | None) -> dict:
             raw_device = det.get("device")
             if isinstance(raw_device, str) and raw_device.strip():
                 result["device"] = raw_device.strip()
+        if result["gpu_index"] is None:
+            raw_gpu = det.get("gpu_index")
+            if raw_gpu is not None and str(raw_gpu).strip() != "":
+                try:
+                    result["gpu_index"] = int(raw_gpu)
+                except (TypeError, ValueError):
+                    pass
 
     result["classes"] = classes
     result["exclude"] = exclude
@@ -320,13 +328,13 @@ def build_forensic_config(forensics_cfg: dict) -> StandaloneForensicConfig:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="bipod-image",
-        description="Unified batch image sorter for RTX (RF-DETR), OpenVINO (YOLO), and RKNN (YOLO).",
+        description="Unified batch image sorter for RTX (RF-DETR), OpenVINO (YOLO), Vulkan (NCNN) and RKNN (YOLO).",
     )
     parser.add_argument("--config", default=None,
                         help=f"path to YAML config (default: auto-detect {DEFAULT_CONFIG})")
     parser.add_argument("--backend", "-b",
-                        choices=["auto", "rtx", "ov", "rknn"], default=DEFAULT_BACKEND,
-                        help="inference backend: auto (default), rtx, ov, or rknn")
+                        choices=["auto", "rtx", "ov", "rknn", "vulkan"], default=DEFAULT_BACKEND,
+                        help="inference backend: auto (default), rtx, ov, rknn, or vulkan")
     parser.add_argument("--input", "-i", default=DEFAULT_SOURCE,
                         help=f"source directory to scan (default: {DEFAULT_SOURCE})")
     parser.add_argument("--output", "-o", default=DEFAULT_OUTPUT,
@@ -351,6 +359,9 @@ def parse_args() -> argparse.Namespace:
                         help=f"max long edge before resize (default: {DEFAULT_MAX_EDGE})")
     parser.add_argument("--device", default=None,
                         help=f"device selector for OpenVINO backend (default: config or {DEFAULT_DEVICE})")
+    parser.add_argument("--gpu-index", type=int, default=None,
+                        help="Vulkan GPU index (default: config detection.gpu_index or 0; "
+                             "RX 580 is index 1 when Intel UHD is 0)")
     parser.add_argument("--dry-run", action="store_true",
                         help="preview routing decisions without writing sorted files, ledger, or manifest")
     parser.add_argument("--watermark", dest="watermark", action="store_true",
@@ -393,12 +404,28 @@ def _is_openvino_model(path: str) -> bool:
     return p.suffix.lower() in {".xml", ".onnx"}
 
 
+def _is_ncnn_model(path: str) -> bool:
+    p = Path(path)
+    if p.is_file():
+        return p.suffix.lower() in {".param", ".bin"}
+    if p.is_dir():
+        return bool(list(p.glob("*.param"))) and bool(list(p.glob("*.bin")))
+    return False
+
+
 def resolve_backend(requested: str, model_path: str) -> str:
     if requested != "auto":
         return requested
     ext = Path(model_path).suffix.lower()
     if ext == ".rknn":
         return "rknn"
+    if _is_ncnn_model(model_path):
+        if not _has_module("ncnn"):
+            raise RuntimeError(
+                f"Model '{model_path}' is an NCNN model but the 'ncnn' package "
+                "is not importable. Install ncnn with Vulkan support or pick another backend."
+            )
+        return "vulkan"
     if _is_openvino_model(model_path):
         return "ov"
     if ext in {".trt", ".engine"}:
@@ -411,7 +438,7 @@ def resolve_backend(requested: str, model_path: str) -> str:
         return "ov"
     raise RuntimeError(
         f"Could not autodetect backend for model '{model_path}'. "
-        "Specify --backend {rtx,ov,rknn} explicitly."
+        "Specify --backend {rtx,ov,rknn,vulkan} explicitly."
     )
 
 
@@ -455,8 +482,8 @@ def build_backend(backend_name: str, model_path: str, args):
         return RknnYoloBackend(model_path=model_path, input_size=input_size)
     if backend_name == "vulkan":
         from backends.vulkan_yolo import VulkanYoloBackend
-        input_size = int(getattr(args, "tile_size", 640) or 640)
-        gpu_index = int(getattr(args, "gpu_index", 0) or 0)
+        input_size = int(getattr(args, "tile_size", None) or DEFAULT_TILE_SIZE)
+        gpu_index = int(getattr(args, "gpu_index", None) or 0)
         return VulkanYoloBackend(
             model_path=model_path,
             input_size=input_size,
@@ -1387,6 +1414,10 @@ def main() -> int:
         cfg_data["device"] if cfg_data["device"] else DEFAULT_DEVICE
     )
     args.device = device
+    gpu_index = args.gpu_index if args.gpu_index is not None else (
+        cfg_data["gpu_index"] if cfg_data.get("gpu_index") is not None else 0
+    )
+    args.gpu_index = int(gpu_index)
 
     model_source = "cli"
     if args.model is not None and str(args.model).strip() != "":
@@ -1439,9 +1470,11 @@ def main() -> int:
             print(f"--> Resolved rtx engine: {resolved}")
             model_path = resolved
 
+    gpu_suffix = f" | gpu_index={args.gpu_index}" if backend_name == "vulkan" else ""
     print(
         f"--> Backend '{backend_name}' | model [{model_source}]: {model_path} "
         f"| tile_size={tile_size} | conf={conf_thresh:.2f} | multi_mode={multi_mode}"
+        f"{gpu_suffix}"
     )
 
     fcfg = build_forensic_config(forensics_cfg) if forensics_cfg else StandaloneForensicConfig()
