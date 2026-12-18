@@ -6,7 +6,7 @@ Architecture:
   * One restartable capture process per camera (RTSP/HTTP/OpenCV reconnection,
     optional junk-frame prefilter before IPC).
   * One supervised inference process sharing a single backend detector
-    (`ov`, `rtx`, `rknn`, or `auto`) across all cameras.
+    (`ov`, `rtx`, `rknn`, 'vulkan' or `auto`) across all cameras.
   * Main process owns event recording, pre-event buffers, SQLite archive,
     per-camera timelapse scheduling, peak-confidence track snapshots,
     stationary vehicle gating, and cleanup.
