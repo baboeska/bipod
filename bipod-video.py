@@ -241,6 +241,12 @@ def extract_model_settings_from_config(raw_cfg: dict) -> dict[str, str]:
         out["backend"] = det["backend"].strip().lower()
     if "device" not in out and isinstance(det.get("device"), str) and det["device"].strip():
         out["device"] = det["device"].strip()
+    raw_gpu = det.get("gpu_index")
+    if raw_gpu is not None and str(raw_gpu).strip() != "":
+        try:
+            out["gpu_index"] = str(int(raw_gpu))
+        except (TypeError, ValueError):
+            pass
     return out
 
 
@@ -546,7 +552,7 @@ def parse_args():
     )
     p.add_argument("--config", "-y", default=None,
                    help="Path to config.yaml (auto-loads ./config.yaml if present)")
-    p.add_argument("--backend", "-b", choices=["auto", "rtx", "ov", "rknn"], default=None)
+    p.add_argument("--backend", "-b", choices=["auto", "rtx", "ov", "rknn", "vulkan"], default=None)
     p.add_argument("--input", "-i", default=DEFAULT_SOURCE)
     p.add_argument("--output", "-o", default=DEFAULT_OUTPUT)
     p.add_argument("--model", "-m", default=None,
@@ -559,6 +565,9 @@ def parse_args():
     p.add_argument("--tile-overlap", type=int, default=DEFAULT_TILE_OVERLAP)
     p.add_argument("--max-edge", type=int, default=DEFAULT_MAX_EDGE)
     p.add_argument("--device", default=None)
+    p.add_argument("--gpu-index", type=int, default=None,
+                   help="Vulkan GPU index (default: config detection.gpu_index or 0; "
+                        "RX 580 is 1 when Intel UHD is 0)")
     p.add_argument("--debug", action="store_true")
     p.add_argument("--worker-timeout", type=float, default=WORKER_TIMEOUT_SEC,
                    help="maximum seconds without a worker heartbeat")
@@ -616,6 +625,9 @@ def resolve_runtime_config(args) -> tuple[ForensicConfig, str | None, Path | Non
         args.backend = cfg_model.get("backend", DEFAULT_BACKEND)
     if args.device is None:
         args.device = cfg_model.get("device", DEFAULT_DEVICE)
+    if getattr(args, "gpu_index", None) is None:
+        cfg_gpu = cfg_model.get("gpu_index")
+        args.gpu_index = int(cfg_gpu) if cfg_gpu is not None else 0
 
     if args.watermark is not None:
         forensic_cfg.watermark_enabled = bool(args.watermark)
@@ -664,19 +676,20 @@ def unique_video_prefix(video_rel: str) -> str:
     return f"{readable}_{digest}"
 
 
+def _is_ncnn_model(path: str) -> bool:
+    p = Path(path)
+    if p.is_file():
+        return p.suffix.lower() in {".param", ".bin"}
+    if p.is_dir():
+        return bool(list(p.glob("*.param"))) and bool(list(p.glob("*.bin")))
+    return False
+
+
 def resolve_backend(requested: str, model_path: str) -> str:
     if requested != "auto":
         return requested
     p = Path(model_path)
     ext = p.suffix.lower()
-    if ext == ".rknn":
-        return "rknn"
-    if p.is_dir() and any(p.glob("*.xml")):
-        return "ov"
-    if ext in {".xml", ".onnx"}:
-        return "ov"
-    if ext in {".trt", ".engine"}:
-        return "rtx"
 
     def has_module(name):
         try:
@@ -685,6 +698,21 @@ def resolve_backend(requested: str, model_path: str) -> str:
         except ImportError:
             return False
 
+    if ext == ".rknn":
+        return "rknn"
+    if _is_ncnn_model(model_path):
+        if not has_module("ncnn"):
+            raise RuntimeError(
+                f"Model '{model_path}' is an NCNN model but the 'ncnn' package "
+                "is not importable. Install ncnn with Vulkan support or pick another backend."
+            )
+        return "vulkan"
+    if p.is_dir() and any(p.glob("*.xml")):
+        return "ov"
+    if ext in {".xml", ".onnx"}:
+        return "ov"
+    if ext in {".trt", ".engine"}:
+        return "rtx"
     if has_module("rknnlite.api"):
         return "rknn"
     if has_module("rfdetr"):
@@ -1391,6 +1419,7 @@ def main():
 
     print(
         f"[SUPERVISOR] Backend={backend_name} model={model_path}"
+        + (f" gpu_index={args.gpu_index}" if backend_name == "vulkan" else "")
         + (f" (config={cfg_path})" if cfg_path else "")
         + f"\n[SUPERVISOR] Mode={args.mode}, sample={args.sample_sec}s, "
         f"confidence={args.conf:.2f}, video workers=1\n"
