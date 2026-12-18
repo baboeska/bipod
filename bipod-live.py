@@ -28,6 +28,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -339,6 +340,36 @@ def probe_duration_s(media_path: Path, timeout_s: float = 5.0) -> float | None:
         return None
 
 
+def _new_audio_capture_temp_path(output_root: Path, camera_name: str, audio_format: str) -> Path:
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    resolved_output = output_root.resolve()
+    try:
+        temp_root.relative_to(resolved_output)
+    except ValueError:
+        pass
+    else:
+        temp_root = resolved_output.parent
+    try:
+        temp_root.relative_to(resolved_output)
+    except ValueError:
+        pass
+    else:
+        raise OSError("No temporary audio directory is available outside recording.output_dir")
+
+    extension = "pcm" if audio_format == "s16le" else audio_format
+    fd, temp_path = tempfile.mkstemp(
+        prefix=f"bipod-audio-{safe_name(camera_name)}-",
+        suffix=f".{extension}",
+        dir=temp_root,
+    )
+    try:
+        os.close(fd)
+    except OSError:
+        Path(temp_path).unlink(missing_ok=True)
+        raise
+    return Path(temp_path)
+
+
 def compute_audio_duration_plan(
     audio_dur_s: float | None,
     video_dur_s: float | None,
@@ -387,7 +418,7 @@ class EventSidecarAudioCapture:
 
     def start(self) -> None:
         self._stop.clear()
-        LOG.info("Starting event audio capture to %s", self.out_path)
+        LOG.info("Starting temporary event audio capture")
         self._thread = threading.Thread(target=self._run, name="nvr-audio-rx", daemon=True)
         self._thread.start()
 
@@ -402,7 +433,7 @@ class EventSidecarAudioCapture:
             self.out_path.parent.mkdir(parents=True, exist_ok=True)
             resp = _urllib_request.urlopen(req, timeout=timeout)
             with self.out_path.open("wb") as fh:
-                LOG.info("Event audio stream connected; writing to %s", self.out_path)
+                LOG.info("Event audio stream connected")
                 while not self._stop.is_set():
                     chunk = resp.read(4096)
                     if not chunk:
@@ -430,7 +461,7 @@ class EventSidecarAudioCapture:
         if self.out_path.exists():
             size_bytes = self.out_path.stat().st_size
             if size_bytes > 0:
-                LOG.info("Event audio capture stopped: %s (%d bytes)", self.out_path, size_bytes)
+                LOG.info("Temporary event audio capture stopped (%d bytes)", size_bytes)
                 return self.out_path
         self.out_path.unlink(missing_ok=True)
         LOG.warning("Event audio capture produced no data for %s", self.out_path)
@@ -3437,10 +3468,13 @@ class CameraRecorder:
         self.audio_tmp = None
         if self.audio_cfg and self.audio_cfg.get("enabled") and self.audio_cfg.get("url") and self.tmp is not None:
             fmt = str(self.audio_cfg.get("format", "wav")).strip().lower()
-            ext = "pcm" if fmt == "s16le" else fmt
-            self.audio_tmp = self.tmp.with_suffix(f".audio.{ext}")
-            self.audio_capture = EventSidecarAudioCapture(self.audio_cfg, self.audio_tmp)
-            self.audio_capture.start()
+            try:
+                self.audio_tmp = _new_audio_capture_temp_path(self.output, self.name, fmt)
+            except OSError:
+                LOG.warning("Could not create temporary audio capture for %s", self.name, exc_info=True)
+            else:
+                self.audio_capture = EventSidecarAudioCapture(self.audio_cfg, self.audio_tmp)
+                self.audio_capture.start()
 
         cutoff = packet.timestamp - self.pre_seconds
         pre_packets = [item for item in self.buffer if item.timestamp >= cutoff]
