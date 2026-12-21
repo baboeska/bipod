@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bipod Live v4.3 Audio - supervised multi-camera event recorder (unified backends).
+"""Bipod Live v4.31 Audio - supervised multi-camera event recorder (unified backends).
 
 
 Architecture:
@@ -47,7 +47,7 @@ try:
 except ImportError:  # pragma: no cover
     yaml = None  # type: ignore[assignment]
 
-VERSION = "4.3"
+VERSION = "4.31"
 
 _PERF_PATCHED_V4 = True
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -2520,7 +2520,10 @@ class MeshtasticNotifier:
         self.tcfg = tcfg
         self.cams_cfg = self.root_cfg.get("cameras", {}) if isinstance(self.root_cfg.get("cameras"), dict) else {}
         self.enabled = bool(tcfg.get("enabled", False))
+        self.transport = str(tcfg.get("transport") or "serial").strip().lower()
         self.port = str(tcfg.get("port") or "").strip() or None
+        self.host = str(tcfg.get("host") or "").strip() or None
+        self.tcp_port = int(tcfg.get("tcp_port", 4403))
         self.channel_index = int(tcfg.get("channel_index", 0))
         self.default_classes = [str(c).lower() for c in (tcfg.get("classes") or ["person"])]
         self.default_cooldown = max(1.0, float(tcfg.get("cooldown_seconds", 60.0)))
@@ -2570,9 +2573,13 @@ class MeshtasticNotifier:
             pass
 
     def _worker(self) -> None:
+        use_tcp = self.transport == "tcp"
         try:
             import meshtastic
-            import meshtastic.serial_interface
+            if use_tcp:
+                import meshtastic.tcp_interface
+            else:
+                import meshtastic.serial_interface
         except ImportError:
             LOG.warning("meshtastic.enabled is true, but meshtastic package is not installed")
             return
@@ -2587,12 +2594,20 @@ class MeshtasticNotifier:
             for attempt in range(2):
                 try:
                     if iface is None:
-                        LOG.info("Connecting to Meshtastic node (port=%s)", self.port or "auto")
-                        iface = (
-                            meshtastic.serial_interface.SerialInterface(self.port)
-                            if self.port
-                            else meshtastic.serial_interface.SerialInterface()
-                        )
+                        if use_tcp:
+                            host = self.host or self.port or "127.0.0.1"
+                            LOG.info("Connecting to Meshtastic node (tcp=%s:%d)", host, self.tcp_port)
+                            iface = meshtastic.tcp_interface.TCPInterface(
+                                hostname=host,
+                                portNumber=self.tcp_port,
+                            )
+                        else:
+                            LOG.info("Connecting to Meshtastic node (port=%s)", self.port or "auto")
+                            iface = (
+                                meshtastic.serial_interface.SerialInterface(self.port)
+                                if self.port
+                                else meshtastic.serial_interface.SerialInterface()
+                            )
                     iface.sendText(msg, channelIndex=self.channel_index)
                     LOG.info("Meshtastic alert sent: %s", msg)
                     break
