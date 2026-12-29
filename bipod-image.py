@@ -1588,7 +1588,7 @@ def main() -> int:
             img, why, category, src_exif = load_and_validate_image(
                 img_path, want_pixels=want_pixels
             )
-            if img is None:
+            if why != "ok":
                 if category == "bomb":
                     decompression_bomb_count += 1
                     stage = "decompression_bomb"
@@ -1599,6 +1599,16 @@ def main() -> int:
                 if not args.dry_run:
                     safe_log_failure(log_path, stage, img_path, why, tz_spec=tz_spec)
                 continue
+
+            if img is None:
+                img = cv2.imread(img_path)
+                if img is None or not hasattr(img, "size") or img.size == 0:
+                    junk_image_count += 1
+                    why = "cv2.imread returned empty or corrupt image"
+                    print(f"\n[skip:validate] {img_path}: {why}", file=sys.stderr)
+                    if not args.dry_run:
+                        safe_log_failure(log_path, "validate", img_path, why, tz_spec=tz_spec)
+                    continue
 
             try:
                 raw_classes = run_detection_pipeline(
