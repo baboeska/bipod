@@ -11,6 +11,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from modules.backend import _build_live_backend, _parse_vulkan_gpu_index
 from modules.config import (
     HEARTBEAT_SENTINEL,
     PERFORMANCE_SENTINEL,
@@ -332,74 +333,6 @@ def _filter_detections_by_policy(
         keep_flags.append(not bool(tokens & g_excl))
 
     return det[np.asarray(keep_flags, dtype=bool)]
-
-
-def _parse_vulkan_gpu_index(device: str | None) -> int:
-    """Parse optional device string into a Vulkan GPU index (default: 0)."""
-    if device is None:
-        return 0
-    text = str(device).strip()
-    if text.isdigit():
-        return int(text)
-    if ":" in text:
-        tail = text.rsplit(":", 1)[-1].strip()
-        if tail.isdigit():
-            return int(tail)
-    return 0
-
-
-def _build_live_backend(
-    backend_choice: str,
-    model_path: str,
-    device: str | None,
-    tile_size: int,
-):
-    """Resolve and instantiate one of `backends/` (`ov`, `rtx`, `rknn`, or `vulkan`) lazily."""
-    p = Path(model_path)
-    choice = (backend_choice or "auto").lower()
-
-    if choice == "auto":
-        ext = p.suffix.lower()
-        if ext == ".rknn":
-            choice = "rknn"
-        elif ext in {".param", ".bin", ".ncnn"}:
-            choice = "vulkan"
-        elif p.is_dir() or ext in {".xml", ".onnx"}:
-            choice = "ov"
-        elif ext in {".trt", ".engine"}:
-            choice = "rtx"
-        else:
-            for mod, name in (("rknnlite.api", "rknn"), ("rfdetr", "rtx"), ("ultralytics", "ov")):
-                try:
-                    __import__(mod)
-                    choice = name
-                    break
-                except ImportError:
-                    continue
-            if choice == "auto":
-                raise RuntimeError(f"Could not autodetect backend for model: {model_path}")
-
-    if choice == "ov":
-        from backends.ov_yolo import OvYoloBackend
-        return OvYoloBackend(model_path=model_path, device=device or "AUTO")
-
-    if choice == "rtx":
-        from backends.rtx_rfdetr import RtxRfdetrBackend
-        return RtxRfdetrBackend(model_path=model_path)
-
-    if choice == "rknn":
-        from backends.rknn_yolo import RknnYoloBackend
-        return RknnYoloBackend(model_path=model_path, input_size=tile_size)
-
-    if choice == "vulkan":
-        from backends.vulkan_yolo import VulkanYoloBackend
-        return VulkanYoloBackend(
-            model_path=model_path,
-            input_size=tile_size,
-            gpu_index=_parse_vulkan_gpu_index(device),
-        )
-
-    raise ValueError(f"Unsupported backend: {choice}")
 
 
 def inference_process(

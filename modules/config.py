@@ -7,9 +7,11 @@ import re
 import shutil
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 try:
     import yaml
@@ -70,6 +72,29 @@ def now_iso() -> str:
 def now_iso_utc() -> str:
     """Archival UTC ISO-8601 timestamp for SQLite storage."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+@lru_cache(maxsize=8)
+def _resolve_tzinfo(tz_spec: str | None):
+    if not tz_spec or not str(tz_spec).strip():
+        return datetime.now().astimezone().tzinfo
+    spec = str(tz_spec).strip()
+    try:
+        return ZoneInfo(spec)
+    except Exception:
+        pass
+    m = re.match(r"^[A-Za-z_]+([+-]?\d+(?::\d+)?)", spec)
+    if m:
+        try:
+            hours = float(m.group(1).split(":")[0])
+            return timezone(timedelta(hours=-hours))
+        except Exception:
+            pass
+    return datetime.now().astimezone().tzinfo
+
+
+def _now_stamped(tz_spec: str | None) -> datetime:
+    return datetime.now(_resolve_tzinfo(tz_spec))
 
 
 def resolve_path(value: str | Path, base: Path = SCRIPT_DIR) -> Path:
