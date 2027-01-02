@@ -29,7 +29,7 @@ Typical uses:
 
 # Capabilities
 
-- Hardware-accelerated inference (TensorRT, OpenVINO, RKNN)
+- Hardware-accelerated inference (TensorRT, OpenVINO, RKNN, Vulkan)
 - ByteTrack object tracking
 - Image sorting into object-category folders
 - Offline video analysis with per-object event rows and representative snapshots
@@ -112,6 +112,7 @@ Typical uses:
 | **bipod-video.py** | Offline video event extraction |
 | **bipod-live.py** | Real-time multi-camera monitoring |
 | **bipod-server.py** | Web pages for cameras, configuration, logs, and saved media |
+| **modules/** | Shared backend, config, capture, inference, recording, storage, and forensic modules |
 
 ---
 
@@ -138,7 +139,7 @@ Image sorting routes each image independently. The offline-video and live-camera
 | RTX | TensorRT engines on supported NVIDIA GPUs |
 | OpenVINO (`ov`) | OpenVINO models on supported CPU, GPU, or NPU devices |
 | RKNN | RKNN models on supported Rockchip NPU devices |
-| Vulkan | ncnn models on Vulkan capable hardware |
+| Vulkan (`vulkan`) | NCNN models on Vulkan-capable GPUs |
 
 Model format, runtime packages, drivers, and device must match. Automatic backend selection does not make an unsupported model or device compatible.
 
@@ -148,11 +149,9 @@ Model format, runtime packages, drivers, and device must match. Automatic backen
 
 ## Requirements
 
-- Software: Python 3.9+
-- 4GB+ RAM recommended, 8GB+ for Windows (real world program usage - 1-2GB ram +)
-- RTC clock with good battery and recent NTP time sync is highly recommended but not required
-- SSD storage recommended.
-- Drive space: 10GB+ free space minimum recommended prior to install
+- Python 3.10+
+- 8GB RAM recommended
+- SSD storage recommended
 - Supported backend hardware (GPU, CPU, iGPU, or NPU)
 
 ---
@@ -165,6 +164,7 @@ Windows Command Prompt:
 ```cmd
 autoinstall_bipod.bat
 ```
+(Or use a backend-specific installer: `install-bipod-ov.bat`, `install-bipod-rtx.bat`, or `install-bipod-vulkan.bat`.)
 
 Linux:
 ```bash
@@ -185,6 +185,12 @@ Recommended:
 
 ```text
 Python 3.12
+```
+
+Run the unit test suite:
+
+```bash
+python -m unittest discover -s tests -v
 ```
 
 ---
