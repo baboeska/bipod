@@ -23,6 +23,7 @@ from modules.audio import (
     _new_audio_capture_temp_path,
     compute_audio_duration_plan,
     probe_duration_s,
+    resolve_camera_audio_cfg,
 )
 from modules.capture import FramePacket
 from modules.config import (
@@ -140,8 +141,8 @@ class CameraRecorder:
         self._best_track_candidates: dict[int, dict[str, Any]] = {}
         cam_cfg = cfg.get("cameras", {}).get(name, {})
         self.audio_cfg = (
-            cam_cfg.get("audio")
-            if isinstance(cam_cfg, dict) and isinstance(cam_cfg.get("audio"), dict)
+            resolve_camera_audio_cfg(cam_cfg, cfg)
+            if isinstance(cam_cfg, dict)
             else None
         )
         self.audio_capture: EventSidecarAudioCapture | None = None
@@ -299,7 +300,15 @@ class CameraRecorder:
         self.frames_written = 0
         self.audio_capture = None
         self.audio_tmp = None
-        if self.audio_cfg and self.audio_cfg.get("enabled") and self.audio_cfg.get("url") and self.tmp is not None:
+        has_audio_source = bool(
+            self.audio_cfg
+            and (
+                str(self.audio_cfg.get("url") or "").strip()
+                or str(self.audio_cfg.get("source") or "").strip().lower() in ("host_mic", "local", "mic")
+                or str(self.audio_cfg.get("device") or "").strip()
+            )
+        )
+        if self.audio_cfg and self.audio_cfg.get("enabled") and has_audio_source and self.tmp is not None:
             fmt = str(self.audio_cfg.get("format", "wav")).strip().lower()
             try:
                 self.audio_tmp = _new_audio_capture_temp_path(self.output, self.name, fmt)

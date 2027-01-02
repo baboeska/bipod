@@ -216,8 +216,20 @@ def validate_config(cfg: dict[str, Any]) -> None:
         aud = cam.get("audio")
         if aud is not None:
             aud_map = _ensure_dict(aud, f"Camera {name!r} audio must be a mapping")
-            if aud_map.get("enabled") and not str(aud_map.get("url") or "").strip():
-                raise ValueError(f"Camera {name!r} audio.url is required when audio.enabled is true")
+            has_host_mic = str(aud_map.get("source") or "").strip().lower() in (
+                "host_mic",
+                "local",
+                "mic",
+            ) or bool(str(aud_map.get("device") or "").strip())
+            if (
+                aud_map.get("enabled")
+                and not str(aud_map.get("url") or "").strip()
+                and not has_host_mic
+            ):
+                raise ValueError(
+                    f"Camera {name!r} audio.url is required when audio.enabled is true"
+                    " (unless using host_mic/device)"
+                )
             fmt = str(aud_map.get("format", "wav")).strip().lower()
             if fmt not in {"wav", "s16le", "aac", "ogg"}:
                 raise ValueError(f"Camera {name!r} audio.format must be one of: wav, s16le, aac, ogg")
