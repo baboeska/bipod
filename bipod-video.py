@@ -233,7 +233,7 @@ def parse_args():
     )
     p.add_argument("--config", "-y", default=None,
                    help="Path to config.yaml (auto-loads ./config.yaml if present)")
-    p.add_argument("--backend", "-b", choices=["auto", "rtx", "ov", "rknn"], default=None)
+    p.add_argument("--backend", "-b", choices=["auto", "rtx", "ov", "rknn", "vip"], default=auto)
     p.add_argument("--input", "-i", default=DEFAULT_SOURCE)
     p.add_argument("--output", "-o", default=DEFAULT_OUTPUT)
     p.add_argument("--model", "-m", default=None,
@@ -303,6 +303,11 @@ def resolve_runtime_config(args) -> tuple[ForensicConfig, str | None, Path | Non
         args.backend = cfg_model.get("backend", DEFAULT_BACKEND)
     if args.device is None:
         args.device = cfg_model.get("device", DEFAULT_DEVICE)
+    # Propagate detection.vip into args so build_backend (called in the
+    # spawned inference process) can read it via getattr(args, "vip_cfg").
+    det = raw_cfg.get("detection") if isinstance(raw_cfg.get("detection"), dict) else {}
+    vip_cfg = det.get("vip") if isinstance(det.get("vip"), dict) else {}
+    setattr(args, "vip_cfg", vip_cfg)
 
     if args.watermark is not None:
         forensic_cfg.watermark_enabled = bool(args.watermark)

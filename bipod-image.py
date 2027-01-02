@@ -183,6 +183,7 @@ def load_config_settings(config_arg: str | None) -> dict:
         "exclude": set(),
         "timezone": None,
         "forensics": {},
+        "vip": {},
     }
     explicit = config_arg is not None and str(config_arg).strip() != ""
     if explicit:
@@ -261,6 +262,9 @@ def load_config_settings(config_arg: str | None) -> dict:
                     result["gpu_index"] = int(raw_gpu)
                 except (TypeError, ValueError):
                     pass
+        # --- NEW: propagate detection.vip for build_backend ---
+        if isinstance(det.get("vip"), dict):
+            result["vip"] = dict(det["vip"])
 
     result["classes"] = classes
     result["exclude"] = exclude
@@ -279,8 +283,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", default=None,
                         help=f"path to YAML config (default: auto-detect {DEFAULT_CONFIG})")
     parser.add_argument("--backend", "-b",
-                        choices=["auto", "rtx", "ov", "rknn", "vulkan"], default=DEFAULT_BACKEND,
-                        help="inference backend: auto (default), rtx, ov, rknn, or vulkan")
+                        choices=["auto", "rtx", "ov", "rknn", "vulkan", "vip"], default=DEFAULT_BACKEND,
+                        help="inference backend: auto (default), rtx, ov, rknn, vulkan, or vip")
     parser.add_argument("--input", "-i", default=DEFAULT_SOURCE,
                         help=f"source directory to scan (default: {DEFAULT_SOURCE})")
     parser.add_argument("--output", "-o", default=DEFAULT_OUTPUT,
@@ -601,6 +605,7 @@ def main() -> int:
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    setattr(args, "vip_cfg", cfg_data.get("vip") or {})
 
     conf_thresh = args.conf if args.conf is not None else (
         cfg_data["confidence"] if cfg_data["confidence"] is not None else DEFAULT_CONF
