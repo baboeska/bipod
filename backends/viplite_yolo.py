@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """
 Vivante VIPLite (NBG) inference backend for Bipod on Allwinner A733 (VIP9000). Untested.
+
+Day-1 Verification Commands on the Board
+
+ls -l /dev/vipcore /usr/include/vip_lite.h   
+nm -D /usr/lib/libNBGlinker.so /usr/lib/libVIPhal.so 2>/dev/null | grep -E 'vip_|vnn_'   
+
+Inspect the exact .nb input/output tensor shapes and dtypes from your ACUITY build before wiring output_specs.
+
 """
 
 from __future__ import annotations
