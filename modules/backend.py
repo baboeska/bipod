@@ -163,17 +163,24 @@ def build_backend(backend_name: str, model_path: str, args: Any, default_tile_si
     if backend_name in ("vip", "viplite", "nb"):
         from backends.viplite_yolo import VipliteYoloBackend
         input_size = int(getattr(args, "tile_size", None) or default_tile_size)
-        vc = {
-            "input_dtype": getattr(args, "vip_input_dtype", "uint8"),
-            "input_layout": getattr(args, "vip_input_layout", "nhwc"),
-            "nms_iou": getattr(args, "vip_nms_iou", 0.45),
-            "lib_path": getattr(args, "vip_lib_path", None),
-            "output_shape": getattr(args, "vip_output_shape", (1, 84, 8400)),
-            "output_dtype": getattr(args, "vip_output_dtype", "float32"),
-            "output_scale": getattr(args, "vip_output_scale", 1.0),
-            "output_zero_point": getattr(args, "vip_output_zero_point", 0.0),
-            "output_layout": getattr(args, "vip_output_layout", "auto"),
-        }
+        # Prefer the config-supplied detection.vip block (set by bipod-video /
+        # bipod-image as args.vip_cfg).  Fall back to individual CLI attrs for
+        # standalone use.
+        cfg = getattr(args, "vip_cfg", None)
+        if isinstance(cfg, dict) and cfg:
+            vc = dict(cfg)
+        else:
+            vc = {
+                "input_dtype": getattr(args, "vip_input_dtype", "uint8"),
+                "input_layout": getattr(args, "vip_input_layout", "nhwc"),
+                "nms_iou": getattr(args, "vip_nms_iou", 0.45),
+                "lib_path": getattr(args, "vip_lib_path", None),
+                "output_shape": getattr(args, "vip_output_shape", (1, 84, 8400)),
+                "output_dtype": getattr(args, "vip_output_dtype", "float32"),
+                "output_scale": getattr(args, "vip_output_scale", 1.0),
+                "output_zero_point": getattr(args, "vip_output_zero_point", 0.0),
+                "output_layout": getattr(args, "vip_output_layout", "auto"),
+            }
         return VipliteYoloBackend(model_path, **_vip_kwargs_from_cfg(vc, input_size))
     raise ValueError(f"Unsupported backend: {backend_name}")
 
