@@ -73,6 +73,26 @@ def _detect_default_windows_dshow_mic() -> str | None:
     return None
 
 
+@_functools.lru_cache(maxsize=1)
+def _detect_default_linux_alsa_plughw() -> str | None:
+    """Return the first ALSA capture device as plughw:<card>,<device> when available."""
+    try:
+        proc = subprocess.run(
+            ["arecord", "-l"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    output = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    for line in output.splitlines():
+        match = re.search(r"\bcard\s+(\d+):.*?\bdevice\s+(\d+):", line)
+        if match:
+            return f"plughw:{match.group(1)},{match.group(2)}"
+    return None
+
+
 def resolve_camera_audio_cfg(cam_cfg: dict[str, Any], root_cfg: dict[str, Any]) -> dict[str, Any] | None:
     """Return effective audio config for a camera, falling back to host onboard mic."""
     raw_cam_audio = cam_cfg.get("audio")
@@ -111,8 +131,13 @@ def resolve_camera_audio_cfg(cam_cfg: dict[str, Any], root_cfg: dict[str, Any]) 
     }
 
 
-def _build_host_mic_ffmpeg_cmd(audio_cfg: dict[str, Any], out_path: Path) -> list[str]:
-    device = str(audio_cfg.get("device", "")).strip()
+def _build_host_mic_ffmpeg_cmd(
+    audio_cfg: dict[str, Any],
+    out_path: Path,
+    *,
+    device_override: str | None = None,
+) -> list[str]:
+    device = str(device_override if device_override is not None else audio_cfg.get("device", "")).strip()
     fmt = str(audio_cfg.get("format", "wav")).strip().lower()
     sample_rate = max(8000, int(audio_cfg.get("sample_rate", 16000)))
     channels = max(1, int(audio_cfg.get("channels", 1)))
@@ -280,32 +305,50 @@ class EventSidecarAudioCapture:
         self._thread = threading.Thread(target=target, name="nvr-audio-rx", daemon=True)
         self._thread.start()
 
+    def _spawn_and_wait_host_mic(self, device_override: str | None = None) -> tuple[int, str]:
+        cmd = _build_host_mic_ffmpeg_cmd(self.cfg, self.out_path, device_override=device_override)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        with self._proc_lock:
+            self._proc = proc
+            if self._stop.is_set() and proc.poll() is None:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.write(b"q\n")
+                        proc.stdin.flush()
+                except OSError:
+                    pass
+        LOG.info("Event host-mic capture started")
+        _, stderr = proc.communicate()
+        stderr_text = (stderr or b"").decode("utf-8", errors="replace").strip()
+        return int(proc.returncode or 0), stderr_text
+
     def _run_host_mic(self) -> None:
         try:
             self.out_path.parent.mkdir(parents=True, exist_ok=True)
-            cmd = _build_host_mic_ffmpeg_cmd(self.cfg, self.out_path)
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-            with self._proc_lock:
-                self._proc = proc
-                if self._stop.is_set() and proc.poll() is None:
-                    try:
-                        if proc.stdin is not None:
-                            proc.stdin.write(b"q\n")
-                            proc.stdin.flush()
-                    except OSError:
-                        pass
-            LOG.info("Event host-mic capture started")
-            _, stderr = proc.communicate()
-            if proc.returncode not in (0, 255) and not self._stop.is_set():
+            returncode, stderr_text = self._spawn_and_wait_host_mic()
+            configured_device = str(self.cfg.get("device", "")).strip()
+            input_fmt = str(self.cfg.get("input_format", "alsa")).strip().lower() or "alsa"
+            if (
+                returncode not in (0, 255)
+                and not self._stop.is_set()
+                and sys.platform.startswith("linux")
+                and input_fmt == "alsa"
+                and not configured_device
+            ):
+                fallback_dev = _detect_default_linux_alsa_plughw()
+                if fallback_dev:
+                    LOG.info("Retrying Linux host-mic capture with fallback device %s", fallback_dev)
+                    returncode, stderr_text = self._spawn_and_wait_host_mic(device_override=fallback_dev)
+            if returncode not in (0, 255) and not self._stop.is_set():
                 LOG.warning(
                     "Event host-mic capture exited with code %s: %s",
-                    proc.returncode,
-                    (stderr or b"").decode("utf-8", errors="replace").strip(),
+                    returncode,
+                    stderr_text,
                 )
         except Exception:
             if not self._stop.is_set():
