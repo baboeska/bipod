@@ -469,11 +469,13 @@ def inference_process(
 
         backend_choice = str(det_cfg.get("backend", "auto")).lower()
         default_tile_size = int(det_cfg.get("tile_size", 640))
+        _vip_cfg = det_cfg.get("vip") if isinstance(det_cfg.get("vip"), dict) else None
         detector = _build_live_backend(
             backend_choice=backend_choice,
             model_path=model_path,
             device=device,
             tile_size=default_tile_size,
+            vip_cfg=_vip_cfg,
         )
         # BIPOD_RKNN_FIXED_SHAPE_PATCH_V1: RKNN (and similar fixed-shape NPU backends) compile for one
         # input size. Mutating detector.input_size after load does not re-init the
@@ -486,9 +488,11 @@ def inference_process(
             or "rfdetr" in type(detector).__module__.lower()
         )
         _is_fixed_shape_backend = (
-            backend_choice == "rknn"
+            backend_choice in ("rknn", "vip", "viplite", "nb")
             or _detector_name.startswith("rknn")
             or "rknn" in _detector_name
+            or _detector_name.startswith("viplite")
+            or "viplite" in _detector_name
         )
         _fixed_input_sz = int(getattr(detector, "input_size", 0) or 0)
         if _fixed_input_sz <= 0:

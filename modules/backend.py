@@ -34,6 +34,16 @@ def _is_ncnn_model(path: str) -> bool:
     return False
 
 
+def _is_vip_model(path: str) -> bool:
+    """Allwinner VIPLite NBG model: a .nb file (or a directory containing one)."""
+    p = Path(path)
+    if p.is_file():
+        return p.suffix.lower() == ".nb"
+    if p.is_dir():
+        return any(p.glob("*.nb"))
+    return False
+
+
 def _parse_vulkan_gpu_index(device: str | None) -> int:
     """Parse optional device string into a Vulkan GPU index (default: 0)."""
     if device is None:
@@ -81,6 +91,8 @@ def resolve_backend(requested: str, model_path: str) -> str:
     ext = Path(model_path).suffix.lower()
     if ext == ".rknn":
         return "rknn"
+    if ext == ".nb" or _is_vip_model(model_path):
+        return "vip"
     if _is_ncnn_model(model_path):
         if not _has_module("ncnn"):
             raise RuntimeError(
@@ -100,8 +112,32 @@ def resolve_backend(requested: str, model_path: str) -> str:
         return "ov"
     raise RuntimeError(
         f"Could not autodetect backend for model '{model_path}'. "
-        "Specify --backend {rtx,ov,rknn,vulkan} explicitly."
+        "Specify --backend {rtx,ov,rknn,vulkan,vip} explicitly."
     )
+
+
+def _vip_kwargs_from_cfg(vc: dict[str, Any], input_size: int) -> dict[str, Any]:
+    """Build VipliteYoloBackend kwargs from a `detection.vip` config dict."""
+    kwargs: dict[str, Any] = dict(
+        input_size=int(vc.get("input_size") or input_size or 640),
+        input_dtype=str(vc.get("input_dtype", "uint8")),
+        input_layout=str(vc.get("input_layout", "nhwc")),
+        nms_iou=float(vc.get("nms_iou", 0.45)),
+        lib_path=vc.get("lib_path"),
+    )
+    if vc.get("class_names"):
+        kwargs["class_names"] = list(vc["class_names"])
+    if vc.get("output_specs"):
+        kwargs["output_specs"] = list(vc["output_specs"])
+    else:
+        kwargs.update(
+            output_shape=tuple(vc.get("output_shape", (1, 84, 8400))),
+            output_dtype=str(vc.get("output_dtype", "float32")),
+            output_scale=float(vc.get("output_scale", 1.0)),
+            output_zero_point=float(vc.get("output_zero_point", 0.0)),
+            output_layout=str(vc.get("output_layout", "auto")),
+        )
+    return kwargs
 
 
 def build_backend(backend_name: str, model_path: str, args: Any, default_tile_size: int = 640):
@@ -124,6 +160,21 @@ def build_backend(backend_name: str, model_path: str, args: Any, default_tile_si
             input_size=input_size,
             gpu_index=gpu_index,
         )
+    if backend_name in ("vip", "viplite", "nb"):
+        from backends.viplite_yolo import VipliteYoloBackend
+        input_size = int(getattr(args, "tile_size", None) or default_tile_size)
+        vc = {
+            "input_dtype": getattr(args, "vip_input_dtype", "uint8"),
+            "input_layout": getattr(args, "vip_input_layout", "nhwc"),
+            "nms_iou": getattr(args, "vip_nms_iou", 0.45),
+            "lib_path": getattr(args, "vip_lib_path", None),
+            "output_shape": getattr(args, "vip_output_shape", (1, 84, 8400)),
+            "output_dtype": getattr(args, "vip_output_dtype", "float32"),
+            "output_scale": getattr(args, "vip_output_scale", 1.0),
+            "output_zero_point": getattr(args, "vip_output_zero_point", 0.0),
+            "output_layout": getattr(args, "vip_output_layout", "auto"),
+        }
+        return VipliteYoloBackend(model_path, **_vip_kwargs_from_cfg(vc, input_size))
     raise ValueError(f"Unsupported backend: {backend_name}")
 
 
@@ -132,8 +183,9 @@ def _build_live_backend(
     model_path: str,
     device: str | None,
     tile_size: int,
+    vip_cfg: dict[str, Any] | None = None,
 ):
-    """Resolve and instantiate one of `backends/` (`ov`, `rtx`, `rknn`, or `vulkan`) lazily."""
+    """Resolve and instantiate one of `backends/` (`ov`, `rtx`, `rknn`, `vulkan`, or `vip`) lazily."""
     p = Path(model_path)
     choice = (backend_choice or "auto").lower()
 
@@ -141,6 +193,8 @@ def _build_live_backend(
         ext = p.suffix.lower()
         if ext == ".rknn":
             choice = "rknn"
+        elif ext == ".nb" or _is_vip_model(model_path):
+            choice = "vip"
         elif ext in {".param", ".bin", ".ncnn"}:
             choice = "vulkan"
         elif p.is_dir() or ext in {".xml", ".onnx"}:
@@ -174,5 +228,10 @@ def _build_live_backend(
             input_size=tile_size,
             gpu_index=_parse_vulkan_gpu_index(device),
         )
+
+    if choice in ("vip", "viplite", "nb"):
+        from backends.viplite_yolo import VipliteYoloBackend
+        vc = dict(vip_cfg or {})
+        return VipliteYoloBackend(model_path, **_vip_kwargs_from_cfg(vc, tile_size))
 
     raise ValueError(f"Unsupported backend: {choice}")
