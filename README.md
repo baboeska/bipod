@@ -140,6 +140,8 @@ Image sorting routes each image independently. The offline-video and live-camera
 | OpenVINO (`ov`) | OpenVINO models on supported CPU, GPU, or NPU devices |
 | RKNN | RKNN models on supported Rockchip NPU devices |
 | Vulkan (`vulkan`) | NCNN models on Vulkan-capable GPUs |
+| DirectML | ONNX/YOLO models on supported Windows/DirectML GPUs; untested, currently requires modifying source code before use |
+| VIPLite | NBG (.nb) models on Allwinner A733 / VIP9000 NPU; untested, currently requires modifying source code before use |
 
 Model format, runtime packages, drivers, and device must match. Automatic backend selection does not make an unsupported model or device compatible.
 
@@ -149,10 +151,11 @@ Model format, runtime packages, drivers, and device must match. Automatic backen
 
 ## Requirements
 
-- Python 3.10+
-- 8GB RAM recommended
-- SSD storage recommended
-- Supported backend hardware (GPU, CPU, iGPU, or NPU)
+- **Software:** Python 3.9+
+- **RAM:** 4 GB+ recommended (8 GB+ on Windows; real-world usage is typically ~1–2 GB+)
+- **Storage:** SSD recommended (10 GB+ free space recommended prior to install)
+- **Time:** RTC with a working battery and recent NTP sync recommended (not required)
+- **Compute:** Supported backend hardware (GPU, CPU, iGPU, NPU, or Vulkan-capable GPU)
 
 ---
 
