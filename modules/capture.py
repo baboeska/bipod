@@ -9,6 +9,7 @@ from typing import Any
 
 import cv2
 import numpy as np
+import sys
 
 from modules.config import VERSION
 from modules.process import _ignore_worker_sigint, _isolate_process_group, put_latest
@@ -183,7 +184,6 @@ def camera_process(
     stream_size: tuple[int, int] | None = None
     junk_counts: dict[str, int] = {}
     last_junk_log = time.monotonic()
-
     try:
         while not stop_event.is_set():
             if cap is None:
@@ -198,7 +198,25 @@ def camera_process(
 
                 cap = None
                 if not is_http:
-                    backend = cv2.CAP_FFMPEG if is_rtsp else cv2.CAP_ANY
+                    is_local_device = isinstance(source, int) or (
+                        not is_http
+                        and not is_rtsp
+                        and (src_str.isdigit() or src_str.startswith("/dev/video"))
+                    )
+                    open_source = int(src_str) if (is_local_device and src_str.isdigit()) else source
+
+                    if is_rtsp:
+                        backend = cv2.CAP_FFMPEG
+                    elif is_local_device:
+                        if sys.platform == "win32":
+                            backend = cv2.CAP_DSHOW
+                        elif sys.platform.startswith("linux"):
+                            backend = cv2.CAP_V4L2
+                        else:
+                            backend = cv2.CAP_ANY
+                    else:
+                        backend = cv2.CAP_ANY
+
                     vcap = cv2.VideoCapture()
                     opened = False
                     try:
