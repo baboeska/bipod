@@ -25,11 +25,9 @@ Working backlog. Categories follow the repo structure: `bipod-live`, `bipod-imag
 
 ### Notifications & off-grid comms
 
-- [ ] **MeshCore / Reticulum notifications**: add per-camera notification routing with class inclusions/exclusions and time schedules
-- [ ] **Meshtastic — per-camera notification categories**
 - [ ] **GPS time sync via Meshtastic / MeshCore**: pull accurate timestamps from connected LoRa/mesh GPS hardware when offline
 - [ ] **Additional alert channels**: explore Email, SMS, Telegram, and Signal notifications for object detections
-- [ ] **Cloud upload & low-bandwidth mode**: support uploading detections to cloud storage, with a bandwidth-limited text-only or peak-confidence snapshot mode
+- [ ] **Cloud upload low-bandwidth mode**: add bandwidth-limited text-only or peak-confidence snapshot mode
 
 ---
 
@@ -42,8 +40,7 @@ Working backlog. Categories follow the repo structure: `bipod-live`, `bipod-imag
 ## Bipod-video
 
 - [ ] **Nicer pause/resume button** for playback controls
-- [ ] **Sort snapshots into category and timestamp folders** during processing
-- [ ] **Browser-playable output**: re-encode recorded MP4s to H.264 (OpenCV's `mp4v` codec is not browser-playable). Either post-process with `ffmpeg -c:v libx264 -preset ultrafast -movflags +faststart` after event close, or use `h264_nvenc` if an NVIDIA GPU is available. Add a config flag to enable/disable.
+- [ ] **Browser-playable output**: Potentially re-encode recorded MP4s to H.264 (OpenCV's `mp4v` codec is not browser-playable). Either post-process with `ffmpeg -c:v libx264 -preset ultrafast -movflags +faststart` after event close, or use `h264_nvenc` if an NVIDIA GPU is available. Add a config flag to enable/disable.
 
 ---
 
