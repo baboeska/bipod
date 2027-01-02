@@ -18,6 +18,22 @@
 
 timezone: "NZST-12NZDT,M9.5.0,M4.1.0/3"   # POSIX TZ; drives log/path/mtime clocks
 
+# HOST AUDIO
+
+host_audio:
+  enabled: true                 # fallback when a camera has no audio.url
+  device: ""                    # Windows: exact DirectShow name; Linux: "" -> "default"
+  input_format: ""              # optional override (dshow | alsa | pulse | avfoundation)
+  format: "wav"
+  sample_rate: 16000
+  channels: 1
+  offset_s: 0.0
+  bitrate: "64k"
+  read_timeout_seconds: 15.0
+  pts_deadband: 0.02
+  pts_min_ratio: 0.70
+  pts_max_ratio: 1.40
+
 # ============================================================================
 # CAMERAS  — one block per camera; every per-camera field is optional
 # ============================================================================
