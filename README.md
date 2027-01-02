@@ -118,7 +118,7 @@ Typical uses:
 
 ## Web Interface
 
-Run `bipod-server.py` in a separate terminal, normally alongside the live recorder, then open `http://localhost:6195/`. The interface includes camera pages, a config view, a log tail, and a browser for event and timelapse media. It has no authentication and listens on all interfaces by default, so keep it on a trusted network. See [the server guide](./docs/bipod-server.md) for details.
+Run `bipod-server.py` in a separate terminal, normally alongside the live recorder, then open `http://localhost:6195/`. The interface includes camera pages, a config view, a log tail, and a browser for event and timelapse media. It has no authentication and listens on all interfaces by default, so keep it on a trusted network. See [the server guide](./docs/bipod-server.md) for details. Note that this may cost 1 stream per camera as the web-page goes direct to the camera streams.
 
 # How the Tools Differ
 
