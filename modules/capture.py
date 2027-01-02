@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import logging
 import multiprocessing as mp
+import struct
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any
 
 import cv2
 import numpy as np
-import sys
 
 from modules.config import VERSION
 from modules.process import _ignore_worker_sigint, _isolate_process_group, put_latest
@@ -24,6 +25,55 @@ class FramePacket:
     sequence: int
     generation: int
     captured_at_wall: float | None = None
+
+
+def _jpeg_shape(jpg: bytes) -> tuple[int, int, int] | None:
+    """Parse (height, width, 3) from JPEG SOF marker bytes without full decode."""
+    n = len(jpg)
+    if n < 4 or jpg[0] != 0xFF or jpg[1] != 0xD8:
+        return None
+    i = 2
+    while i < n - 1:
+        if jpg[i] != 0xFF:
+            i += 1
+            continue
+        while i < n and jpg[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = jpg[i]
+        i += 1
+        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if marker == 0xDA:
+            break
+        if i + 2 > n:
+            break
+        seg_len = struct.unpack_from(">H", jpg, i)[0]
+        if seg_len < 2 or i + seg_len > n:
+            break
+        if marker in (
+            0xC0,
+            0xC1,
+            0xC2,
+            0xC3,
+            0xC5,
+            0xC6,
+            0xC7,
+            0xC9,
+            0xCA,
+            0xCB,
+            0xCD,
+            0xCE,
+            0xCF,
+        ):
+            if seg_len >= 7:
+                height, width = struct.unpack_from(">HH", jpg, i + 3)
+                if height > 0 and width > 0:
+                    return (int(height), int(width), 3)
+            return None
+        i += seg_len
+    return None
 
 
 def is_junk_frame(
@@ -67,6 +117,7 @@ class HttpMjpegStream:
         self._resp = None
         self._buf = bytearray()
         self._opened = False
+        self.last_jpeg: bytes | None = None
 
     def open(self) -> bool:
         import urllib.request
@@ -95,7 +146,9 @@ class HttpMjpegStream:
     def isOpened(self) -> bool:
         return self._opened and self._resp is not None
 
-    def read(self) -> tuple[bool, np.ndarray | None]:
+    def read_jpeg(self) -> tuple[bool, bytes | None]:
+        """Read the next complete raw JPEG packet from the multipart stream."""
+        self.last_jpeg = None
         if not self.isOpened():
             return False, None
         soi = b"\xff\xd8"
@@ -108,10 +161,9 @@ class HttpMjpegStream:
                     if end != -1:
                         jpg = bytes(self._buf[start : end + 2])
                         del self._buf[: end + 2]
-                        arr = np.frombuffer(jpg, dtype=np.uint8)
-                        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                        if frame is not None and frame.size > 0:
-                            return True, frame
+                        if len(jpg) >= 4:
+                            self.last_jpeg = jpg
+                            return True, jpg
                         continue
                     elif start > 0:
                         del self._buf[:start]
@@ -131,8 +183,21 @@ class HttpMjpegStream:
             self.release()
             return False, None
 
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        while True:
+            ok, jpg = self.read_jpeg()
+            if not ok or jpg is None:
+                return False, None
+            arr = np.frombuffer(jpg, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if frame is not None and frame.size > 0:
+                self.last_jpeg = jpg
+                return True, frame
+            self.last_jpeg = None
+
     def release(self) -> None:
         self._opened = False
+        self.last_jpeg = None
         self._buf.clear()
         if self._resp is not None:
             try:
@@ -150,8 +215,9 @@ def camera_process(
     stop_event: Any,
     output: mp.Queue,
     status: mp.Queue,
+    want_frame: Any | None = None,
 ) -> None:
-    """Isolated camera capture/reconnect loop with optional junk-frame prefilter."""
+    """Isolated camera capture/reconnect loop with demand/cadence-gated JPEG serialization."""
     _ignore_worker_sigint()
     _isolate_process_group()
     logging.basicConfig(
@@ -169,12 +235,20 @@ def camera_process(
     stable_reset = max(5.0, float(reconnect.get("stable_connection_reset", 60.0)))
     reconnect_enabled = bool(reconnect.get("enabled", True))
 
+    cam_cfg = cfg.get("cameras", {}).get(name, {})
+    cam_cfg = cam_cfg if isinstance(cam_cfg, dict) else {}
     global_jf = cfg.get("junk_filter", {}) if isinstance(cfg.get("junk_filter"), dict) else {}
-    cam_jf = cfg.get("cameras", {}).get(name, {}).get("junk_filter")
+    cam_jf = cam_cfg.get("junk_filter")
     cam_jf = cam_jf if isinstance(cam_jf, dict) else {}
     junk_enabled = bool(cam_jf.get("enabled", global_jf.get("enabled", True)))
     junk_min_resolution = int(cam_jf.get("min_resolution", global_jf.get("min_resolution", 120)))
     junk_log_interval = max(1.0, float(cam_jf.get("log_interval_seconds", global_jf.get("log_interval_seconds", 60.0))))
+
+    det_interval = max(0.05, float(cam_cfg.get("interval", cfg.get("detection", {}).get("interval", 1.0))))
+    rec_fps = max(0.0, float(cfg.get("recording", {}).get("fps", 0.0)))
+    target_emit_hz = max(rec_fps, 1.0 / det_interval)
+    min_emit_interval = 1.0 / target_emit_hz if target_emit_hz > 0 else 0.0
+    last_emit_at = 0.0
 
     delay = initial
     generation = int(initial_generation)
@@ -198,7 +272,7 @@ def camera_process(
 
                 cap = None
                 if not is_http:
-                    is_local_device = isinstance(source, int) or (
+                    is_local_device = (isinstance(source, int) and not isinstance(source, bool)) or (
                         not is_http
                         and not is_rtsp
                         and (src_str.isdigit() or src_str.startswith("/dev/video"))
@@ -222,7 +296,7 @@ def camera_process(
                     try:
                         opened = bool(
                             vcap.open(
-                                source,
+                                open_source,
                                 backend,
                                 [
                                     cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
@@ -239,7 +313,7 @@ def camera_process(
 
                     if not opened:
                         try:
-                            opened = bool(vcap.open(source, backend))
+                            opened = bool(vcap.open(open_source, backend))
                             if opened:
                                 try:
                                     vcap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
@@ -296,89 +370,174 @@ def camera_process(
                 last_change = time.monotonic()
                 last_sig = None
                 stream_size = None
+                last_emit_at = 0.0
                 connected_at = time.monotonic()
                 put_latest(status, (name, generation, "connected", f"generation={generation}"))
 
             restart_worker = False
-            ok, frame = cap.read()
-            now = time.monotonic()
-            wall_now = time.time()
-            if not ok or frame is None or frame.size == 0:
-                failed += 1
-                if failed < max_failed:
-                    if stop_event.wait(0.05):
-                        break
-                    continue
-                reason = "consecutive read failures"
+            needs_decode = junk_enabled or frozen_timeout > 0
+            if isinstance(cap, HttpMjpegStream) and not needs_decode:
+                ok_jpg, raw_jpeg = cap.read_jpeg()
+                now = time.monotonic()
+                wall_now = time.time()
+                if not ok_jpg or raw_jpeg is None:
+                    failed += 1
+                    if failed < max_failed:
+                        if stop_event.wait(0.05):
+                            break
+                        continue
+                    reason = "consecutive read failures"
+                else:
+                    failed = 0
+                    reason = ""
+                    shape = _jpeg_shape(raw_jpeg)
+                    if shape is None:
+                        decoded = cv2.imdecode(np.frombuffer(raw_jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                        if decoded is None or decoded.size == 0:
+                            failed += 1
+                            if failed < max_failed:
+                                if stop_event.wait(0.05):
+                                    break
+                                continue
+                            reason = "consecutive read failures"
+                        else:
+                            shape = decoded.shape
+
+                    if shape is not None:
+                        frame_size = (int(shape[1]), int(shape[0]))
+                        if stream_size is None:
+                            stream_size = frame_size
+                        elif frame_size != stream_size:
+                            reason = (
+                                f"resolution changed from {stream_size[0]}x{stream_size[1]} "
+                                f"to {frame_size[0]}x{frame_size[1]}"
+                            )
+                            restart_worker = True
+                        else:
+                            sequence += 1
+                            if now - connected_at >= stable_reset:
+                                delay = initial
+                            if want_frame is not None:
+                                should_emit = bool(want_frame.is_set())
+                            else:
+                                should_emit = (now - last_emit_at) >= min_emit_interval
+                            if should_emit:
+                                last_emit_at = now
+                                if want_frame is not None:
+                                    want_frame.clear()
+                                put_latest(
+                                    output,
+                                    (
+                                        name,
+                                        generation,
+                                        sequence,
+                                        now,
+                                        raw_jpeg,
+                                        wall_now,
+                                        shape,
+                                    ),
+                                )
+                            continue
             else:
-                failed = 0
-                reason = ""
-                frame_size = (int(frame.shape[1]), int(frame.shape[0]))
-                if stream_size is None:
-                    stream_size = frame_size
-                elif frame_size != stream_size:
-                    reason = (
-                        f"resolution changed from {stream_size[0]}x{stream_size[1]} "
-                        f"to {frame_size[0]}x{frame_size[1]}"
-                    )
-                    restart_worker = True
-                    ok = False
-
-                small_64: np.ndarray | None = None
-                if ok and (frozen_timeout > 0 or junk_enabled):
-                    small_64 = cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA)
-
-                if ok and frozen_timeout > 0 and small_64 is not None:
-                    signature = hash(small_64[::2, ::2].tobytes())
-                    if signature != last_sig:
-                        last_sig, last_change = signature, now
-                    elif now - last_change >= frozen_timeout:
-                        reason = "frozen frame timeout"
-                        ok = False
-
-                if ok and junk_enabled:
-                    junk_reason = is_junk_frame(
-                        frame,
-                        min_resolution=junk_min_resolution,
-                        small_64=small_64,
-                    )
-                    if junk_reason is not None:
-                        junk_counts[junk_reason] = junk_counts.get(junk_reason, 0) + 1
-                        if now - last_junk_log >= junk_log_interval:
-                            total = sum(junk_counts.values())
-                            detail = ", ".join(
-                                f"{k}x{v}" for k, v in sorted(junk_counts.items(), key=lambda kv: -kv[1])
-                            )
-                            LOG.warning(
-                                "Camera %s rejected %d junk frames in last %.0fs: %s",
-                                name,
-                                total,
-                                now - last_junk_log,
-                                detail,
-                            )
-                            junk_counts.clear()
-                            last_junk_log = now
-                        ok = False
-                        reason = f"junk: {junk_reason}"
-
-                if ok:
-                    sequence += 1
-                    # JPEG-encode before queuing: a raw numpy frame is
-                    # ~1 MB and blocks the supervisor's get_nowait() in
-                    # _recv for tens of seconds.  JPEG bytes are ~10x
-                    # smaller.  The supervisor decodes back to numpy.
-                    _enc_ok, _jpg = cv2.imencode(
-                        ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85]
-                    )
-                    if _enc_ok:
-                        put_latest(
-                            output,
-                            (name, generation, sequence, now,
-                             _jpg.tobytes(), wall_now, frame.shape),
+                ok, frame = cap.read()
+                now = time.monotonic()
+                wall_now = time.time()
+                if not ok or frame is None or frame.size == 0:
+                    failed += 1
+                    if failed < max_failed:
+                        if stop_event.wait(0.05):
+                            break
+                        continue
+                    reason = "consecutive read failures"
+                else:
+                    failed = 0
+                    reason = ""
+                    frame_size = (int(frame.shape[1]), int(frame.shape[0]))
+                    if stream_size is None:
+                        stream_size = frame_size
+                    elif frame_size != stream_size:
+                        reason = (
+                            f"resolution changed from {stream_size[0]}x{stream_size[1]} "
+                            f"to {frame_size[0]}x{frame_size[1]}"
                         )
-                    if now - connected_at >= stable_reset:
-                        delay = initial
-                    continue
+                        restart_worker = True
+                        ok = False
+
+                    small_64: np.ndarray | None = None
+                    if ok and (frozen_timeout > 0 or junk_enabled):
+                        small_64 = cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA)
+
+                    if ok and frozen_timeout > 0 and small_64 is not None:
+                        signature = hash(small_64[::2, ::2].tobytes())
+                        if signature != last_sig:
+                            last_sig, last_change = signature, now
+                        elif now - last_change >= frozen_timeout:
+                            reason = "frozen frame timeout"
+                            ok = False
+
+                    if ok and junk_enabled:
+                        junk_reason = is_junk_frame(
+                            frame,
+                            min_resolution=junk_min_resolution,
+                            small_64=small_64,
+                        )
+                        if junk_reason is not None:
+                            junk_counts[junk_reason] = junk_counts.get(junk_reason, 0) + 1
+                            if now - last_junk_log >= junk_log_interval:
+                                total = sum(junk_counts.values())
+                                detail = ", ".join(
+                                    f"{k}x{v}" for k, v in sorted(junk_counts.items(), key=lambda kv: -kv[1])
+                                )
+                                LOG.warning(
+                                    "Camera %s rejected %d junk frames in last %.0fs: %s",
+                                    name,
+                                    total,
+                                    now - last_junk_log,
+                                    detail,
+                                )
+                                junk_counts.clear()
+                                last_junk_log = now
+                            ok = False
+                            reason = f"junk: {junk_reason}"
+
+                    if ok:
+                        sequence += 1
+                        if now - connected_at >= stable_reset:
+                            delay = initial
+
+                        if want_frame is not None:
+                            should_emit = bool(want_frame.is_set())
+                        else:
+                            should_emit = (now - last_emit_at) >= min_emit_interval
+
+                        if should_emit:
+                            raw_jpeg = cap.last_jpeg if isinstance(cap, HttpMjpegStream) else None
+                            if raw_jpeg is not None:
+                                payload_bytes = raw_jpeg
+                            else:
+                                _enc_ok, _jpg = cv2.imencode(
+                                    ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85]
+                                )
+                                if not _enc_ok:
+                                    continue
+                                payload_bytes = _jpg.tobytes()
+
+                            last_emit_at = now
+                            if want_frame is not None:
+                                want_frame.clear()
+                            put_latest(
+                                output,
+                                (
+                                    name,
+                                    generation,
+                                    sequence,
+                                    now,
+                                    payload_bytes,
+                                    wall_now,
+                                    frame.shape,
+                                ),
+                            )
+                        continue
 
             put_latest(status, (name, generation, "disconnected", reason))
             try:
