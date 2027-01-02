@@ -138,6 +138,7 @@ Image sorting routes each image independently. The offline-video and live-camera
 | RTX | TensorRT engines on supported NVIDIA GPUs |
 | OpenVINO (`ov`) | OpenVINO models on supported CPU, GPU, or NPU devices |
 | RKNN | RKNN models on supported Rockchip NPU devices |
+| Vulkan | ncnn models on Vulkan capable hardware |
 
 Model format, runtime packages, drivers, and device must match. Automatic backend selection does not make an unsupported model or device compatible.
 
@@ -147,9 +148,11 @@ Model format, runtime packages, drivers, and device must match. Automatic backen
 
 ## Requirements
 
-- Python 3.10+
-- 8GB RAM recommended
-- SSD storage recommended
+- Software: Python 3.9+
+- 4GB+ RAM recommended, 8GB+ for Windows (real world program usage - 1-2GB ram +)
+- RTC clock with good battery and recent NTP time sync is highly recommended but not required
+- SSD storage recommended.
+- Drive space: 10GB+ free space minimum recommended prior to install
 - Supported backend hardware (GPU, CPU, iGPU, or NPU)
 
 ---
