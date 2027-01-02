@@ -33,6 +33,7 @@ from modules.audio import (  # noqa: F401
     _new_audio_capture_temp_path,
     compute_audio_duration_plan,
     probe_duration_s,
+    resolve_camera_audio_cfg,
 )
 from modules.capture import (  # noqa: F401
     FramePacket,
@@ -121,6 +122,20 @@ _PERF_PATCHED_V4 = True
 LOG = logging.getLogger("bipod")
 
 
+def _apply_default_host_audio(cfg: dict) -> dict:
+    """Resolve effective per-camera audio configs using host_audio fallback."""
+    cameras = cfg.get("cameras")
+    if not isinstance(cameras, dict):
+        return cfg
+    for cam_cfg in cameras.values():
+        if not isinstance(cam_cfg, dict):
+            continue
+        resolved = resolve_camera_audio_cfg(cam_cfg, cfg)
+        if resolved is not None:
+            cam_cfg["audio"] = resolved
+    return cfg
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=f"Bipod Live v{VERSION}")
     parser.add_argument("-c", "--config", default="config.yaml", help="Path to YAML configuration file")
@@ -137,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg_path = resolve_path(args.config)
     cfg = load_config(cfg_path)
     tz_applied = apply_timezone(cfg.get("timezone"))
+    _apply_default_host_audio(cfg)
     validate_config(cfg)
 
     log_cfg = cfg.get("logging", {})
