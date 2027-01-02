@@ -9,6 +9,30 @@ nm -D /usr/lib/libNBGlinker.so /usr/lib/libVIPhal.so 2>/dev/null | grep -E 'vip_
 
 Inspect the exact .nb input/output tensor shapes and dtypes from your ACUITY build before wiring output_specs.
 
+
+YOLO26 -> Allwinner A733 (Vivante VIP9000, chip ID 0x1000003B) backend setup.
+
+Host layout (Windows 11 + WSL2, amd64):
+  - Project root: ~/vip9000-yolo26 (keep on Linux FS, not /mnt/c)
+  - Python 3.12 venv: ~/vip-env (invoke via ~/vip-env/bin/python and pip)
+  - CPU-only PyTorch wheels: install torch and torchvision with --index-url
+    pointing to scheme=https, host=download.pytorch.org, path=/whl/cpu
+    (avoids multi-GB CUDA wheels on the export host).
+  - Remaining packages: ultralytics, onnx, onnxruntime, onnxsim,
+    opencv-python-headless, numpy.
+
+Pipeline split:
+  1. Export static batch=1 YOLO26 ONNX (640x640, end2end=False, nms=None,
+     opset=17) and slice the 6 separate P3/P4/P5 box and class Conv outputs
+     so each tensor keeps its own quantization scale/zero-point.
+  2. Compile network_binary.nb inside an x86_64 Linux ACUITY Docker container
+     targeting VIP9000NANODI_PID0X1000003B (--pack-nbg-unify) using 100-300
+     letterboxed (114-padded) calibration frames listed in calib/dataset.txt.
+  3. Run on the A733 board via VIPLite 2.0 (libNBGlinker.so / libVIPhal.so over
+     /dev/vipcore) serialized on a single worker, reshaping outputs as CHW
+     and verifying cosine similarity against OnnxCpuBackend before decode.
+
+
 """
 
 from __future__ import annotations
