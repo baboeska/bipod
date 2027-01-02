@@ -233,7 +233,7 @@ def parse_args():
     )
     p.add_argument("--config", "-y", default=None,
                    help="Path to config.yaml (auto-loads ./config.yaml if present)")
-    p.add_argument("--backend", "-b", choices=["auto", "rtx", "ov", "rknn", "vip"], default=auto)
+    p.add_argument("--backend", "-b", choices=["auto", "rtx", "ov", "rknn", "vip"], default=DEFAULT_BACKEND)
     p.add_argument("--input", "-i", default=DEFAULT_SOURCE)
     p.add_argument("--output", "-o", default=DEFAULT_OUTPUT)
     p.add_argument("--model", "-m", default=None,
@@ -299,7 +299,7 @@ def resolve_runtime_config(args) -> tuple[ForensicConfig, str | None, Path | Non
     priority_rank, allowed_classes = extract_priority_rank(raw_cfg)
 
     resolved_model = args.model or cfg_model.get("model")
-    if args.backend is None:
+    if args.backend is None or args.backend == DEFAULT_BACKEND:
         args.backend = cfg_model.get("backend", DEFAULT_BACKEND)
     if args.device is None:
         args.device = cfg_model.get("device", DEFAULT_DEVICE)
