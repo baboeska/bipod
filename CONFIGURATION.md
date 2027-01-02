@@ -175,7 +175,7 @@ Use `frame_mode: resize` when you want to disable tile splitting. Setting `tile_
 
 ```yaml
 detection:
-  backend: auto               # auto | ov | rtx | rknn
+  backend: auto               # auto | ov | rtx | rknn | vulkan
   frame_mode: auto            # auto | resize | tile
   auto_max: 1920              # max width/height in auto mode before tiling/resizing (0 = uncapped)
   imgsz: 640                  # target size for resize mode (and auto fallback)
@@ -351,7 +351,7 @@ Storage management can:
 - Clean up eligible older event recordings when the quota threshold or free-space reserve is reached
 - Enforce retention periods
 
-The event archive quota counts indexed event videos, partial event videos, and any legacy audio sidecar files still present from earlier runs. New audio captures are temporary and are not retained separately. The periodic health summary reports archive usage against the quota and actual free disk space against the configured reserve. Timelapses and other non-event files affect actual free space but are not part of the event archive quota. Cleanup is an attempt to manage storage, not a guarantee that recordings will stop before a disk fills.
+The event archive quota counts indexed event videos, partial event videos, and any legacy audio sidecar files still present from earlier runs. New audio captures are temporary and are not retained separately. The periodic health summary reports archive size and actual free disk space; detailed quota and reserve information is available at DEBUG level. Timelapses and other non-event files affect actual free space but are not part of the event archive quota. Cleanup is an attempt to manage storage, not a guarantee that recordings will stop before a disk fills.
 
 ## Retention
 
@@ -437,7 +437,7 @@ Most users should leave this at:
 level: INFO
 ```
 
-Routine health, memory, storage, GPU-memory, and per-camera inference timing summaries are DEBUG-only, reducing recurring noise at INFO level. Use `level: DEBUG` to include them when investigating performance or resource usage. `health.interval_seconds` (30 seconds by default) controls health-summary cadence; `detection.performance_log_interval_sec` (60 seconds by default) controls inference timing-summary cadence. Set the performance interval to `0` to disable those summaries. Warnings, errors, and important lifecycle events remain visible at INFO.
+At INFO level, a concise health line reports inference readiness, camera states, active events, archive size, and free disk space every five minutes by default. `health.interval_seconds` controls this cadence. Detailed memory, storage/quota, GPU-memory, and per-camera inference timing summaries remain DEBUG-only; use `level: DEBUG` to include them while investigating performance or resource usage. `detection.performance_log_interval_sec` (60 seconds by default) controls inference timing-summary cadence. Set the performance interval to `0` to disable those summaries. Warnings, errors, and important lifecycle events remain visible at INFO.
 
 ---
 
@@ -510,9 +510,9 @@ For camera examples and per-camera override details, see [Camera Audio](./docs/c
 
 | Key | Purpose |
 |---|---|
-| `detection.backend` | Inference backend: `auto`, `ov`, `rtx`, or `rknn`. Automatic selection does not make an incompatible model or runtime work. |
+| `detection.backend` | Inference backend: `auto`, `ov`, `rtx`, `rknn`, or `vulkan`. Automatic selection does not make an incompatible model or runtime work. |
 | `detection.model` | Model path used by the live inference worker. Relative paths resolve from the project/script directory. |
-| `detection.device` | Optional backend device selector where the selected inference backend supports it. |
+| `detection.device` | Optional backend device selector where the selected inference backend supports it (for example `AUTO`, `GPU`, or a Vulkan GPU index such as `0` or `vulkan:1`). |
 | `detection.confidence` | Event-trigger confidence threshold (`>0` and `<=1`). A camera-level `confidence` overrides it. |
 | `detection.confidence_floor` | Lower bound for the inference confidence threshold (`>0` and `<=1`); the effective threshold is the greater of this and `confidence`. |
 | `detection.interval` | Minimum interval, in seconds, between inference submissions for a camera; must be `>0`. Can be overridden by `cameras.<name>.interval`. |
@@ -640,7 +640,7 @@ Camera-level `junk_filter` values override the global settings. See [Junk Frame 
 
 | Key | Purpose |
 |---|---|
-| `health.interval_seconds` | Interval between DEBUG-only worker, memory, storage, and disk health summaries. |
+| `health.interval_seconds` | Interval between concise INFO health summaries; defaults to 300 seconds. |
 | `health.model_load_timeout_seconds` | Time allowed for the inference worker to load its model before recovery is attempted. |
 | `health.inference_timeout_seconds` | Maximum time without inference progress before recovery is attempted. |
 | `health.camera_frame_timeout_seconds` | Maximum time without a camera frame before that camera worker is restarted. |

@@ -1,6 +1,6 @@
 # Bipod Video
 
-**Bipod Video** is an AI-powered video event extractor that scans video files, detects and tracks objects, saves evidence snapshots, and generates searchable CSV reports.
+**Bipod Video** is an AI-powered video event extractor (sharing `modules/` with `bipod-live.py` and `bipod-image.py`) that scans video files, detects and tracks objects, saves evidence snapshots, and generates searchable CSV reports.
 
 Supported inference backends:
 

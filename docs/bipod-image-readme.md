@@ -1,12 +1,13 @@
 # Bipod Image
 
-`bipod-image.py` is a batch image sorter. It scans supported image files, runs object detection, and routes each image to one or more category folders. It processes still images independently; it does not track objects across time.
+`bipod-image.py` is a batch image sorter (sharing `modules/` with `bipod-live.py` and `bipod-video.py`). It scans supported image files, runs object detection, and routes each image to one or more category folders. It processes still images independently; it does not track objects across time.
 
 Supported inference backends:
 
 - **RTX** - NVIDIA TensorRT + RF-DETR
 - **OpenVINO** - Intel CPU, GPU, NPU, or AUTO
 - **RKNN** - Rockchip NPU + YOLO
+- **Vulkan** - NCNN + Vulkan GPU (`--gpu-index`)
 
 The program scans a directory of images, detects objects, and copies images into sorted category folders such as:
 
@@ -25,7 +26,7 @@ empty_or_unknown/
 
 - Batch image sorting using AI object detection
 - Automatic backend selection
-- Support for RTX, OpenVINO, and RKNN
+- Support for RTX, OpenVINO, RKNN, and Vulkan
 - Optional image tiling for improved small-object detection
 - Class filtering and exclusions
 - Forensic metadata support

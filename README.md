@@ -29,7 +29,7 @@ Typical uses:
 
 # Capabilities
 
-- Hardware-accelerated inference (TensorRT, OpenVINO, RKNN)
+- Hardware-accelerated inference (TensorRT, OpenVINO, RKNN, Vulkan)
 - ByteTrack object tracking
 - Image sorting into object-category folders
 - Offline video analysis with per-object event rows and representative snapshots
@@ -112,12 +112,13 @@ Typical uses:
 | **bipod-video.py** | Offline video event extraction |
 | **bipod-live.py** | Real-time multi-camera monitoring |
 | **bipod-server.py** | Web pages for cameras, configuration, logs, and saved media |
+| **modules/** | Shared backend, config, capture, inference, recording, storage, and forensic modules |
 
 ---
 
 ## Web Interface
 
-Run `bipod-server.py` in a separate terminal, normally alongside the live recorder, then open `http://localhost:6195/`. The interface includes camera pages, a config view, a log tail, and a browser for event and timelapse media. It has no authentication and listens on all interfaces by default, so keep it on a trusted network. See [the server guide](./docs/bipod-server.md) for details.
+Run `bipod-server.py` in a separate terminal, normally alongside the live recorder, then open `http://localhost:6195/`. The interface includes camera pages, a config view, a log tail, and a browser for event and timelapse media. It has no authentication and listens on all interfaces by default, so keep it on a trusted network. See [the server guide](./docs/bipod-server.md) for details. Note that this may cost 1 stream per camera as the web-page goes direct to the camera streams.
 
 # How the Tools Differ
 
@@ -138,7 +139,9 @@ Image sorting routes each image independently. The offline-video and live-camera
 | RTX | TensorRT engines on supported NVIDIA GPUs |
 | OpenVINO (`ov`) | OpenVINO models on supported CPU, GPU, or NPU devices |
 | RKNN | RKNN models on supported Rockchip NPU devices |
-| Vulkan | ncnn models on Vulkan capable hardware |
+| Vulkan (`vulkan`) | NCNN models on Vulkan-capable GPUs |
+| DirectML | ONNX/YOLO models on supported Windows/DirectML GPUs; untested, currently requires modifying source code before use |
+| VIPLite | NBG (.nb) models on Allwinner A733 / VIP9000 NPU; untested, currently requires modifying source code before use |
 
 Model format, runtime packages, drivers, and device must match. Automatic backend selection does not make an unsupported model or device compatible.
 
@@ -148,12 +151,11 @@ Model format, runtime packages, drivers, and device must match. Automatic backen
 
 ## Requirements
 
-- Software: Python 3.9+
-- 4GB+ RAM recommended, 8GB+ for Windows (real world program usage - 1-2GB ram +)
-- RTC clock with good battery and recent NTP time sync is highly recommended but not required
-- SSD storage recommended.
-- Drive space: 10GB+ free space minimum recommended prior to install
-- Supported backend hardware (GPU, CPU, iGPU, or NPU)
+- **Software:** Python 3.9+
+- **RAM:** 4 GB+ recommended (8 GB+ on Windows; real-world usage is typically ~1–2 GB+)
+- **Storage:** SSD recommended (10 GB+ free space recommended prior to install)
+- **Time:** RTC with a working battery and recent NTP sync recommended (not required)
+- **Compute:** Supported backend hardware (GPU, CPU, iGPU, NPU, or Vulkan-capable GPU)
 
 ---
 
@@ -165,6 +167,7 @@ Windows Command Prompt:
 ```cmd
 autoinstall_bipod.bat
 ```
+(Or use a backend-specific installer: `install-bipod-ov.bat`, `install-bipod-rtx.bat`, or `install-bipod-vulkan.bat`.)
 
 Linux:
 ```bash
@@ -185,6 +188,12 @@ Recommended:
 
 ```text
 Python 3.12
+```
+
+Run the unit test suite:
+
+```bash
+python -m unittest discover -s tests -v
 ```
 
 ---
